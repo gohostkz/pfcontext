@@ -1,0 +1,203 @@
+#!/bin/sh
+# =============================================================================
+# Module: pfctl_off
+# Purpose: Cron-driven watchdog that keeps pf(4) disabled while the marker file
+#   /var/run/pfctlcontext.pid (created by PFCTL=NO) is present, serialized with
+#   ContextOnly via /var/run/pfcontext.lock to avoid races during PFCTL=NO->YES.
+# Inputs:
+#   PFCTX_PF_PID_FILE (default /var/run/pfctlcontext.pid),
+#   PFCTX_RUN_LOCK (default /var/run/pfcontext.lock),
+#   PFCTX_LOG (default /var/log/context.log), PFCTX_MODULES_DIR,
+#   PFCTX_PKG_BUSY_FILE.
+# Outputs / Exit codes:
+#   0 - PID absent, lock busy (ContextOnly active), PF already disabled,
+#       or PF disabled and verified successfully
+#   1 - symlink/invalid PID file, missing lock.sh, lock error, pfctl -s info
+#       error, or pfctl -d failure/post-check mismatch
+# Dependencies:
+#   etc/context.d/modules/lock.sh (pfctx_flock_acquire, pfctx_flock_release,
+#   pfctx_pf_status, pfctx_pf_set_state), pfctl.
+# Modified system files:
+#   $LOG (only on PF disable or error), $PFCTX_RUN_LOCK (created if absent).
+# Side effects:
+#   Disables pf(4) via `pfctl -d` ONLY while run lock is held and regular PID
+#   file exists; never logs success unless post-check confirms DISABLED.
+# FreeBSD / pfSense specifics:
+#   Invoked every minute via /etc/cron.d/context; uses lockf/flock via lock.sh.
+# =============================================================================
+
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin:/root/bin
+PFPID_FILE="${PFCTX_PF_PID_FILE:-/var/run/pfctlcontext.pid}"
+PFCTX_RUN_LOCK="${PFCTX_RUN_LOCK:-/var/run/pfcontext.lock}"
+PFCTX_PKG_BUSY_FILE="${PFCTX_PKG_BUSY_FILE:-/var/run/pfcontext.pkg.busy}"
+PFCTX_EVENT_TYPE="${PFCTX_EVENT_TYPE:-cron}"
+PFCTX_RUN_ID="${PFCTX_RUN_ID:-$(date +%Y%m%d%H%M%S 2>/dev/null || echo 0).$$}"
+LOG="${PFCTX_LOG:-/var/log/context.log}"
+#LOG=/dev/null
+
+# Fast path: exit cleanly without loading lock.sh when both PF disable marker and write-ahead intent are absent.
+_po_intent_fast="${PFPID_FILE}.intent"
+if [ ! -e "$PFPID_FILE" ] && [ ! -L "$PFPID_FILE" ] && [ ! -e "$_po_intent_fast" ] && [ ! -L "$_po_intent_fast" ]; then
+    exit 0
+fi
+
+# Locate and source shared lock/PF primitives from modules/lock.sh.
+# Args: none. Returns: 0 if loaded, 1 if not found.
+_pfctl_off_load_lock() {
+    command -v pfctx_pf_status >/dev/null 2>&1 && return 0
+    if [ -n "${PFCTX_MODULES_DIR:-}" ] && [ -r "${PFCTX_MODULES_DIR}/lock.sh" ]; then
+        # shellcheck source=/dev/null
+        . "${PFCTX_MODULES_DIR}/lock.sh"
+        return 0
+    fi
+    for _pol_cand in "$(dirname -- "$0")/lock.sh" \
+        "/etc/context.d/modules/lock.sh" \
+        "./etc/context.d/modules/lock.sh"; do
+        if [ -r "$_pol_cand" ]; then
+            # shellcheck source=/dev/null
+            . "$_pol_cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+if ! _pfctl_off_load_lock; then
+    _pfs_src=$(printf '%s' "${PFCTX_EVENT_TYPE:-cron}" | tr -cs 'A-Za-z0-9_.-' '_' | sed -e 's/^_//' -e 's/_$//')
+    [ -n "$_pfs_src" ] || _pfs_src="cron"
+    printf '%s [ERROR] [pfcontext:%s] [PID:%s] [RUN:%s] [SRC:%s] [pfctl_off] [RES:ERROR] [RC:1] ERROR: unable to load modules/lock.sh\n' \
+        "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo '1970-01-01 00:00:00')" \
+        "${PFCTX_VERSION:-0.4.20}" "$$" "${PFCTX_RUN_ID}" "$_pfs_src" >> "$LOG" 2>/dev/null || true
+    exit 1
+fi
+
+PFCTX_VERSION=$(pfctx_read_version "$(dirname -- "$0")/..")
+export PFCTX_VERSION PFCTX_EVENT_TYPE PFCTX_RUN_ID
+
+if { [ -e "$PFPID_FILE" ] || [ -L "$PFPID_FILE" ]; } && { [ -L "$PFPID_FILE" ] || [ ! -f "$PFPID_FILE" ]; }; then
+    pfctx_log "ERROR" "pfctl_off" "ERROR" 1 "ERROR: refusing symlink or non-regular PID file $PFPID_FILE"
+    exit 1
+fi
+
+if pfctx_pkg_is_busy "$PFCTX_PKG_BUSY_FILE"; then
+    exit 0
+fi
+
+# Release run lock and terminate cleanly when interrupted by SIGINT/SIGTERM.
+# Args: $1 - signal name. Side effects: releases fd 9, clears traps, logs WARN, exits 130/143.
+_pfctl_off_on_signal() {
+    _pos_sig="${1:-TERM}"
+    _pos_rc=143
+    [ "$_pos_sig" = "INT" ] && _pos_rc=130
+    pfctx_log "WARN" "pfctl_off" "SKIPPED" "$_pos_rc" "WARN: pfctl_off interrupted by signal ${_pos_sig}; releasing run lock"
+    pfctx_flock_release 9 _po_rl
+    trap - EXIT INT TERM
+    exit "$_pos_rc"
+}
+
+# Non-blocking run-lock check: never interfere while ContextOnly is transitioning PF or reloading.
+_po_lrc=0
+pfctx_flock_acquire "$PFCTX_RUN_LOCK" 0 9 _po_rl 0644 || _po_lrc=$?
+if [ "$_po_lrc" -eq 2 ]; then
+    exit 0
+elif [ "$_po_lrc" -ne 0 ]; then
+    pfctx_log "ERROR" "pfctl_off" "ERROR" "$_po_lrc" "ERROR: unable to probe run lock $PFCTX_RUN_LOCK (rc=$_po_lrc)"
+    exit 1
+fi
+trap 'pfctx_flock_release 9 _po_rl' EXIT
+trap '_pfctl_off_on_signal INT' INT
+trap '_pfctl_off_on_signal TERM' TERM
+
+if pfctx_pkg_is_busy "$PFCTX_PKG_BUSY_FILE"; then
+    pfctx_flock_release 9 _po_rl
+    trap - EXIT INT TERM
+    exit 0
+fi
+
+# Re-check PID marker and write-ahead intent under lock to close TOCTOU and crash windows (D-06).
+_po_intent="${PFPID_FILE}.intent"
+if [ ! -e "$PFPID_FILE" ] && [ ! -L "$PFPID_FILE" ] && [ ! -e "$_po_intent" ] && [ ! -L "$_po_intent" ]; then
+    pfctx_flock_release 9 _po_rl
+    trap - EXIT INT TERM
+    exit 0
+fi
+if { [ -e "$PFPID_FILE" ] || [ -L "$PFPID_FILE" ]; } && { [ -L "$PFPID_FILE" ] || [ ! -f "$PFPID_FILE" ]; }; then
+    pfctx_log "ERROR" "pfctl_off" "ERROR" 1 "ERROR: refusing symlink or non-regular PID file $PFPID_FILE"
+    pfctx_flock_release 9 _po_rl
+    trap - EXIT INT TERM
+    exit 1
+fi
+
+_po_cur=""
+if ! _po_cur=$(pfctx_pf_status); then
+    pfctx_log "ERROR" "pfctl_off" "ERROR" 1 "ERROR: failed to query pf status via pfctl -s info"
+    pfctx_flock_release 9 _po_rl
+    trap - EXIT INT TERM
+    exit 1
+fi
+
+# Recover unfinished write-ahead ENABLE or DISABLE intent left by SIGKILL during PF transition (D-06).
+if [ -f "$_po_intent" ] && [ ! -L "$_po_intent" ]; then
+    _po_ival=$(tr -d '[:space:]' < "$_po_intent" 2>/dev/null || echo "")
+    if [ "$_po_ival" = "ENABLE" ]; then
+        if [ "$_po_cur" = "ENABLED" ]; then
+            rm -f "$PFPID_FILE" "$_po_intent" 2>/dev/null || true
+            pfctx_log "INFO" "pfctl_off" "RECOVERED" 0 "Recovered stale PF marker after ENABLE intent (pf already enabled)"
+        elif pfctx_pf_set_state "ENABLED"; then
+            rm -f "$PFPID_FILE" "$_po_intent" 2>/dev/null || true
+            pfctx_log "INFO" "pfctl_off" "RECOVERED" 0 "Recovered unfinished ENABLE intent (pf enabled and marker removed)"
+        else
+            pfctx_log "ERROR" "pfctl_off" "ERROR" "${_pfctx_pf_last_rc:-1}" "ERROR: failed recovering unfinished ENABLE intent (rc=${_pfctx_pf_last_rc:-1}, actual=${_pfctx_pf_last_state:-UNKNOWN})"
+            pfctx_flock_release 9 _po_rl
+            trap - EXIT INT TERM
+            exit 1
+        fi
+        pfctx_flock_release 9 _po_rl
+        trap - EXIT INT TERM
+        exit 0
+    elif [ "$_po_ival" = "DISABLE" ]; then
+        if [ "$_po_cur" = "ENABLED" ]; then
+            if ! pfctx_pf_set_state "DISABLED"; then
+                pfctx_log "ERROR" "pfctl_off" "ERROR" "${_pfctx_pf_last_rc:-1}" "ERROR: failed recovering unfinished DISABLE intent (rc=${_pfctx_pf_last_rc:-1}, actual=${_pfctx_pf_last_state:-UNKNOWN})"
+                pfctx_flock_release 9 _po_rl
+                trap - EXIT INT TERM
+                exit 1
+            fi
+        fi
+        _po_ens_rc=0
+        pfctx_pf_pid_ensure "$PFPID_FILE" || _po_ens_rc=$?
+        if [ "$_po_ens_rc" -eq 0 ] || [ "$_po_ens_rc" -eq 2 ]; then
+            rm -f "$_po_intent" 2>/dev/null || true
+            pfctx_log "INFO" "pfctl_off" "RECOVERED" 0 "Recovered unfinished DISABLE intent (pf disabled and marker ensured)"
+            pfctx_flock_release 9 _po_rl
+            trap - EXIT INT TERM
+            exit 0
+        else
+            pfctx_log "ERROR" "pfctl_off" "ERROR" 1 "ERROR: failed ensuring PF marker $PFPID_FILE during DISABLE intent recovery"
+            pfctx_flock_release 9 _po_rl
+            trap - EXIT INT TERM
+            exit 1
+        fi
+    fi
+fi
+
+if [ ! -e "$PFPID_FILE" ] && [ ! -L "$PFPID_FILE" ]; then
+    pfctx_flock_release 9 _po_rl
+    trap - EXIT INT TERM
+    exit 0
+fi
+
+if [ "$_po_cur" = "ENABLED" ]; then
+    if pfctx_pf_set_state "DISABLED"; then
+        pfctx_log "INFO" "pfctl_off" "CHANGED" 0 "disabled pfctl"
+    else
+        pfctx_log "ERROR" "pfctl_off" "ERROR" "${_pfctx_pf_last_rc:-1}" "ERROR: failed disabling pfctl (rc=${_pfctx_pf_last_rc:-1}, actual=${_pfctx_pf_last_state:-UNKNOWN})"
+        pfctx_flock_release 9 _po_rl
+        trap - EXIT INT TERM
+        exit 1
+    fi
+fi
+
+pfctx_flock_release 9 _po_rl
+trap - EXIT INT TERM
+exit 0

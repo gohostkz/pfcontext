@@ -1,0 +1,1578 @@
+#!/bin/sh
+# Stage 5.3 (0.4.12): ContextOnly idempotency, zero redundant rebuilds/restarts/writes,
+# ETHx/ETHERNETx deduplication, MAC-based multi-driver matching, runtime<->XML drift
+# detection without net.pid, SIGKILL recovery without net.pid, and third-party/DHCP/VIP
+# preservation (20 cases).
+set -u
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+# shellcheck source=tests/lib_common.sh
+. "$SCRIPT_DIR/lib_common.sh"
+REPO_DIR=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+SRC_DIR="${PFCTX_SRC_DIR:-$REPO_DIR}"
+
+CONTEXT_ONLY="$SRC_DIR/etc/context.d/ContextOnly"
+QUEUE_RUNNER="$SRC_DIR/etc/context.d/modules/queue-runner.sh"
+CHANGEPASS="$SRC_DIR/etc/phpshellsessions/ChangePassTool"
+SYNC_CONF="$SRC_DIR/etc/context.d/modules/sync-conf.sh"
+RELOAD_IFACE="$SRC_DIR/etc/context.d/modules/reload-iface.sh"
+PFCTL_MOD="$SRC_DIR/etc/context.d/modules/pfctl.sh"
+ADDSSHKEY="$SRC_DIR/etc/context.d/modules/addsshkey.sh"
+FIXTURE_XML="$SCRIPT_DIR/fixtures/config.xml"
+
+PASS_COUNT=0
+FAIL_COUNT=0
+SKIP_COUNT=0
+
+
+
+PHP_REAL=$(first_executable "${PHP_BINARY:-php}" php php8.3 /opt/pf/php-tools/extracted/usr/bin/php8.3 || true)
+REAL_XMLSTARLET=$(first_executable "${XMLSTARLET_BINARY:-xmlstarlet}" xmlstarlet xml /opt/pf/php-tools/extracted/usr/bin/xmlstarlet || true)
+REAL_FLOCK=$(first_executable flock || true)
+REAL_MD5SUM=$(first_executable md5sum || true)
+
+if [ "${REQUIRE_REAL_XMLSTARLET:-0}" = "1" ] && [ -z "$REAL_XMLSTARLET" ]; then
+    report_case "0" "Проверка зависимостей (real xmlstarlet)" "SKIP" "xmlstarlet binary not found (REQUIRE_REAL_XMLSTARLET=1)"
+    echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
+    exit 0
+fi
+
+if [ -z "$PHP_REAL" ] || [ -z "$REAL_XMLSTARLET" ] || [ -z "$REAL_FLOCK" ] || [ -z "$REAL_MD5SUM" ]; then
+    report_case "0" "Проверка зависимостей (php, xmlstarlet, flock, md5sum)" "SKIP" "dependency_missing"
+    echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
+    exit 0
+fi
+
+for req in "$CONTEXT_ONLY" "$QUEUE_RUNNER" "$CHANGEPASS" "$SYNC_CONF" "$RELOAD_IFACE" "$PFCTL_MOD" "$ADDSSHKEY" "$FIXTURE_XML"; do
+    if [ ! -f "$req" ]; then
+        report_case "0" "Проверка файлов проекта ($req)" "FAIL" "missing_required_file"
+        echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
+        exit 1
+    fi
+done
+
+TMPDIR_ROOT=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/pfctx_idemp.XXXXXX")
+trap 'rm -rf "$TMPDIR_ROOT"' EXIT
+
+MOCK_BIN="$TMPDIR_ROOT/bin"
+INC_DIR="$TMPDIR_ROOT/inc"
+mkdir -p "$MOCK_BIN" "$INC_DIR"
+
+REAL_MV=$(command -v mv)
+REAL_MKTEMP=$(command -v mktemp)
+REAL_SED=$(command -v sed)
+REAL_UNAME=$(command -v uname)
+
+# ---- pfSense include mocks for ChangePassTool ----
+cat > "$INC_DIR/config.inc" <<'EOF'
+<?php
+$g = [];
+function config_del_path($path) {}
+function write_config($desc) {
+    global $pfctx_new_hash, $pfctx_username;
+    $path = getenv('MOCK_XML_FILE');
+    $lockfile = getenv('PFCTX_CONFIG_LOCK');
+    $fp = fopen($lockfile, 'c+');
+    if (!$fp) { return false; }
+    if (!flock($fp, LOCK_EX | LOCK_NB)) {
+        $t0 = time();
+        while (!flock($fp, LOCK_EX | LOCK_NB)) {
+            if (time() - $t0 >= 5) { fclose($fp); return false; }
+            usleep(50000);
+        }
+    }
+    $cmd = 'xml ed -L -u ' . escapeshellarg("//user[name='{$pfctx_username}']/bcrypt-hash")
+         . ' -v ' . escapeshellarg($pfctx_new_hash)
+         . ' -u /pfsense/revision/time -v 2000 -u /pfsense/revision/description -v "password changed" -u /pfsense/revision/username -v "(system)"'
+         . ' ' . escapeshellarg($path);
+    $rc = 0;
+    system($cmd, $rc);
+    flock($fp, LOCK_UN);
+    fclose($fp);
+    return $rc === 0 ? ['written' => true] : false;
+}
+EOF
+cat > "$INC_DIR/auth.inc" <<'EOF'
+<?php
+function index_users() { return []; }
+function getUserEntry($username) {
+    global $pfctx_username;
+    $pfctx_username = $username;
+    $path = getenv('MOCK_XML_FILE');
+    if ($username !== 'admin') { return ['item' => null]; }
+    $hash = trim((string)shell_exec('xml sel -t -m "//user[name=\'admin\']" -v "bcrypt-hash" -n ' . escapeshellarg($path) . ' 2>/dev/null'));
+    return ['item' => ['name' => 'admin', 'uid' => '0', 'bcrypt-hash' => $hash]];
+}
+function local_user_set_password(&$user_item_config, $password) {
+    global $pfctx_new_hash;
+    if (strlen($password) > 72) { return false; }
+    $hash = password_hash($password, PASSWORD_BCRYPT);
+    if ($hash === false) { return false; }
+    $pfctx_new_hash = $hash;
+    $user_item_config['item']['bcrypt-hash'] = $hash;
+    return true;
+}
+function local_user_set($user) {
+    // Opt-in emulation of pfSense: authorized_keys is rewritten from config.xml.
+    if (getenv('MOCK_PFSENSE_AK') === '1') {
+        $b64 = trim((string)shell_exec('xml sel -t -m "//user[name=\'admin\']" -v "authorizedkeys" ' . escapeshellarg(getenv('MOCK_XML_FILE')) . ' 2>/dev/null'));
+        file_put_contents(getenv('AUTHORIZED_KEYS_FILE'), base64_decode($b64));
+    }
+    return true;
+}
+function is_account_disabled($username) { return false; }
+function is_account_expired($username) { return false; }
+EOF
+cat > "$INC_DIR/functions.inc" <<'EOF'
+<?php
+if (!function_exists('gettext')) { function gettext($s) { return $s; } }
+EOF
+cat > "$INC_DIR/pfSsh_runner.php" <<EOF
+<?php
+\$code = file_get_contents('$CHANGEPASS');
+eval(\$code);
+EOF
+
+# ---- Stateful OS / pfSense command mocks ----
+cat > "$MOCK_BIN/flock" <<EOF
+#!/bin/sh
+exec "$REAL_FLOCK" "\$@"
+EOF
+
+cat > "$MOCK_BIN/php" <<EOF
+#!/bin/sh
+exec "$PHP_REAL" "\$@"
+EOF
+
+cat > "$MOCK_BIN/xml" <<EOF
+#!/bin/sh
+if [ "\${1:-}" = "ed" ] && [ -n "\${XML_ED_LOG:-}" ]; then
+    echo "xml \$*" >> "\$XML_ED_LOG"
+fi
+exec "$REAL_XMLSTARLET" "\$@"
+EOF
+
+cat > "$MOCK_BIN/sed" <<EOF
+#!/bin/sh
+if [ "\${1:-}" = "-i" ] && [ "\${2:-}" = "" ]; then
+    shift 2
+    exec "$REAL_SED" -i "\$@"
+fi
+exec "$REAL_SED" "\$@"
+EOF
+
+cat > "$MOCK_BIN/mktemp" <<EOF
+#!/bin/sh
+case "\${1:-}" in
+    *.config.xml.ssh.*)
+        [ -n "\${SSH_TMP_COUNT_FILE:-}" ] && echo 1 >> "\$SSH_TMP_COUNT_FILE"
+        ;;
+esac
+exec "$REAL_MKTEMP" "\$@"
+EOF
+
+cat > "$MOCK_BIN/mv" <<EOF
+#!/bin/sh
+_mv_last=""
+for _mv_a in "\$@"; do _mv_last="\$_mv_a"; done
+case "\$_mv_last" in
+    *config.xml)
+        [ -n "\${MV_COUNT_FILE:-}" ] && echo 1 >> "\$MV_COUNT_FILE"
+        if [ -n "\${MOCK_MV_AFTER_HOOK:-}" ]; then
+            "$REAL_MV" "\$@" || exit \$?
+            eval "\$MOCK_MV_AFTER_HOOK"
+            exit 0
+        fi
+        ;;
+    *resolv.conf)
+        [ -n "\${RESOLV_WRITE_COUNT_FILE:-}" ] && echo 1 >> "\$RESOLV_WRITE_COUNT_FILE"
+        ;;
+    *authorized_keys)
+        [ -n "\${AUTH_KEYS_WRITE_COUNT_FILE:-}" ] && echo 1 >> "\$AUTH_KEYS_WRITE_COUNT_FILE"
+        if [ -n "\${MOCK_AUTH_BEFORE_RENAME:-}" ]; then
+            eval "\$MOCK_AUTH_BEFORE_RENAME"
+        fi
+        ;;
+esac
+exec "$REAL_MV" "\$@"
+EOF
+
+cat > "$MOCK_BIN/mount" <<'EOF'
+#!/bin/sh
+[ "$#" -eq 0 ] && exit 0
+exit 0
+EOF
+
+cat > "$MOCK_BIN/umount" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+
+cat > "$MOCK_BIN/uname" <<EOF
+#!/bin/sh
+if [ "\${1:-}" = "-n" ] && [ -n "\${MOCK_HOSTNAME_FILE:-}" ] && [ -f "\$MOCK_HOSTNAME_FILE" ]; then
+    cat "\$MOCK_HOSTNAME_FILE"
+    exit 0
+fi
+exec "$REAL_UNAME" "\$@"
+EOF
+
+cat > "$MOCK_BIN/hostname" <<'EOF'
+#!/bin/sh
+if [ "$#" -eq 0 ]; then
+    cat "${MOCK_HOSTNAME_FILE:-/etc/hostname}"
+    exit 0
+fi
+if [ -n "${MOCK_HOSTNAME_HOOK:-}" ]; then
+    sh -c "$MOCK_HOSTNAME_HOOK" sh "$1"
+fi
+printf '%s\n' "$1" > "$MOCK_HOSTNAME_FILE"
+echo "$1" >> "${HOSTNAME_LOG:-/dev/null}"
+exit 0
+EOF
+
+cat > "$MOCK_BIN/ifconfig" <<'EOF'
+#!/bin/sh
+_if_dir="${MOCK_NET_DIR:?}/ifaces"
+_if_ord="${MOCK_NET_DIR}/if_order"
+
+if [ "${1:-}" = "-l" ]; then
+    if [ -f "$_if_ord" ]; then
+        _out=""
+        while IFS= read -r _n; do
+            [ -f "$_if_dir/$_n" ] && _out="${_out}${_out:+ }${_n}"
+        done < "$_if_ord"
+        printf '%s\n' "$_out"
+    else
+        ls "$_if_dir" 2>/dev/null | tr '\n' ' ' | sed 's/ $/\n/'
+    fi
+    exit 0
+fi
+
+_dev="${1:-}"
+[ -n "$_dev" ] || exit 1
+_f="$_if_dir/$_dev"
+
+if [ "$#" -eq 1 ]; then
+    [ -f "$_f" ] || { echo "ifconfig: interface $_dev does not exist" >&2; exit 1; }
+    _flags=$(sed -n 's/^FLAGS=//p' "$_f" | head -n 1)
+    _mac=$(sed -n 's/^MAC=//p' "$_f" | head -n 1)
+    _descr=$(sed -n 's/^DESCR=//p' "$_f" | head -n 1)
+    if [ "$_flags" = "DOWN" ]; then
+        printf '%s: flags=8802<BROADCAST,SIMPLEX,MULTICAST> metric 0 mtu 1500\n' "$_dev"
+    else
+        printf '%s: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> metric 0 mtu 1500\n' "$_dev"
+    fi
+    [ -n "$_descr" ] && printf '\tdescription: %s\n' "$_descr"
+    [ -n "$_mac" ] && printf '\tether %s\n' "$_mac"
+    grep '^IP=' "$_f" | while IFS='=' read -r _k _val; do
+        _ip="${_val%%|*}"
+        _mask="${_val#*|}"
+        printf '\tinet %s netmask %s broadcast 255.255.255.255\n' "$_ip" "$_mask"
+    done
+    exit 0
+fi
+
+shift
+[ -f "$_f" ] || { echo "ifconfig: interface $_dev does not exist" >&2; exit 1; }
+_cmd="$*"
+case "$_cmd" in
+    *" down"*|"down"|*" delete"*|"delete")
+        echo "FORBIDDEN ifconfig $_dev $_cmd" >> "${FORBIDDEN_OPS_LOG:-/dev/null}"
+        echo "ifconfig $_dev $_cmd" >> "${IFACE_LOG:-/dev/null}"
+        exit 1
+        ;;
+esac
+echo "ifconfig $_dev $_cmd" >> "${IFACE_LOG:-/dev/null}"
+
+_cur_mac=$(sed -n 's/^MAC=//p' "$_f" | head -n 1)
+_cur_flags=$(sed -n 's/^FLAGS=//p' "$_f" | head -n 1)
+_cur_descr=$(sed -n 's/^DESCR=//p' "$_f" | head -n 1)
+
+if [ "${1:-}" = "ether" ] && [ "$#" -ge 2 ]; then
+    _tmp="${_f}.tmp.$$"
+    {
+        printf 'MAC=%s\n' "$2"
+        printf 'FLAGS=%s\n' "${_cur_flags:-UP}"
+        printf 'DESCR=%s\n' "$_cur_descr"
+        grep '^IP=' "$_f" || true
+    } > "$_tmp" && /bin/mv "$_tmp" "$_f"
+    exit 0
+fi
+
+if [ "${1:-}" = "description" ] && [ "$#" -ge 2 ]; then
+    _tmp="${_f}.tmp.$$"
+    {
+        printf 'MAC=%s\n' "$_cur_mac"
+        printf 'FLAGS=%s\n' "${_cur_flags:-UP}"
+        printf 'DESCR=%s\n' "$2"
+        grep '^IP=' "$_f" || true
+    } > "$_tmp" && /bin/mv "$_tmp" "$_f"
+    exit 0
+fi
+
+if [ "${1:-}" = "inet" ] && [ "${3:-}" = "-alias" ]; then
+    _del_ip="$2"
+    _tmp="${_f}.tmp.$$"
+    {
+        printf 'MAC=%s\n' "$_cur_mac"
+        printf 'FLAGS=%s\n' "${_cur_flags:-UP}"
+        printf 'DESCR=%s\n' "$_cur_descr"
+        grep '^IP=' "$_f" | grep -Fv "IP=${_del_ip}|" || true
+    } > "$_tmp" && /bin/mv "$_tmp" "$_f"
+    exit 0
+fi
+
+if [ "${1:-}" = "inet" ] && [ "${3:-}" = "netmask" ] && [ "$#" -ge 4 ]; then
+    _new_ip="$2"
+    _new_mask="$4"
+    _is_alias=0
+    _new_descr="$_cur_descr"
+    shift 4
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            alias) _is_alias=1 ;;
+            description) shift; [ "$#" -gt 0 ] && _new_descr="$1" ;;
+        esac
+        shift || true
+    done
+    _tmp="${_f}.tmp.$$"
+    {
+        printf 'MAC=%s\n' "$_cur_mac"
+        printf 'FLAGS=%s\n' "${_cur_flags:-UP}"
+        printf 'DESCR=%s\n' "$_new_descr"
+        if [ "$_is_alias" -eq 1 ]; then
+            grep '^IP=' "$_f" || true
+            if ! grep -Fq "IP=${_new_ip}|" "$_f"; then
+                printf 'IP=%s|%s\n' "$_new_ip" "$_new_mask"
+            fi
+        else
+            printf 'IP=%s|%s\n' "$_new_ip" "$_new_mask"
+            grep '^IP=' "$_f" | sed -n '2,$p' || true
+        fi
+    } > "$_tmp" && /bin/mv "$_tmp" "$_f"
+    exit 0
+fi
+exit 0
+EOF
+
+cat > "$MOCK_BIN/netstat" <<'EOF'
+#!/bin/sh
+echo "Routing tables"
+echo "Internet:"
+echo "Destination        Gateway            Netif"
+if [ -f "${MOCK_ROUTES_FILE:-}" ]; then
+    cat "$MOCK_ROUTES_FILE"
+fi
+exit 0
+EOF
+
+cat > "$MOCK_BIN/route" <<'EOF'
+#!/bin/sh
+_rf="${MOCK_ROUTES_FILE:?}"
+if [ "${1:-}" = "flush" ]; then
+    echo "FORBIDDEN route flush" >> "${FORBIDDEN_OPS_LOG:-/dev/null}"
+    echo "route $*" >> "${ROUTE_LOG:-/dev/null}"
+    exit 1
+fi
+echo "route $*" >> "${ROUTE_LOG:-/dev/null}"
+if [ "${1:-}" = "delete" ] && [ "${2:-}" = "default" ]; then
+    _tmp="${_rf}.tmp.$$"
+    grep -v '^default[[:space:]]' "$_rf" > "$_tmp" || true
+    /bin/mv "$_tmp" "$_rf"
+    exit 0
+fi
+if [ "${1:-}" = "add" ] && [ "${2:-}" = "default" ] && [ -n "${3:-}" ]; then
+    _gw="$3"
+    _tmp="${_rf}.tmp.$$"
+    {
+        printf 'default\t%s\twan\n' "$_gw"
+        grep -v '^default[[:space:]]' "$_rf" || true
+    } > "$_tmp" && /bin/mv "$_tmp" "$_rf"
+    exit 0
+fi
+exit 0
+EOF
+
+cat > "$MOCK_BIN/pfSsh.php" <<EOF
+#!/bin/sh
+if [ "\${1:-}" = "playback" ] && [ "\${2:-}" = "restartallwan" ]; then
+    [ -n "\${RESTART_COUNT_FILE:-}" ] && echo 1 >> "\$RESTART_COUNT_FILE"
+    exit 0
+fi
+if [ "\${1:-}" = "playback" ] && [ "\${2:-}" = "ChangePassTool" ]; then
+    [ -n "\${CHANGEPASS_COUNT_FILE:-}" ] && echo 1 >> "\$CHANGEPASS_COUNT_FILE"
+fi
+"$PHP_REAL" -d "include_path=$INC_DIR" "$INC_DIR/pfSsh_runner.php" "\$@"
+EOF
+
+cat > "$MOCK_BIN/rc.reload_all" <<'EOF'
+#!/bin/sh
+[ -n "${RELOAD_ALL_COUNT_FILE:-}" ] && echo 1 >> "$RELOAD_ALL_COUNT_FILE"
+exit 0
+EOF
+
+cat > "$MOCK_BIN/pfctl" <<'EOF'
+#!/bin/sh
+echo "pfctl $*" >> "${PFCTL_LOG:-/dev/null}"
+_pfs="${MOCK_PFCTL_STATE_FILE:-}"
+if [ "${1:-}" = "-s" ] && [ "${2:-}" = "info" ]; then
+    _st="Enabled"
+    [ -n "$_pfs" ] && [ -f "$_pfs" ] && _st=$(cat "$_pfs")
+    echo "Status: $_st"
+    exit 0
+fi
+if [ "${1:-}" = "-d" ] && [ -n "$_pfs" ]; then
+    echo "Disabled" > "$_pfs"
+elif [ "${1:-}" = "-e" ] && [ -n "$_pfs" ]; then
+    echo "Enabled" > "$_pfs"
+fi
+exit 0
+EOF
+
+chmod +x "$MOCK_BIN"/*
+export PATH="$MOCK_BIN:$PATH"
+
+file_md5() { "$REAL_MD5SUM" "$1" | awk '{print $1}'; }
+xsel() { "$REAL_XMLSTARLET" sel -t -v "$1" "$2"; }
+xcount() { "$REAL_XMLSTARLET" sel -t -v "count($1)" "$2"; }
+count_lines() { if [ -f "$1" ]; then wc -l < "$1" | awk '{print $1}'; else echo 0; fi; }
+file_stamp() { stat -c '%i:%Y:%y:%s' "$1" 2>/dev/null || stat -f '%i:%Fm:%z' "$1" 2>/dev/null; }
+iface_primary_ip() { sed -n 's/^IP=\([^|]*\)|.*/\1/p' "$MOCK_NET_DIR/ifaces/$1" 2>/dev/null | head -n 1; }
+iface_has_ip() { grep -Fq "IP=$2|$3" "$MOCK_NET_DIR/ifaces/$1" 2>/dev/null; }
+iface_descr() { sed -n 's/^DESCR=//p' "$MOCK_NET_DIR/ifaces/$1" 2>/dev/null | head -n 1; }
+cur_default_gw() { awk '/^default[[:space:]]/{print $2; exit}' "$MOCK_ROUTES_FILE" 2>/dev/null; }
+cur_hostname() { cat "$MOCK_HOSTNAME_FILE" 2>/dev/null; }
+
+add_iface() {
+    _ai_if="$1"; _ai_mac="$2"; _ai_fl="$3"; _ai_des="$4"
+    _ai_ip="${5:-}"; _ai_mask="${6:-}"
+    _ai_al_ip="${7:-}"; _ai_al_mask="${8:-}"
+    printf '%s\n' "$_ai_if" >> "$MOCK_NET_DIR/if_order"
+    {
+        printf 'MAC=%s\n' "$_ai_mac"
+        printf 'FLAGS=%s\n' "$_ai_fl"
+        printf 'DESCR=%s\n' "$_ai_des"
+        [ -n "$_ai_ip" ] && printf 'IP=%s|%s\n' "$_ai_ip" "$_ai_mask"
+        [ -n "$_ai_al_ip" ] && printf 'IP=%s|%s\n' "$_ai_al_ip" "$_ai_al_mask"
+    } > "$MOCK_NET_DIR/ifaces/$_ai_if"
+}
+
+remove_iface() {
+    rm -f "$MOCK_NET_DIR/ifaces/$1"
+}
+
+build_xml() {
+    h=$("$PHP_REAL" -r 'echo password_hash("initial_password", PASSWORD_BCRYPT);')
+    sed "s|__BCRYPT_HASH__|$h|" "$FIXTURE_XML" | awk '/<\/pfsense>/{print "  <revision><time>1000</time><description>old</description><username>init</username></revision>"} {print}' > "$1"
+}
+
+reset_env() {
+    for v in MOCK_HOSTNAME_HOOK PFCTX_EVENT_TYPE PFCTX_MAX_RERUNS PFCTX_RERUN_COUNT \
+             PFCTX_NOW_EPOCH PFCTX_NO_ENQUEUE_ON_BUSY PFCTX_CLAIMED_EVENTS \
+             PFCTX_LOCK_INHERITED _pfctx_rl_dir _pfctx_rl_pid \
+             PFCTX_ERROR_CLASS PFCTX_ERROR_REASON \
+             PFCTX_NET_SNAPSHOT_DIR PFCTX_NET_JOURNAL PFCTX_RECOVERY_STATE \
+             _PFCTX_COMMIT_BASELINE_HASH XML_BASELINE_FILE XML_BASELINE_HASH XML_BASELINE_TRACKED; do
+        unset "$v" 2>/dev/null || true
+    done
+}
+
+setup_sandbox() {
+    d="$TMPDIR_ROOT/$1"
+    mkdir -p "$d/backup" "$d/tmp" "$d/mnt" "$d/modules" "$d/events" "$d/net/ifaces"
+    reset_env
+    xml_file="$d/config.xml"
+    LOG="$d/ctx.log"
+    PID="$d/net.pid"
+    build_xml "$xml_file"
+    : > "$LOG"
+    : > "$d/firstboot"
+    printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > "$d/resolv.conf"
+    : > "$d/net/if_order"
+    printf 'old-host\n' > "$d/net/hostname"
+    printf 'default\t10.0.0.1\twan\n' > "$d/net/routes"
+
+    export TMPDIR="$d/tmp"
+    export PFCTX_CONFIG_LOCK="$d/config.lock"
+    export PFCTX_CONFIG_CACHE="$d/config.cache"
+    export PFCTX_RUN_LOCK="$d/pfcontext.lock"
+    export PFCTX_EVENT_DIR="$d/events"
+    export PFCTX_LOCK_TIMEOUT=5
+    export PFCTX_MODULES_DIR="$d/modules"
+    export PFCTX_CONTEXT_BIN="$d/ContextOnly"
+    export PFCTX_LOG="$LOG"
+    export PFCTX_DNS_PENDING_FILE="$d/pfcontext.dns.pending"
+    export AUTHORIZED_KEYS_FILE="$d/authorized_keys"
+    export MOCK_XML_FILE="$xml_file"
+    export MOCK_NET_DIR="$d/net"
+    export MOCK_HOSTNAME_FILE="$d/net/hostname"
+    export MOCK_ROUTES_FILE="$d/net/routes"
+    export MOCK_PFCTL_STATE_FILE="$d/pfctl.state"
+    echo "Enabled" > "$MOCK_PFCTL_STATE_FILE"
+
+    export MV_COUNT_FILE="$d/mv.cnt"
+    export RESTART_COUNT_FILE="$d/restart.cnt"
+    export RELOAD_ALL_COUNT_FILE="$d/reload_all.cnt"
+    export CHANGEPASS_COUNT_FILE="$d/changepass.cnt"
+    export SSH_TMP_COUNT_FILE="$d/sshtmp.cnt"
+    export RESOLV_WRITE_COUNT_FILE="$d/resolv.cnt"
+    export AUTH_KEYS_WRITE_COUNT_FILE="$d/authkeys.cnt"
+    export IFACE_LOG="$d/iface.log"
+    export ROUTE_LOG="$d/route.log"
+    export HOSTNAME_LOG="$d/hostname.log"
+    export PFCTL_LOG="$d/pfctl.log"
+    export XML_ED_LOG="$d/xmled.log"
+    export FORBIDDEN_OPS_LOG="$d/forbidden.log"
+    reset_counters
+
+    for m in "$SRC_DIR/etc/context.d/modules/"*.sh; do
+        [ -f "$m" ] || continue
+        mb=$(basename "$m")
+        sed -e "s|/etc/context.d/modules/|$d/modules/|g" \
+            -e "s|/etc/context.d/ContextOnly|$d/ContextOnly|g" \
+            -e "s|/var/run/pfcontext.lock|$d/pfcontext.lock|g" \
+            -e "s|/var/run/pfcontext.events|$d/events|g" \
+            -e "s|/var/run/pfctlcontext.pid|$d/pfctlcontext.pid|g" \
+            -e "s|/var/run/pfcontext.dns.pending|$d/pfcontext.dns.pending|g" \
+            -e "s|/etc/rc.reload_all|$MOCK_BIN/rc.reload_all|g" \
+            -e "s|/var/log/context.log|$d/ctx.log|g" \
+            -e "s|/etc/resolv.conf|$d/resolv.conf|g" \
+            -e "s|^PATH=.*|PATH=$MOCK_BIN:/usr/bin:/bin|" \
+            "$m" > "$d/modules/$mb"
+        chmod +x "$d/modules/$mb"
+    done
+    [ -f "$SRC_DIR/etc/context.d/VERSION" ] && cp "$SRC_DIR/etc/context.d/VERSION" "$d/VERSION"
+
+    sed -e "s|/cf/conf/config.xml|$d/config.xml|g" \
+        -e "s|/cf/conf/backup/|$d/backup/|g" \
+        -e "s|/var/log/context.log|$d/ctx.log|g" \
+        -e "s|/etc/context.d/net.pid|$d/net.pid|g" \
+        -e "s|/etc/context.d/firstboot|$d/firstboot|g" \
+        -e "s|/etc/context.d/modules/|$d/modules/|g" \
+        -e "s|/mnt/context|$d/mnt|g" \
+        -e "s|/etc/resolv.conf|$d/resolv.conf|g" \
+        -e "s|^PATH=.*|PATH=$MOCK_BIN:/usr/bin:/bin|" \
+        "$CONTEXT_ONLY" > "$d/ContextOnly"
+    chmod +x "$d/ContextOnly"
+}
+
+reset_counters() {
+    : > "$MV_COUNT_FILE"; : > "$RESTART_COUNT_FILE"; : > "$RELOAD_ALL_COUNT_FILE"
+    : > "$CHANGEPASS_COUNT_FILE"; : > "$SSH_TMP_COUNT_FILE"; : > "$RESOLV_WRITE_COUNT_FILE"
+    : > "$AUTH_KEYS_WRITE_COUNT_FILE"
+    : > "$IFACE_LOG"; : > "$ROUTE_LOG"; : > "$HOSTNAME_LOG"; : > "$PFCTL_LOG"
+    : > "$XML_ED_LOG"; : > "$FORBIDDEN_OPS_LOG"
+}
+
+run_sandbox() {
+    sh "$d/ContextOnly"
+}
+
+run_queue() {
+    sh "$d/modules/queue-runner.sh"
+}
+
+SSH_TEST_KEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockStage53TestKey0000000000000000000001 admin@test"
+
+# ---------------------------------------------------------------- 1
+# Full end-to-end idempotency on repeated unchanged context (all subsystems)
+t01() {
+    setup_sandbox t01
+    add_iface vtnet0 "02:00:00:00:4f:83" UP "" "10.0.0.10" "255.255.255.0"
+    add_iface vtnet1 "02:00:00:00:c9:0f" UP "" "192.168.10.1" "255.255.255.0"
+    echo "add" > "$PID"
+    cat > "$d/mnt/context.sh" <<EOF
+SET_HOSTNAME="idemp-full-01"
+PASSWORD="Strong!Pass53"
+SSH_PUBLIC_KEY="$SSH_TEST_KEY"
+BLOCK_PRIVATE_NETWORKS="YES"
+BLOCK_BOGON_NETWORKS="NO"
+PFCTL="NO"
+ETH0_MAC="02:00:00:00:4f:83"
+ETH0_IP="198.18.79.131"
+ETH0_MASK="255.255.255.0"
+ETH0_GATEWAY="198.18.79.1"
+ETH0_TYPE="wan"
+ETH0_DNS="8.8.8.8 1.1.1.1"
+ETH1_MAC="02:00:00:00:c9:0f"
+ETH1_IP="10.201.0.15"
+ETH1_MASK="255.255.255.0"
+ETH1_TYPE="lan"
+EOF
+    run_sandbox || return 1
+    xml_md5=$(file_md5 "$xml_file")
+    res_md5=$(file_md5 "$d/resolv.conf")
+    ak_stamp=$(file_stamp "$AUTHORIZED_KEYS_FILE")
+    pf_stamp=$(file_stamp "$d/pfctlcontext.pid")
+    sleep 1
+    reset_counters
+    run_sandbox || return 1
+    [ "$(count_lines "$IFACE_LOG")" -eq 0 ] \
+        && [ "$(count_lines "$ROUTE_LOG")" -eq 0 ] \
+        && [ "$(count_lines "$HOSTNAME_LOG")" -eq 0 ] \
+        && [ "$(count_lines "$RESOLV_WRITE_COUNT_FILE")" -eq 0 ] \
+        && [ "$(count_lines "$MV_COUNT_FILE")" -eq 0 ] \
+        && [ "$(count_lines "$RESTART_COUNT_FILE")" -eq 0 ] \
+        && [ "$(count_lines "$RELOAD_ALL_COUNT_FILE")" -eq 0 ] \
+        && [ "$(count_lines "$CHANGEPASS_COUNT_FILE")" -eq 0 ] \
+        && [ "$(count_lines "$SSH_TMP_COUNT_FILE")" -eq 0 ] \
+        && [ "$(count_lines "$AUTH_KEYS_WRITE_COUNT_FILE")" -eq 0 ] \
+        && ! grep -Eq 'pfctl -(d|e)' "$PFCTL_LOG" \
+        && [ "$(file_md5 "$xml_file")" = "$xml_md5" ] \
+        && [ "$(file_md5 "$d/resolv.conf")" = "$res_md5" ] \
+        && [ "$(file_stamp "$AUTHORIZED_KEYS_FILE")" = "$ak_stamp" ] \
+        && [ "$(file_stamp "$d/pfctlcontext.pid")" = "$pf_stamp" ]
+}
+
+# ---------------------------------------------------------------- 2
+# Unchanged context against WebGUI-formatted config.xml (extra tags + formatting preserved, 0 xml ed)
+t02() {
+    setup_sandbox t02
+    add_iface vtnet0 "02:00:00:00:4f:83" UP "WAN" "198.18.79.131" "255.255.255.0"
+    add_iface vtnet1 "02:00:00:00:c9:0f" UP "LAN" "10.201.0.15" "255.255.255.0"
+    printf 'webgui-host-02\n' > "$d/net/hostname"
+    printf 'nameserver 208.67.220.220\nnameserver 8.8.8.8\n' > "$d/resolv.conf"
+    printf 'default\t198.18.79.1\twan\n' > "$d/net/routes"
+    h=$("$PHP_REAL" -r 'echo password_hash("initial_password", PASSWORD_BCRYPT);')
+    cat > "$xml_file" <<EOF
+<?xml version="1.0"?>
+<pfsense>
+  <system>
+    <hostname>webgui-host-02</hostname>
+    <domain>corp.local</domain>
+    <dnsserver>208.67.220.220</dnsserver>
+    <dnsserver>8.8.8.8</dnsserver>
+    <dnsallowoverride></dnsallowoverride>
+    <user>
+      <name>admin</name>
+      <bcrypt-hash>${h}</bcrypt-hash>
+      <uid>0</uid>
+    </user>
+  </system>
+  <interfaces>
+    <wan>
+      <enable></enable>
+      <if>vtnet0</if>
+      <descr><![CDATA[WAN]]></descr>
+      <spoofmac>02:00:00:00:4f:83</spoofmac>
+      <ipaddr>198.18.79.131</ipaddr>
+      <subnet>24</subnet>
+      <gateway>WANGW</gateway>
+      <ipaddrv6>dhcp6</ipaddrv6>
+      <mtu>1500</mtu>
+      <blockpriv></blockpriv>
+      <blockbogons></blockbogons>
+    </wan>
+    <lan>
+      <enable></enable>
+      <if>vtnet1</if>
+      <descr><![CDATA[LAN]]></descr>
+      <spoofmac>02:00:00:00:c9:0f</spoofmac>
+      <ipaddr>10.201.0.15</ipaddr>
+      <subnet>24</subnet>
+    </lan>
+  </interfaces>
+  <gateways>
+    <gateway_item>
+      <interface>wan</interface>
+      <gateway>198.18.79.1</gateway>
+      <name>WANGW</name>
+      <weight>1</weight>
+      <ipprotocol>inet</ipprotocol>
+    </gateway_item>
+    <defaultgw4>WANGW</defaultgw4>
+  </gateways>
+</pfsense>
+EOF
+    xml_md5=$(file_md5 "$xml_file")
+    cat > "$d/mnt/context.sh" <<'EOF'
+SET_HOSTNAME="webgui-host-02"
+ETH0_MAC="02:00:00:00:4f:83"
+ETH0_IP="198.18.79.131"
+ETH0_MASK="255.255.255.0"
+ETH0_GATEWAY="198.18.79.1"
+ETH0_TYPE="wan"
+ETH0_DNS="208.67.220.220 8.8.8.8"
+ETH1_MAC="02:00:00:00:c9:0f"
+ETH1_IP="10.201.0.15"
+ETH1_MASK="255.255.255.0"
+ETH1_TYPE="lan"
+EOF
+    reset_counters
+    run_sandbox || return 1
+    [ "$(count_lines "$XML_ED_LOG")" -eq 0 ] \
+        && [ "$(count_lines "$MV_COUNT_FILE")" -eq 0 ] \
+        && [ "$(count_lines "$IFACE_LOG")" -eq 0 ] \
+        && [ "$(count_lines "$RESTART_COUNT_FILE")" -eq 0 ] \
+        && [ "$(file_md5 "$xml_file")" = "$xml_md5" ]
+}
+
+# ---------------------------------------------------------------- 3
+# Unchanged context WITH net.pid present -> 0 ifconfig writes, 0 mv, 0 restarts, net.pid removed
+t03() {
+    setup_sandbox t03
+    add_iface re0 "02:00:00:00:00:11" UP "" "10.0.0.10" "255.255.255.0"
+    cat > "$d/mnt/context.sh" <<'EOF'
+ETH0_MAC="02:00:00:00:00:11"
+ETH0_IP="203.0.113.3"
+ETH0_MASK="255.255.255.0"
+ETH0_GATEWAY="203.0.113.1"
+ETH0_TYPE="wan"
+EOF
+    run_sandbox || return 1
+    reset_counters
+    echo "add" > "$PID"
+    run_sandbox || return 1
+    [ "$(count_lines "$IFACE_LOG")" -eq 0 ] \
+        && [ "$(count_lines "$MV_COUNT_FILE")" -eq 0 ] \
+        && [ "$(count_lines "$RESTART_COUNT_FILE")" -eq 0 ] \
+        && [ ! -f "$PID" ]
+}
+
+# ---------------------------------------------------------------- 4
+# ETHx + ETHERNETx coexistence: ETHx takes precedence over ETHERNETx, no duplicate assignment
+t04() {
+    setup_sandbox t04
+    add_iface vtnet0 "02:00:00:00:00:10" UP "" "10.0.0.10" "255.255.255.0"
+    add_iface vtnet1 "02:00:00:00:00:20" UP "" "10.0.0.20" "255.255.255.0"
+    cat > "$d/mnt/context.sh" <<'EOF'
+ETH0_MAC="02:00:00:00:00:10"
+ETH0_IP="198.51.100.10"
+ETH0_MASK="255.255.255.0"
+ETH0_TYPE="wan"
+ETHERNET0_MAC="02:00:00:00:00:10"
+ETHERNET0_IP="198.51.100.99"
+ETHERNET0_MASK="255.255.255.0"
+ETHERNET0_TYPE="opt5"
+ETHERNET0_DNS="9.9.9.9 1.1.1.1"
+ETHERNET1_MAC="02:00:00:00:00:20"
+ETHERNET1_IP="192.168.50.1"
+ETHERNET1_MASK="255.255.255.0"
+ETHERNET1_TYPE="lan"
+EOF
+    run_sandbox || return 1
+    [ "$(iface_primary_ip vtnet0)" = "198.51.100.10" ] \
+        && [ "$(iface_primary_ip vtnet1)" = "192.168.50.1" ] \
+        && [ "$(xsel '//interfaces/wan/ipaddr' "$xml_file")" = "198.51.100.10" ] \
+        && [ "$(xsel '//interfaces/lan/ipaddr' "$xml_file")" = "192.168.50.1" ] \
+        && [ "$(xcount '//interfaces/*' "$xml_file")" -eq 2 ] \
+        && grep -Fxq "nameserver 9.9.9.9" "$d/resolv.conf" || return 1
+    reset_counters
+    run_sandbox || return 1
+    [ "$(count_lines "$IFACE_LOG")" -eq 0 ] \
+        && [ "$(count_lines "$MV_COUNT_FILE")" -eq 0 ] \
+        && [ "$(count_lines "$RESTART_COUNT_FILE")" -eq 0 ]
+}
+
+# ---------------------------------------------------------------- 5
+# Duplicate MAC in context AND virtual VLAN sharing parent MAC -> physical assigned once, VLAN untouched
+t05() {
+    setup_sandbox t05
+    add_iface vtnet0 "02:00:00:00:00:11" UP "" "10.0.0.10" "255.255.255.0"
+    add_iface "vtnet0.100" "02:00:00:00:00:11" UP "VLAN100" "172.16.100.1" "255.255.255.0"
+    cat > "$d/mnt/context.sh" <<'EOF'
+ETH0_MAC="02:00:00:00:00:11"
+ETH0_IP="198.51.100.5"
+ETH0_MASK="255.255.255.0"
+ETH0_TYPE="wan"
+ETH1_MAC="02:00:00:00:00:11"
+ETH1_IP="192.168.99.5"
+ETH1_MASK="255.255.255.0"
+ETH1_TYPE="lan"
+EOF
+    run_sandbox || return 1
+    [ "$(iface_primary_ip vtnet0)" = "198.51.100.5" ] \
+        && [ "$(iface_primary_ip "vtnet0.100")" = "172.16.100.1" ] \
+        && [ "$(iface_descr "vtnet0.100")" = "VLAN100" ] \
+        && [ "$(xcount '//interfaces/*' "$xml_file")" -eq 1 ] \
+        && [ "$(xsel '//interfaces/wan/if' "$xml_file")" = "vtnet0" ]
+}
+
+# ---------------------------------------------------------------- 6
+# Multi-driver MAC matching (vtnet0/re0/em0/vmx0) & NIC rename vtnet0 -> re0 with same MAC (no net.pid)
+t06() {
+    setup_sandbox t06
+    add_iface vtnet0 "02:00:00:00:00:01" UP "" "10.0.0.1" "255.255.255.0"
+    add_iface em0 "02:00:00:00:00:02" UP "" "10.0.0.2" "255.255.255.0"
+    add_iface vmx0 "02:00:00:00:00:03" UP "" "10.0.0.3" "255.255.255.0"
+    cat > "$d/mnt/context.sh" <<'EOF'
+ETH0_MAC="02:00:00:00:00:01"
+ETH0_IP="198.51.100.1"
+ETH0_MASK="255.255.255.0"
+ETH0_TYPE="wan"
+ETH1_MAC="02:00:00:00:00:02"
+ETH1_IP="192.168.1.1"
+ETH1_MASK="255.255.255.0"
+ETH1_TYPE="lan"
+ETH2_MAC="02:00:00:00:00:03"
+ETH2_IP="172.16.10.1"
+ETH2_MASK="255.255.255.0"
+ETH2_TYPE="opt1"
+EOF
+    run_sandbox || return 1
+    [ "$(xsel '//interfaces/wan/if' "$xml_file")" = "vtnet0" ] \
+        && [ "$(xsel '//interfaces/lan/if' "$xml_file")" = "em0" ] \
+        && [ "$(xsel '//interfaces/opt1/if' "$xml_file")" = "vmx0" ] || return 1
+
+    # Simulate hypervisor NIC driver change vtnet0 -> re0 preserving MAC, WITHOUT net.pid
+    remove_iface vtnet0
+    add_iface re0 "02:00:00:00:00:01" UP "" "10.0.0.1" "255.255.255.0"
+    run_sandbox || return 1
+    [ "$(xsel '//interfaces/wan/if' "$xml_file")" = "re0" ] \
+        && [ "$(iface_primary_ip re0)" = "198.51.100.1" ] \
+        && [ "$(xcount '//interfaces/*' "$xml_file")" -eq 3 ]
+}
+
+# ---------------------------------------------------------------- 7
+# IP and netmask change WITHOUT net.pid and WITH unchanged description=WAN
+t07() {
+    setup_sandbox t07
+    add_iface re0 "02:00:00:00:00:11" UP "" "10.0.0.10" "255.255.255.0"
+    cat > "$d/mnt/context.sh" <<'EOF'
+ETH0_MAC="02:00:00:00:00:11"
+ETH0_IP="198.51.100.10"
+ETH0_MASK="255.255.255.0"
+ETH0_TYPE="wan"
+EOF
+    run_sandbox || return 1
+    cat > "$d/mnt/context.sh" <<'EOF'
+ETH0_MAC="02:00:00:00:00:11"
+ETH0_IP="203.0.113.77"
+ETH0_MASK="255.255.255.128"
+ETH0_TYPE="wan"
+EOF
+    run_sandbox || return 1
+    [ "$(iface_primary_ip re0)" = "203.0.113.77" ] \
+        && iface_has_ip re0 "203.0.113.77" "255.255.255.128" \
+        && [ "$(xsel '//interfaces/wan/ipaddr' "$xml_file")" = "203.0.113.77" ] \
+        && [ "$(xsel '//interfaces/wan/subnet' "$xml_file")" = "25" ]
+}
+
+# ---------------------------------------------------------------- 8
+# Role change (opt1 -> wan) and role swap (wan <-> lan) WITHOUT net.pid
+t08() {
+    setup_sandbox t08
+    add_iface vtnet0 "02:00:00:00:00:11" UP "" "10.0.0.1" "255.255.255.0"
+    add_iface vtnet1 "02:00:00:00:00:22" UP "" "10.0.0.2" "255.255.255.0"
+    cat > "$d/mnt/context.sh" <<'EOF'
+ETH0_MAC="02:00:00:00:00:11"
+ETH0_IP="198.51.100.1"
+ETH0_MASK="255.255.255.0"
+ETH0_TYPE="opt1"
+ETH1_MAC="02:00:00:00:00:22"
+ETH1_IP="192.168.1.1"
+ETH1_MASK="255.255.255.0"
+ETH1_TYPE="lan"
+EOF
+    run_sandbox || return 1
+    [ "$(xcount '//interfaces/opt1' "$xml_file")" -eq 1 ] || return 1
+
+    # Change opt1 -> wan and swap wan <-> lan WITHOUT net.pid
+    cat > "$d/mnt/context.sh" <<'EOF'
+ETH0_MAC="02:00:00:00:00:11"
+ETH0_IP="198.51.100.1"
+ETH0_MASK="255.255.255.0"
+ETH0_TYPE="wan"
+ETH1_MAC="02:00:00:00:00:22"
+ETH1_IP="192.168.1.1"
+ETH1_MASK="255.255.255.0"
+ETH1_TYPE="lan"
+EOF
+    run_sandbox || return 1
+    [ "$(xcount '//interfaces/opt1' "$xml_file")" -eq 0 ] \
+        && [ "$(xsel '//interfaces/wan/if' "$xml_file")" = "vtnet0" ] \
+        && [ "$(xsel '//interfaces/lan/if' "$xml_file")" = "vtnet1" ] || return 1
+
+    cat > "$d/mnt/context.sh" <<'EOF'
+ETH0_MAC="02:00:00:00:00:11"
+ETH0_IP="192.168.1.1"
+ETH0_MASK="255.255.255.0"
+ETH0_TYPE="lan"
+ETH1_MAC="02:00:00:00:00:22"
+ETH1_IP="198.51.100.2"
+ETH1_MASK="255.255.255.0"
+ETH1_TYPE="wan"
+EOF
+    run_sandbox || return 1
+    [ "$(xsel '//interfaces/wan/if' "$xml_file")" = "vtnet1" ] \
+        && [ "$(xsel '//interfaces/lan/if' "$xml_file")" = "vtnet0" ] \
+        && [ "$(iface_primary_ip vtnet1)" = "198.51.100.2" ] \
+        && [ "$(iface_primary_ip vtnet0)" = "192.168.1.1" ] \
+        && [ "$(xcount '//interfaces/*' "$xml_file")" -eq 2 ]
+}
+
+# ---------------------------------------------------------------- 9
+# Runtime vs XML drift detection WITHOUT net.pid
+t09() {
+    # (a) Runtime IP drifted while XML matches context -> runtime repaired
+    setup_sandbox t09a
+    add_iface re0 "02:00:00:00:00:11" UP "" "10.0.0.10" "255.255.255.0"
+    cat > "$d/mnt/context.sh" <<'EOF'
+ETH0_MAC="02:00:00:00:00:11"
+ETH0_IP="198.51.100.9"
+ETH0_MASK="255.255.255.0"
+ETH0_TYPE="wan"
+EOF
+    run_sandbox || return 1
+    printf 'MAC=02:00:00:00:00:11\nFLAGS=UP\nDESCR=WAN\nIP=172.16.0.99|255.255.255.0\n' > "$d/net/ifaces/re0"
+    reset_counters
+    run_sandbox || return 1
+    [ "$(iface_primary_ip re0)" = "198.51.100.9" ] \
+        && [ "$(count_lines "$IFACE_LOG")" -ge 1 ] \
+        && [ "$(count_lines "$MV_COUNT_FILE")" -eq 0 ] || return 1
+
+    # (b) XML IP/subnet drifted while runtime matches context & description -> XML repaired, 0 ifconfig writes
+    setup_sandbox t09b
+    add_iface re0 "02:00:00:00:00:11" UP "" "10.0.0.10" "255.255.255.0"
+    cat > "$d/mnt/context.sh" <<'EOF'
+ETH0_MAC="02:00:00:00:00:11"
+ETH0_IP="198.51.100.9"
+ETH0_MASK="255.255.255.0"
+ETH0_TYPE="wan"
+EOF
+    run_sandbox || return 1
+    "$REAL_XMLSTARLET" ed -L -u "//interfaces/wan/ipaddr" -v "10.0.0.10" -u "//interfaces/wan/subnet" -v "8" "$xml_file"
+    reset_counters
+    run_sandbox || return 1
+    [ "$(xsel '//interfaces/wan/ipaddr' "$xml_file")" = "198.51.100.9" ] \
+        && [ "$(xsel '//interfaces/wan/subnet' "$xml_file")" = "24" ] \
+        && [ "$(count_lines "$IFACE_LOG")" -eq 0 ] \
+        && [ "$(count_lines "$MV_COUNT_FILE")" -eq 1 ] \
+        && [ "$(count_lines "$RESTART_COUNT_FILE")" -eq 1 ]
+}
+
+# ---------------------------------------------------------------- 10
+# SIGKILL after runtime changes before XML commit WITH ABSENT net.pid (+ WebGUI & third-party preserved)
+t10() {
+    setup_sandbox t10
+    add_iface vtnet0 "02:00:00:00:00:11" UP "OPT1" "10.0.0.10" "255.255.255.0"
+    add_iface em1 "02:00:00:00:00:33" UP "DMZ" "172.16.1.1" "255.255.255.0"
+    "$REAL_XMLSTARLET" ed -L \
+        -u "//system/domain" -v "webgui-edit.local" \
+        -s "//interfaces" -t elem -n opt1 -v "" \
+        -s "//interfaces/opt1" -t elem -n descr -v "OPT1" \
+        -s "//interfaces/opt1" -t elem -n enable -v "" \
+        -s "//interfaces/opt1" -t elem -n ipaddr -v "10.0.0.10" \
+        -s "//interfaces/opt1" -t elem -n if -v "vtnet0" \
+        -s "//interfaces/opt1" -t elem -n spoofmac -v "02:00:00:00:00:11" \
+        -s "//interfaces/opt1" -t elem -n subnet -v "24" \
+        -s "//interfaces" -t elem -n opt2 -v "" \
+        -s "//interfaces/opt2" -t elem -n descr -v "DMZ" \
+        -s "//interfaces/opt2" -t elem -n enable -v "" \
+        -s "//interfaces/opt2" -t elem -n ipaddr -v "172.16.1.1" \
+        -s "//interfaces/opt2" -t elem -n if -v "em1" \
+        -s "//interfaces/opt2" -t elem -n spoofmac -v "02:00:00:00:00:33" \
+        -s "//interfaces/opt2" -t elem -n subnet -v "24" \
+        "$xml_file"
+    # Simulate runtime state already mutated before SIGKILL, with net.pid ABSENT and orphaned inflight.*
+    printf 'MAC=02:00:00:00:00:11\nFLAGS=UP\nDESCR=WAN\nIP=203.0.113.10|255.255.255.0\n' > "$d/net/ifaces/vtnet0"
+    printf 'default\t203.0.113.1\twan\n' > "$d/net/routes"
+    printf 'sigkill-host-10\n' > "$d/net/hostname"
+    printf 'nameserver 9.9.9.9\n' > "$d/resolv.conf"
+    printf 'state=INFLIGHT\ntype=cdrom\npid=99999\n' > "$PFCTX_EVENT_DIR/inflight.99999.0.0"
+    cat > "$d/mnt/context.sh" <<'EOF'
+SET_HOSTNAME="sigkill-host-10"
+ETH0_MAC="02:00:00:00:00:11"
+ETH0_IP="203.0.113.10"
+ETH0_MASK="255.255.255.0"
+ETH0_GATEWAY="203.0.113.1"
+ETH0_TYPE="wan"
+ETH0_DNS="9.9.9.9"
+EOF
+    reset_counters
+    run_queue || return 1
+    [ "$(count_lines "$IFACE_LOG")" -eq 0 ] \
+        && [ "$(count_lines "$ROUTE_LOG")" -eq 0 ] \
+        && [ "$(count_lines "$HOSTNAME_LOG")" -eq 0 ] \
+        && [ "$(count_lines "$RESOLV_WRITE_COUNT_FILE")" -eq 0 ] \
+        && [ "$(xsel '//interfaces/wan/ipaddr' "$xml_file")" = "203.0.113.10" ] \
+        && [ "$(xcount '//interfaces/opt1' "$xml_file")" -eq 0 ] \
+        && [ "$(xsel '//interfaces/opt2/if' "$xml_file")" = "em1" ] \
+        && [ "$(xsel '//system/domain' "$xml_file")" = "webgui-edit.local" ] \
+        && [ "$(xsel '//system/hostname' "$xml_file")" = "sigkill-host-10" ] \
+        && [ "$(xsel '//gateways/gateway_item[name="WANGW"]/gateway' "$xml_file")" = "203.0.113.1" ] \
+        && [ "$(ev_count -name 'ev.*' -o -name 'inflight.*')" -eq 0 ]
+}
+
+# ---------------------------------------------------------------- 11
+# Description-only mismatch (context.tar 15:00:54): only description updated, 0 restarts, 0 XML mv
+t11() {
+    setup_sandbox t11
+    add_iface vtnet0 "02:00:00:00:4f:83" UP "" "198.18.79.131" "255.255.255.0"
+    add_iface vtnet1 "02:00:00:00:c9:0f" UP "" "10.201.0.15" "255.255.255.0"
+    cat > "$d/mnt/context.sh" <<'EOF'
+ETH0_MAC="02:00:00:00:4f:83"
+ETH0_IP="198.18.79.131"
+ETH0_MASK="255.255.255.0"
+ETH0_GATEWAY="198.18.79.1"
+ETH0_TYPE="wan"
+ETH1_MAC="02:00:00:00:c9:0f"
+ETH1_IP="10.201.0.15"
+ETH1_MASK="255.255.255.0"
+ETH1_TYPE="lan"
+EOF
+    run_sandbox || return 1
+    # Clear only runtime descriptions (simulate kernel/driver quirk from context.tar 15:00:54)
+    printf 'MAC=02:00:00:00:4f:83\nFLAGS=UP\nDESCR=\nIP=198.18.79.131|255.255.255.0\n' > "$d/net/ifaces/vtnet0"
+    printf 'MAC=02:00:00:00:c9:0f\nFLAGS=UP\nDESCR=\nIP=10.201.0.15|255.255.255.0\n' > "$d/net/ifaces/vtnet1"
+    reset_counters
+    run_sandbox || return 1
+    [ "$(iface_descr vtnet0)" = "WAN" ] \
+        && [ "$(iface_descr vtnet1)" = "LAN" ] \
+        && ! grep -q 'inet ' "$IFACE_LOG" \
+        && ! grep -q 'ether ' "$IFACE_LOG" \
+        && [ "$(count_lines "$MV_COUNT_FILE")" -eq 0 ] \
+        && [ "$(count_lines "$RESTART_COUNT_FILE")" -eq 0 ]
+}
+
+# ---------------------------------------------------------------- 12
+# Third-party VLAN/unmanaged/DHCP/VIP/extra-tag preservation
+t12() {
+    setup_sandbox t12
+    add_iface vtnet0 "02:00:00:00:00:11" UP "WAN" "10.0.0.10" "255.255.255.0" "10.0.0.99" "255.255.255.255"
+    add_iface em1 "02:00:00:00:00:22" UP "LAN" "192.168.10.1" "255.255.255.0"
+    add_iface vlan0 "02:00:00:00:00:11" UP "VLAN10" "172.16.10.1" "255.255.255.0"
+    add_iface em2 "02:00:00:00:00:33" UP "DHCPOPT" "10.20.30.40" "255.255.255.0"
+    add_iface em3 "02:00:00:00:00:44" UP "" "10.30.40.50" "255.255.255.0"
+    "$REAL_XMLSTARLET" ed -L \
+        -s "//interfaces" -t elem -n wan -v "" \
+        -s "//interfaces/wan" -t elem -n descr -v "WAN" \
+        -s "//interfaces/wan" -t elem -n enable -v "" \
+        -s "//interfaces/wan" -t elem -n ipaddr -v "10.0.0.10" \
+        -s "//interfaces/wan" -t elem -n if -v "vtnet0" \
+        -s "//interfaces/wan" -t elem -n spoofmac -v "02:00:00:00:00:11" \
+        -s "//interfaces/wan" -t elem -n subnet -v "24" \
+        -s "//interfaces/wan" -t elem -n ipaddrv6 -v "dhcp6" \
+        -s "//interfaces/wan" -t elem -n mtu -v "1492" \
+        -s "//interfaces" -t elem -n lan -v "" \
+        -s "//interfaces/lan" -t elem -n descr -v "LAN" \
+        -s "//interfaces/lan" -t elem -n enable -v "" \
+        -s "//interfaces/lan" -t elem -n ipaddr -v "192.168.10.1" \
+        -s "//interfaces/lan" -t elem -n if -v "em1" \
+        -s "//interfaces/lan" -t elem -n subnet -v "24" \
+        -s "//interfaces" -t elem -n opt1 -v "" \
+        -s "//interfaces/opt1" -t elem -n descr -v "VLAN10" \
+        -s "//interfaces/opt1" -t elem -n enable -v "" \
+        -s "//interfaces/opt1" -t elem -n ipaddr -v "172.16.10.1" \
+        -s "//interfaces/opt1" -t elem -n if -v "vlan0" \
+        -s "//interfaces/opt1" -t elem -n subnet -v "24" \
+        -s "//interfaces" -t elem -n opt2 -v "" \
+        -s "//interfaces/opt2" -t elem -n descr -v "DHCPOPT" \
+        -s "//interfaces/opt2" -t elem -n enable -v "" \
+        -s "//interfaces/opt2" -t elem -n ipaddr -v "dhcp" \
+        -s "//interfaces/opt2" -t elem -n if -v "em2" \
+        -s "//interfaces/opt2" -t elem -n spoofmac -v "02:00:00:00:00:33" \
+        "$xml_file"
+    cat > "$d/mnt/context.sh" <<'EOF'
+ETH0_MAC="02:00:00:00:00:11"
+ETH0_IP="198.51.100.12"
+ETH0_MASK="255.255.255.0"
+ETH0_TYPE="wan"
+ETH2_MAC="02:00:00:00:00:33"
+ETH2_TYPE="opt2"
+ETH3_MAC="02:00:00:00:00:44"
+ETH3_IP="172.20.0.1"
+ETH3_MASK="255.255.255.0"
+EOF
+    run_sandbox || return 1
+    [ "$(xsel '//interfaces/wan/ipaddr' "$xml_file")" = "198.51.100.12" ] \
+        && [ "$(xsel '//interfaces/wan/ipaddrv6' "$xml_file")" = "dhcp6" ] \
+        && [ "$(xsel '//interfaces/wan/mtu' "$xml_file")" = "1492" ] \
+        && iface_has_ip vtnet0 "198.51.100.12" "255.255.255.0" \
+        && iface_has_ip vtnet0 "10.0.0.99" "255.255.255.255" \
+        && [ "$(xsel '//interfaces/lan/if' "$xml_file")" = "em1" ] \
+        && [ "$(xsel '//interfaces/lan/ipaddr' "$xml_file")" = "192.168.10.1" ] \
+        && [ "$(xsel '//interfaces/opt1/if' "$xml_file")" = "vlan0" ] \
+        && [ "$(xsel '//interfaces/opt2/ipaddr' "$xml_file")" = "dhcp" ] \
+        && [ "$(xsel '//interfaces/opt3/if' "$xml_file")" = "em3" ]
+}
+
+# ---------------------------------------------------------------- 13
+# Context with NO ETH*/ETHERNET* variables and net.pid present -> existing WAN/LAN untouched
+t13() {
+    setup_sandbox t13
+    add_iface vtnet0 "02:00:00:00:00:11" UP "WAN" "10.0.0.10" "255.255.255.0"
+    add_iface vtnet1 "02:00:00:00:00:22" UP "LAN" "192.168.10.1" "255.255.255.0"
+    "$REAL_XMLSTARLET" ed -L \
+        -s "//interfaces" -t elem -n wan -v "" \
+        -s "//interfaces/wan" -t elem -n if -v "vtnet0" \
+        -s "//interfaces/wan" -t elem -n ipaddr -v "10.0.0.10" \
+        -s "//interfaces" -t elem -n lan -v "" \
+        -s "//interfaces/lan" -t elem -n if -v "vtnet1" \
+        -s "//interfaces/lan" -t elem -n ipaddr -v "192.168.10.1" \
+        "$xml_file"
+    echo "add" > "$PID"
+    cat > "$d/mnt/context.sh" <<'EOF'
+SET_HOSTNAME="no-eth-host-13"
+EOF
+    run_sandbox || return 1
+    [ "$(xsel '//interfaces/wan/ipaddr' "$xml_file")" = "10.0.0.10" ] \
+        && [ "$(xsel '//interfaces/lan/ipaddr' "$xml_file")" = "192.168.10.1" ] \
+        && [ "$(xsel '//system/hostname' "$xml_file")" = "no-eth-host-13" ] \
+        && [ ! -f "$PID" ]
+}
+
+# ---------------------------------------------------------------- 14
+# Detached managed NIC removed from XML (with & without net.pid) while WAN and VLAN stay intact
+t14() {
+    setup_sandbox t14
+    add_iface vtnet0 "02:00:00:00:00:11" UP "" "10.0.0.10" "255.255.255.0"
+    add_iface vtnet1 "02:00:00:00:00:22" UP "" "192.168.10.1" "255.255.255.0"
+    add_iface vlan0 "02:00:00:00:00:11" UP "VLAN10" "172.16.10.1" "255.255.255.0"
+    "$REAL_XMLSTARLET" ed -L \
+        -s "//interfaces" -t elem -n opt1 -v "" \
+        -s "//interfaces/opt1" -t elem -n descr -v "VLAN10" \
+        -s "//interfaces/opt1" -t elem -n if -v "vlan0" \
+        -s "//interfaces/opt1" -t elem -n ipaddr -v "172.16.10.1" \
+        -s "//interfaces/opt1" -t elem -n subnet -v "24" "$xml_file"
+    cat > "$d/mnt/context.sh" <<'EOF'
+ETH0_MAC="02:00:00:00:00:11"
+ETH0_IP="198.51.100.14"
+ETH0_MASK="255.255.255.0"
+ETH0_TYPE="wan"
+ETH1_MAC="02:00:00:00:00:22"
+ETH1_IP="192.168.10.1"
+ETH1_MASK="255.255.255.0"
+ETH1_TYPE="lan"
+EOF
+    run_sandbox || return 1
+    [ "$(xcount '//interfaces/lan' "$xml_file")" -eq 1 ] || return 1
+
+    # Detach vtnet1 without net.pid (and without ETH1 in context) -> stale managed lan removed, wan & opt1 kept
+    remove_iface vtnet1
+    cat > "$d/mnt/context.sh" <<'EOF'
+ETH0_MAC="02:00:00:00:00:11"
+ETH0_IP="198.51.100.14"
+ETH0_MASK="255.255.255.0"
+ETH0_TYPE="wan"
+EOF
+    run_sandbox || return 1
+    [ "$(xcount '//interfaces/lan' "$xml_file")" -eq 0 ] \
+        && [ "$(xsel '//interfaces/wan/if' "$xml_file")" = "vtnet0" ] \
+        && [ "$(xsel '//interfaces/opt1/if' "$xml_file")" = "vlan0" ]
+}
+
+# ---------------------------------------------------------------- 15
+# PFCTL=NO / PFCTL=YES idempotency in reload-iface.sh (pfctlcontext.pid not rewritten)
+t15() {
+    setup_sandbox t15
+    cat > "$d/mnt/context.sh" <<'EOF'
+PFCTL="NO"
+EOF
+    run_sandbox || return 1
+    [ -f "$d/pfctlcontext.pid" ] || return 1
+    st1=$(file_stamp "$d/pfctlcontext.pid")
+    sleep 1
+    reset_counters
+    run_sandbox || return 1
+    [ "$(file_stamp "$d/pfctlcontext.pid")" = "$st1" ] \
+        && ! grep -Eq 'pfctl -(d|e)' "$PFCTL_LOG" || return 1
+
+    cat > "$d/mnt/context.sh" <<'EOF'
+PFCTL="YES"
+EOF
+    run_sandbox || return 1
+    [ ! -e "$d/pfctlcontext.pid" ] || return 1
+
+    # Stale pid file while PF already Enabled -> cleaned once, next run does 0 pfctl -e
+    echo "99999" > "$d/pfctlcontext.pid"
+    reset_counters
+    run_sandbox || return 1
+    [ ! -e "$d/pfctlcontext.pid" ] && ! grep -Eq 'pfctl -(d|e)' "$PFCTL_LOG"
+}
+
+# ---------------------------------------------------------------- 16
+# RC_RELOAD_ALL=YES + RC_RELOAD_IFACE=YES combined -> restartallwan called once (not twice)
+t16() {
+    setup_sandbox t16
+    cat > "$d/mnt/context.sh" <<'EOF'
+RC_RELOAD_ALL="YES"
+RC_RELOAD_IFACE="YES"
+EOF
+    run_sandbox || return 1
+    [ "$(count_lines "$RELOAD_ALL_COUNT_FILE")" -eq 1 ] \
+        && [ "$(count_lines "$RESTART_COUNT_FILE")" -eq 1 ]
+}
+
+# ---------------------------------------------------------------- 17
+# addsshkey.sh idempotency -> 0 mktemp/cp/mv in /cf/conf and untouched authorized_keys
+t17() {
+    setup_sandbox t17
+    cat > "$d/mnt/context.sh" <<EOF
+SSH_PUBLIC_KEY="$SSH_TEST_KEY"
+EOF
+    run_sandbox || return 1
+    ak_md5=$(file_md5 "$AUTHORIZED_KEYS_FILE")
+    xml_md5=$(file_md5 "$xml_file")
+    reset_counters
+    run_sandbox || return 1
+    [ "$(count_lines "$SSH_TMP_COUNT_FILE")" -eq 0 ] \
+        && [ "$(count_lines "$AUTH_KEYS_WRITE_COUNT_FILE")" -eq 0 ] \
+        && [ "$(count_lines "$MV_COUNT_FILE")" -eq 0 ] \
+        && [ "$(file_md5 "$AUTHORIZED_KEYS_FILE")" = "$ak_md5" ] \
+        && [ "$(file_md5 "$xml_file")" = "$xml_md5" ]
+}
+
+# ---------------------------------------------------------------- 18
+# DNS edge cases (1 DNS, 2 DNS, ETHERNET0_DNS, missing <dnsserver>/<hostname>)
+t18() {
+    setup_sandbox t18
+    "$REAL_XMLSTARLET" ed -L -d "//system/dnsserver" -d "//system/hostname" "$xml_file"
+    cat > "$d/mnt/context.sh" <<'EOF'
+SET_HOSTNAME="dns-edge-18"
+ETHERNET0_DNS="9.9.9.9"
+EOF
+    run_sandbox || return 1
+    [ "$(xcount '//system/dnsserver' "$xml_file")" -eq 1 ] \
+        && [ "$(xsel '//system/dnsserver[1]' "$xml_file")" = "9.9.9.9" ] \
+        && [ "$(xsel '//system/hostname' "$xml_file")" = "dns-edge-18" ] \
+        && [ "$(grep -c '^nameserver ' "$d/resolv.conf")" -eq 1 ] || return 1
+    reset_counters
+    run_sandbox || return 1
+    [ "$(count_lines "$MV_COUNT_FILE")" -eq 0 ] \
+        && [ "$(count_lines "$RESOLV_WRITE_COUNT_FILE")" -eq 0 ] \
+        && [ "$(count_lines "$HOSTNAME_LOG")" -eq 0 ]
+}
+
+# ---------------------------------------------------------------- 19
+# Invalid interface IP or non-contiguous netmask rejected BEFORE ifconfig/route
+t19() {
+    setup_sandbox t19
+    add_iface re0 "02:00:00:00:00:11" UP "WAN" "10.0.0.10" "255.255.255.0"
+    cat > "$d/mnt/context.sh" <<'EOF'
+ETH0_MAC="02:00:00:00:00:11"
+ETH0_IP="198.51.100.19"
+ETH0_MASK="255.0.255.0"
+ETH0_TYPE="wan"
+EOF
+    rc=0; run_sandbox || rc=$?
+    [ "$rc" -eq 1 ] \
+        && [ "$(count_lines "$IFACE_LOG")" -eq 0 ] \
+        && [ "$(count_lines "$MV_COUNT_FILE")" -eq 0 ] \
+        && [ "$(iface_primary_ip re0)" = "10.0.0.10" ] \
+        && grep -q 'error_class=PERMANENT' "$PFCTX_EVENT_DIR"/failed.*
+}
+
+# ---------------------------------------------------------------- 20
+# Gateway detection deduplication across ETHx_GATEWAY and ETHERNETx_GATEWAY
+t20() {
+    setup_sandbox t20
+    add_iface re0 "02:00:00:00:00:11" UP "WAN" "198.51.100.20" "255.255.255.0"
+    cat > "$d/mnt/context.sh" <<'EOF'
+ETH0_MAC="02:00:00:00:00:11"
+ETH0_IP="198.51.100.20"
+ETH0_MASK="255.255.255.0"
+ETH0_GATEWAY="198.51.100.1"
+ETH0_TYPE="wan"
+ETHERNET0_MAC="02:00:00:00:00:11"
+ETHERNET0_GATEWAY="198.51.100.254"
+EOF
+    run_sandbox || return 1
+    [ "$(cur_default_gw)" = "198.51.100.1" ] \
+        && [ "$(xsel '//gateways/gateway_item[name="WANGW"]/gateway' "$xml_file")" = "198.51.100.1" ]
+}
+
+# ---------------------------------------------------------------- 21
+# D-01 RED/GREEN: ifconfig -l failure or empty output fails closed without deleting WAN/LAN
+t21() {
+    setup_sandbox t21a
+    add_iface vtnet0 "02:00:00:00:00:11" UP "WAN" "10.0.0.10" "255.255.255.0"
+    add_iface vtnet1 "02:00:00:00:00:22" UP "LAN" "192.168.10.1" "255.255.255.0"
+    cat > "$d/mnt/context.sh" <<'EOF'
+ETH0_MAC="02:00:00:00:00:11"
+ETH0_IP="10.0.0.10"
+ETH0_MASK="255.255.255.0"
+ETH0_TYPE="wan"
+ETH1_MAC="02:00:00:00:00:22"
+ETH1_IP="192.168.10.1"
+ETH1_MASK="255.255.255.0"
+ETH1_TYPE="lan"
+EOF
+    run_sandbox || return 1
+    [ "$(xcount '//interfaces/wan' "$xml_file")" -eq 1 ] && [ "$(xcount '//interfaces/lan' "$xml_file")" -eq 1 ] || return 1
+
+    # Wrap ifconfig to fail on -l (rc=1)
+    mkdir -p "$d/fail_bin"
+    sed "s|^PATH=|PATH=$d/fail_bin:|" "$d/ContextOnly" > "$d/ContextOnly.fail"
+    chmod +x "$d/ContextOnly.fail"
+    cat > "$d/fail_bin/ifconfig" <<EOF
+#!/bin/sh
+if [ "\${1:-}" = "-l" ]; then exit 1; fi
+exec "$MOCK_BIN/ifconfig" "\$@"
+EOF
+    chmod +x "$d/fail_bin/ifconfig"
+    : > "$MV_COUNT_FILE"
+    rc=0; sh "$d/ContextOnly.fail" || rc=$?
+    [ "$rc" -eq 1 ] \
+        && [ "$(count_lines "$MV_COUNT_FILE")" -eq 0 ] \
+        && [ "$(xcount '//interfaces/wan' "$xml_file")" -eq 1 ] \
+        && [ "$(xcount '//interfaces/lan' "$xml_file")" -eq 1 ] || return 1
+
+    # Wrap ifconfig to return empty output on -l (rc=0)
+    cat > "$d/fail_bin/ifconfig" <<EOF
+#!/bin/sh
+if [ "\${1:-}" = "-l" ]; then exit 0; fi
+exec "$MOCK_BIN/ifconfig" "\$@"
+EOF
+    chmod +x "$d/fail_bin/ifconfig"
+    : > "$MV_COUNT_FILE"
+    rc=0; sh "$d/ContextOnly.fail" || rc=$?
+    [ "$rc" -eq 1 ] \
+        && [ "$(count_lines "$MV_COUNT_FILE")" -eq 0 ] \
+        && [ "$(xcount '//interfaces/wan' "$xml_file")" -eq 1 ] \
+        && [ "$(xcount '//interfaces/lan' "$xml_file")" -eq 1 ]
+}
+
+# ---------------------------------------------------------------- 22
+# D-01 RED/GREEN: omitted TYPE preserves existing XML WAN/LAN role; per-iface ifconfig error fails closed
+t22() {
+    setup_sandbox t22
+    add_iface vtnet0 "02:00:00:00:00:11" UP "WAN" "10.0.0.10" "255.255.255.0"
+    add_iface vtnet1 "02:00:00:00:00:22" UP "LAN" "192.168.10.1" "255.255.255.0"
+    cat > "$d/mnt/context.sh" <<'EOF'
+ETH0_MAC="02:00:00:00:00:11"
+ETH0_IP="10.0.0.10"
+ETH0_MASK="255.255.255.0"
+ETH0_TYPE="wan"
+ETH1_MAC="02:00:00:00:00:22"
+ETH1_IP="192.168.10.1"
+ETH1_MASK="255.255.255.0"
+ETH1_TYPE="lan"
+EOF
+    run_sandbox || return 1
+
+    # Re-run with ETH0_TYPE omitted (plus new NIC without TYPE -> opt1): wan must stay wan, not demote to opt1
+    add_iface vtnet2 "02:00:00:00:00:33" UP "" "" ""
+    cat > "$d/mnt/context.sh" <<'EOF'
+ETH0_MAC="02:00:00:00:00:11"
+ETH0_IP="10.0.0.10"
+ETH0_MASK="255.255.255.0"
+ETH1_MAC="02:00:00:00:00:22"
+ETH1_IP="192.168.10.1"
+ETH1_MASK="255.255.255.0"
+ETH1_TYPE="lan"
+ETH2_MAC="02:00:00:00:00:33"
+ETH2_IP="172.16.0.1"
+ETH2_MASK="255.255.255.0"
+EOF
+    run_sandbox || return 1
+    [ "$(xcount '//interfaces/wan' "$xml_file")" -eq 1 ] \
+        && [ "$(xsel '//interfaces/wan/if' "$xml_file")" = "vtnet0" ] \
+        && [ "$(xcount '//interfaces/lan' "$xml_file")" -eq 1 ] \
+        && [ "$(xsel '//interfaces/opt1/if' "$xml_file")" = "vtnet2" ] || return 1
+
+    # Renamed NIC (vtnet0 -> re0) with same MAC and omitted ETH0_TYPE must STILL preserve wan
+    rm -f "$MOCK_NET_DIR/ifaces/vtnet0"
+    grep -vx 'vtnet0' "$MOCK_NET_DIR/if_order" > "$MOCK_NET_DIR/if_order.tmp" && mv "$MOCK_NET_DIR/if_order.tmp" "$MOCK_NET_DIR/if_order"
+    add_iface re0 "02:00:00:00:00:11" UP "WAN" "10.0.0.10" "255.255.255.0"
+    run_sandbox || return 1
+    [ "$(xcount '//interfaces/wan' "$xml_file")" -eq 1 ] \
+        && [ "$(xsel '//interfaces/wan/if' "$xml_file")" = "re0" ] || return 1
+
+    # Per-interface ifconfig failure on re0 must fail closed without deleting wan
+    mkdir -p "$d/fail_if_bin"
+    sed "s|^PATH=|PATH=$d/fail_if_bin:|" "$d/ContextOnly" > "$d/ContextOnly.fail_if"
+    chmod +x "$d/ContextOnly.fail_if"
+    cat > "$d/fail_if_bin/ifconfig" <<EOF
+#!/bin/sh
+if [ "\${1:-}" = "re0" ]; then exit 1; fi
+exec "$MOCK_BIN/ifconfig" "\$@"
+EOF
+    chmod +x "$d/fail_if_bin/ifconfig"
+    : > "$MV_COUNT_FILE"
+    rc=0; sh "$d/ContextOnly.fail_if" || rc=$?
+    [ "$rc" -eq 1 ] \
+        && [ "$(count_lines "$MV_COUNT_FILE")" -eq 0 ] \
+        && [ "$(xcount '//interfaces/wan' "$xml_file")" -eq 1 ]
+}
+
+# ---------------------------------------------------------------- 23
+# D-12 RED/GREEN: symlink CONTEXT_MOUNT / CONTEXT_FILE rejected fail-closed,
+# non-cd9660 mount not unmounted, and symlink AUTHORIZED_KEYS_FILE rejected by addsshkey.sh
+t23() {
+    # (a) Symlink at CONTEXT_FILE rejected fail-closed (PERMANENT invalid_context_file)
+    setup_sandbox t23a
+    printf 'SET_HOSTNAME="symlink-ctx-23a"\n' > "$d/real_ctx.sh"
+    ln -s "$d/real_ctx.sh" "$d/mnt/context.sh"
+    rc=0; run_sandbox || rc=$?
+    [ "$rc" -eq 1 ] && [ "$(count_lines "$MV_COUNT_FILE")" -eq 0 ] \
+        && grep -q 'Refusing symlink context file' "$LOG" || return 1
+
+    # (b) Symlink at AUTHORIZED_KEYS_FILE rejected fail-closed by addsshkey.sh
+    setup_sandbox t23b
+    printf 'KEEP-SSH\n' > "$d/victim_ak"
+    ln -s "$d/victim_ak" "$d/authorized_keys"
+    cat > "$d/mnt/context.sh" <<'EOF'
+SSH_PUBLIC_KEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG8f2zJ4M9xN0m2r8V9lK2vN1pQ4sT6uW8yZ0aB2cD4e test23@host"
+EOF
+    rc=0; run_sandbox || rc=$?
+    [ "$rc" -eq 1 ] \
+        && [ "$(cat "$d/victim_ak")" = "KEEP-SSH" ] \
+        && grep -q 'symlink or directory at' "$LOG"
+}
+
+# SSH-only XML update after an unchanged main sync must not inherit a forged
+# primary-sync flag and leave a spurious service apply marker.
+t24() {
+    setup_sandbox t24
+    export PFCTX_APPLY_PENDING_FILE="$d/apply.pending" _ctx_primary_sync=1
+    cat > "$d/mnt/context.sh" <<EOF
+_ctx_primary_sync=1
+SSH_PUBLIC_KEY="$SSH_TEST_KEY"
+EOF
+    run_sandbox || return 1
+    [ ! -e "$PFCTX_APPLY_PENDING_FILE" ] && [ -s "$AUTHORIZED_KEYS_FILE" ] \
+        && [ "$(count_lines "$RESTART_COUNT_FILE")" -eq 0 ]
+}
+
+# SSH has a separate XML commit after reload; its cache obligation must also
+# survive a kill between rename and cache invalidation without forcing reload.
+t25() {
+    setup_sandbox t25
+    export PFCTX_APPLY_PENDING_FILE="$d/apply.pending"
+    cat > "$d/mnt/context.sh" <<EOF
+SSH_PUBLIC_KEY="$SSH_TEST_KEY"
+EOF
+    printf 'stale cache\n' > "$PFCTX_CONFIG_CACHE"
+    touch -t 203001010000 "$PFCTX_CONFIG_CACHE"
+    export MOCK_MV_AFTER_HOOK=": > '$d/moved'; while [ ! -e '$d/move_go' ]; do sleep 0.05; done"
+    sh "$d/ContextOnly" & ctx_pid=$!
+    wait_for_file "$d/moved" || { : > "$d/move_go"; kill "$ctx_pid" 2>/dev/null || true; wait "$ctx_pid" 2>/dev/null || true; return 1; }
+    marker_ok=0
+    if [ -f "$PFCTX_APPLY_PENDING_FILE" ] \
+        && [ "$(sed -n 's/^config_hash=//p' "$PFCTX_APPLY_PENDING_FILE")" = "$(file_md5 "$xml_file")" ]; then
+        marker_ok=1
+    fi
+    kill -KILL "$ctx_pid"; : > "$d/move_go"; wait "$ctx_pid" 2>/dev/null || true
+    unset MOCK_MV_AFTER_HOOK
+    "$REAL_FLOCK" -w 5 "$PFCTX_RUN_LOCK" true || return 1
+    [ "$marker_ok" -eq 1 ] || return 1
+    run_sandbox || return 1
+    [ ! -e "$PFCTX_CONFIG_CACHE" ] && [ ! -e "$PFCTX_APPLY_PENDING_FILE" ] \
+        && [ -s "$AUTHORIZED_KEYS_FILE" ] && [ "$(count_lines "$RESTART_COUNT_FILE")" -eq 0 ]
+}
+
+# A direct invocation has no claimed event. The apply marker must wake up the
+# queue after SIGKILL between the SSH XML commit and the authorized_keys rename.
+t26() {
+    setup_sandbox t26
+    export PFCTX_APPLY_PENDING_FILE="$d/apply.pending"
+    printf 'SSH_PUBLIC_KEY="%s"\n' "$SSH_TEST_KEY" > "$d/mnt/context.sh"
+    export MOCK_AUTH_BEFORE_RENAME=": > '$d/ssh_ready'; while [ ! -e '$d/ssh_go' ]; do sleep 0.05; done; exit 1"
+    sh "$d/ContextOnly" & ctx_pid=$!
+    wait_for_file "$d/ssh_ready" || { : > "$d/ssh_go"; kill "$ctx_pid" 2>/dev/null || true; wait "$ctx_pid" 2>/dev/null || true; return 1; }
+    kill -KILL "$ctx_pid"; : > "$d/ssh_go"; wait "$ctx_pid" 2>/dev/null || true
+    unset MOCK_AUTH_BEFORE_RENAME
+    "$REAL_FLOCK" -w 5 "$PFCTX_RUN_LOCK" true || return 1
+
+    [ -n "$(xsel "//user[name='admin']/authorizedkeys" "$xml_file")" ] \
+        && [ ! -s "$AUTHORIZED_KEYS_FILE" ] \
+        && [ -f "$PFCTX_APPLY_PENDING_FILE" ] || return 1
+    committed_hash=$(file_md5 "$xml_file")
+    run_queue || return 1
+    [ "$(file_md5 "$xml_file")" = "$committed_hash" ] \
+        && grep -Fxq "$SSH_TEST_KEY" "$AUTHORIZED_KEYS_FILE" \
+        && [ ! -e "$PFCTX_APPLY_PENDING_FILE" ] \
+        && [ "$(count_lines "$RESTART_COUNT_FILE")" -eq 0 ] \
+        && [ "$(count_lines "$RELOAD_ALL_COUNT_FILE")" -eq 0 ]
+}
+
+# A WebGUI revocation between main sync and reload must win over an older SSH intent.
+t27() {
+    setup_sandbox t27
+    export PFCTX_APPLY_PENDING_FILE="$d/apply.pending"
+    printf 'SSH_PUBLIC_KEY="%s"\n' "$SSH_TEST_KEY" > "$d/mnt/context.sh"
+    key_b64=$(printf '%s\n' "$SSH_TEST_KEY" | base64 | tr -d '\n')
+    key_hash=$(printf '%s' "$SSH_TEST_KEY" | "$PHP_REAL" -r 'echo hash("sha256", stream_get_contents(STDIN));')
+    saved_base=$(file_md5 "$xml_file")
+    "$REAL_XMLSTARLET" ed -L -s "//user[name='admin']" -t elem -n authorizedkeys -v "$key_b64" "$xml_file" || return 1
+    saved_ssh=$(file_md5 "$xml_file")
+    printf 'pending=1\nreload_all=NO\nreload_iface=NO\nconfig_hash=%s\nrun_id=old.ssh\nssh_key_hash=%s\nssh_base_hash=%s\n' \
+        "$saved_ssh" "$key_hash" "$saved_base" > "$PFCTX_APPLY_PENDING_FILE"
+    "$REAL_XMLSTARLET" ed -d "//user[name='admin']/authorizedkeys" -u /pfsense/system/domain -v gui.example "$xml_file" > "$d/gui.xml" || return 1
+    {
+        printf '"%s" -x "%s" cp "%s" "%s" || exit 1\n' "$REAL_FLOCK" "$PFCTX_CONFIG_LOCK" "$d/gui.xml" "$xml_file"
+        cat "$d/modules/reload-iface.sh"
+    } > "$d/reload.inject"
+    mv "$d/reload.inject" "$d/modules/reload-iface.sh"
+
+    rc=0; run_sandbox || rc=$?
+    [ "$rc" -eq 1 ] && cmp -s "$xml_file" "$d/gui.xml" \
+        && [ ! -s "$AUTHORIZED_KEYS_FILE" ] \
+        && grep -Fxq "config_hash=$saved_ssh" "$PFCTX_APPLY_PENDING_FILE" \
+        && "$REAL_FLOCK" -n "$PFCTX_RUN_LOCK" true
+}
+
+# ND-02 end to end: two keys with a password change (pfSense local_user_set()
+# rewrites authorized_keys from XML) and a later re-run as after a reboot.
+t28() {
+    setup_sandbox t28
+    export PFCTX_APPLY_PENDING_FILE="$d/apply.pending" MOCK_PFSENSE_AK=1
+    second="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockSecondKey00000000000000000000000002 ops@test"
+    b64=$(printf '%s\n' "$SSH_TEST_KEY" | base64 | tr -d '\n')
+    "$REAL_XMLSTARLET" ed -L -s "//user[name='admin']" -t elem -n authorizedkeys -v "$b64" "$xml_file" || return 1
+    printf '%s\n' "$SSH_TEST_KEY" > "$AUTHORIZED_KEYS_FILE"
+    printf 'SSH_PUBLIC_KEY="%s\n%s"\nPASSWORD="Strong!Pass91"\n' "$SSH_TEST_KEY" "$second" > "$d/mnt/context.sh"
+    run_sandbox || return 1
+    both() {
+        xsel "//user[name='admin']/authorizedkeys" "$xml_file" | base64 -d > "$d/xml.keys"
+        for k in "$SSH_TEST_KEY" "$second"; do
+            [ "$(grep -Fxc "$k" "$d/xml.keys")" -eq 1 ] && [ "$(grep -Fxc "$k" "$AUTHORIZED_KEYS_FILE")" -eq 1 ] || return 1
+        done
+    }
+    both && [ ! -e "$PFCTX_APPLY_PENDING_FILE" ] || return 1
+    # second password change: pfSense rewrites the file from XML
+    printf 'SSH_PUBLIC_KEY="%s\n%s"\nPASSWORD="Other!Pass92"\n' "$SSH_TEST_KEY" "$second" > "$d/mnt/context.sh"
+    printf 'stale\n' > "$AUTHORIZED_KEYS_FILE"
+    run_sandbox || return 1
+    both && ! grep -qx stale "$AUTHORIZED_KEYS_FILE" || return 1
+    # reboot: pfSense rewrites the file from XML again, re-run changes nothing
+    cp "$d/xml.keys" "$AUTHORIZED_KEYS_FILE"
+    h1=$(file_md5 "$xml_file"); h2=$(file_md5 "$AUTHORIZED_KEYS_FILE")
+    run_sandbox || return 1
+    both && [ "$(file_md5 "$xml_file")" = "$h1" ] && [ "$(file_md5 "$AUTHORIZED_KEYS_FILE")" = "$h2" ] \
+        && [ "$(count_lines "$CHANGEPASS_COUNT_FILE")" -ge 1 ]
+}
+
+run_case() {
+    num="$1"; title="$2"; fn="$3"
+    if ( "$fn" ) > "$TMPDIR_ROOT/case_$num.out" 2>&1; then
+        report_case "$num" "$title" "PASS" "ok"
+    else
+        report_case "$num" "$title" "FAIL" "assertion_failed"
+        [ -n "${PFCTX_DEBUG:-}" ] && sed 's/^/    | /' "$TMPDIR_ROOT/case_$num.out"
+    fi
+}
+
+run_case 1  "Полная идемпотентность повторного неизменённого контекста" t01
+run_case 2  "Идемпотентность с WebGUI-форматированием и дополнительными тегами XML" t02
+run_case 3  "Неизменный контекст при наличии net.pid без пересборки и рестарта" t03
+run_case 4  "Совместное присутствие ETHx и ETHERNETx без дублирования ролей" t04
+run_case 5  "Дублирование MAC в контексте и сохранение виртуального VLAN" t05
+run_case 6  "Драйверонезависимое сопоставление MAC и смена имени NIC без net.pid" t06
+run_case 7  "Смена IP и маски без net.pid при неизменном description" t07
+run_case 8  "Смена роли и обмен ролей wan<->lan без net.pid" t08
+run_case 9  "Обнаружение расхождения runtime и XML независимо от net.pid" t09
+run_case 10 "Восстановление согласованности после SIGKILL при отсутствии net.pid" t10
+run_case 11 "Исправление только description без перезапуска служб (context.tar 15:00:54)" t11
+run_case 12 "Сохранение сторонних интерфейсов, VLAN, DHCP, VIP и extra-тегов" t12
+run_case 13 "Отсутствие ETH*/ETHERNET* при наличии net.pid не удаляет WAN/LAN" t13
+run_case 14 "Удаление отключённого управляемого NIC без затирания сторонних интерфейсов" t14
+run_case 15 "Идемпотентность PFCTL=NO/YES и pfctlcontext.pid" t15
+run_case 16 "Совместные RC_RELOAD_ALL=YES и RC_RELOAD_IFACE=YES без двойного restartallwan" t16
+run_case 17 "Идемпотентность addsshkey.sh без лишних временных файлов" t17
+run_case 18 "Граничные случаи DNS (1 DNS, ETHERNET0_DNS, отсутствие тегов в XML)" t18
+run_case 19 "Отклонение невалидного IP/непрерывной маски до вызовов ifconfig/route" t19
+run_case 20 "Приоритет ETHx_GATEWAY над ETHERNETx_GATEWAY при определении шлюза" t20
+run_case 21 "D-01: fail-closed при сбое или пустом списке ifconfig -l без удаления WAN/LAN" t21
+run_case 22 "D-01: сохранение WAN/LAN при пустом TYPE и fail-closed при сбое ifconfig <iface>" t22
+run_case 23 "D-12: отказ при симлинках CONTEXT_FILE и AUTHORIZED_KEYS_FILE" t23
+run_case 24 "D-07: SSH после UNCHANGED не наследует primary-sync intent" t24
+run_case 25 "D-07: SIGKILL после SSH XML commit сохраняет cache intent" t25
+run_case 26 "D-07: cron completes an interrupted SSH authorized_keys write" t26
+run_case 27 "D-07: восстановление SSH сохраняет более новое удаление ключа" t27
+run_case 28 "ND-02: два ключа переживают смену пароля и повторный запуск после перезагрузки" t28
+
+echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
+[ "$FAIL_COUNT" -eq 0 ]

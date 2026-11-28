@@ -1,0 +1,98 @@
+# Changelog
+
+Short history of pfcontext. Versions 0.4.02–0.4.26 were experimental development builds without customer installations; upgrade compatibility is guaranteed only starting from the first published stable release. "Not tested" means no run on a real pfSense system.
+
+## [0.4.29] - 2026-11-29
+- **Behaviour change:** without `PFCTL` (or with an empty value) the state of `pf` is no longer changed; previously such a run disabled the firewall. `NO`/`0` disables, `YES`/`1` enables.
+- Corrected comments and documentation of `BLOCK_PRIVATE_NETWORKS`/`BLOCK_BOGON_NETWORKS` (`YES` enables blocking).
+- Documentation in English; `INSTALL` renamed to `INSTALL.md`.
+- 454 automated test cases passed in a full run. The behaviour change is not tested on a real system.
+
+## [0.4.28] - 2026-11-28
+- All keys of a multi-line `SSH_PUBLIC_KEY` are added to `config.xml` and `authorized_keys`; existing keys are kept, duplicates are not created, and one invalid line refuses the whole update.
+- `devd` restarted after a package upgrade no longer inherits the run identifier.
+- Tested on pfSense CE 2.9.2: adding SSH keys, password change, online ZFS expansion, persistence after a hard reset.
+
+## [0.4.27] - 2026-11-28
+- Lock ownership is provable: the lock holder itself owns the kernel lock (`lockf`/`flock` on a file descriptor).
+- Rollback deletes the default route only when both the gateway and the interface match what this run installed.
+- `authorized_keys` is not overwritten if the WebGUI changed it concurrently.
+
+## [0.4.26] - 2026-11-27
+- Safer GPT handling and disk lock retention while a disk tool is still running.
+- `pkg` hooks hardened against concurrent transactions, PID reuse and the `pkg` process reaper.
+- Safe migration of the legacy `/etc/cron.d/context.pkgsave`; atomic package repository build.
+
+## [0.4.25] - 2026-11-27
+- Disk expansion: correct geometry for 4Kn and disks over 2 TiB, handling of delayed GEOM updates, fail-closed treatment of GPT `[MODIFIED]`.
+- Result statuses are reported only after measured size changes; hardened lock and process life cycle.
+
+## [0.4.24] - 2026-11-27
+- Fixed saving of `config.xml` after a password change.
+- Consistency between the XML commit and runtime apply, targeted rollback on signals, bounded backup rotation, no secrets in process arguments or environment.
+
+## [0.4.23] - 2026-11-27
+- Recovery of a stale boot state, safer event acknowledgement, `devd` rule priorities, `pf` marker crash window.
+
+## [0.4.22] - 2026-11-27
+- Protection of interface assignments when the interface list is incomplete; resize lock held for the lifetime of the disk tool; consistent `pf` state and marker.
+
+## [0.4.21] - 2026-11-27
+- Internal cleanup: fewer duplicate functions and external processes; shared test helpers.
+
+## [0.4.20] - 2026-11-27
+- Root disk expansion rebuilt: the device is detected from the mounted `/`, sizes are verified before and after, recovery after interruption.
+
+## [0.4.19] - 2026-11-26
+- Unified logging with secret redaction and native log rotation through `newsyslog`.
+
+## [0.4.18] - 2026-11-26
+- Pending DNS changes survive failures and are no longer reported as successful when they are not.
+
+## [0.4.17] - 2026-11-26
+- DNS handling aligned with pfSense (resolver, forwarder, DHCP), with rollback of `resolv.conf`.
+
+## [0.4.16] - 2026-11-26
+- Separate builds for CE 2.8.x and CE 2.9.x; protection against races between package operations and running scripts; safe removal with `PFCTL=NO`.
+
+## [0.4.15] - 2026-11-26
+- First FreeBSD `pkg` packaging with lifecycle hooks and a local repository.
+
+## [0.4.14] - 2026-11-26
+- `/etc/rc.initial` is no longer modified; start-up moved to a native `rc.d` service.
+
+## [0.4.13] - 2026-11-26
+- Reliable `pf` enable/disable with state verification and a safe marker file.
+
+## [0.4.12] - 2026-11-26
+- Idempotent reconciliation: no restarts or rewrites when nothing changed; interface matching by MAC address.
+
+## [0.4.11] - 2026-11-26
+- Persistent event queue with retries and a once-a-minute queue runner.
+
+## [0.4.10] - 2026-11-25
+- Snapshot and rollback of the runtime network state when saving the configuration fails.
+
+## [0.4.09] - 2026-11-25
+- Shared locking module and serialization of concurrent runs.
+
+## [0.4.08] - 2026-11-25
+- Consistent configuration snapshot and integration with the pfSense configuration lock.
+
+## [0.4.07] - 2026-11-25
+- Atomic saving of `config.xml`.
+
+## [0.4.06] - 2026-11-25
+- Stable handling of the WAN gateway and default route.
+
+## [0.4.05] - 2026-11-25
+- Stricter error checks in firewall flag handling and configuration synchronization.
+
+## [0.4.04] - 2026-11-25
+- Idempotent WAN `blockpriv`/`blockbogons` handling.
+
+## [0.4.03] - 2026-11-25
+- Fixed password handling: no shell or PHP injection, no passwords in process arguments, `bcrypt` length limit.
+
+## [0.4.02] - 2026-11-20
+- Initial state of the project.

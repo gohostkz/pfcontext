@@ -1,0 +1,2491 @@
+#!/bin/sh
+# =============================================================================
+# Script: ContextOnly
+# Purpose: OpenNebula VM contextualization entrypoint for pfSense/FreeBSD.
+#   Serializes concurrent invocations via an exclusive flock(2) run lock
+#   (/var/run/pfcontext.lock), snapshots /cf/conf/config.xml and live network
+#   state before any runtime changes, validates context inputs, applies
+#   interfaces/DNS/hostname/admin password/WAN gateway, invokes
+#   pfctl/sync-conf/net-state/reload-iface/addsshkey modules, rolls back only
+#   current-run runtime changes on NOT_SAVED, reconciles static WAN gateway
+#   after reload, and re-runs once for deferred/inflight events.
+# Inputs:
+#   CD-ROM context (/mnt/context/context.sh), /cf/conf/config.xml,
+#   /etc/context.d/net.pid (interface attach/detach trigger written by devd),
+#   env overrides PFCTX_RUN_LOCK, PFCTX_EVENT_DIR, PFCTX_EVENT_TYPE,
+#   PFCTX_MAX_RERUNS, PFCTX_MAX_RETRIES, PFCTX_RETRY_BASE_DELAY,
+#   PFCTX_RETRY_MAX_DELAY, PFCTX_NO_ENQUEUE_ON_BUSY, PFCTX_PF_PID_FILE,
+#   PFCTX_CONFIG_LOCK, PFCTX_LOCK_TIMEOUT, PFCTX_CONFIG_CACHE,
+#   PFCTX_FIRSTBOOT_FLAG, PFCTX_BOOT_ID, PFCTX_PKG_BUSY_FILE, PFCTX_RESIZE_LOCK,
+#   PFCTX_RESOLV_CONF, PFCTX_VAR_ETC_DIR, PFCTX_MAX_DNS_SERVERS,
+#   PFCTX_PFSENSE_INC_DIR, PFCTX_DNS_RELOAD_CMD, PFCTX_DNS_PHP_BIN,
+#   PFCTX_DNS_PENDING_FILE, PFCTX_REQUIRE_DNS_RELOAD, PFCTX_LOG, PFCTX_LOG_DEBUG.
+# Outputs / Exit codes:
+#   0  - contextualization finished cleanly
+#   1  - snapshot/validation/lock/CD-ROM/missing context.sh/XML/sync/reload/recovery error
+#   75 - EX_TEMPFAIL: another ContextOnly holds the run lock; event was queued (unless PFCTX_NO_ENQUEUE_ON_BUSY=1)
+# Dependencies:
+#   etc/context.d/modules/{lock.sh,net-state.sh,pfctl.sh,sync-conf.sh,reload-iface.sh,addsshkey.sh},
+#   etc/phpshellsessions/ChangePassTool, xml (xmlstarlet), php, ifconfig, route,
+#   netstat, mount/umount, pfSsh.php.
+# Modified system files:
+#   /cf/conf/config.xml (via sync-conf.sh/addsshkey.sh under /tmp/config.lock),
+#   /cf/conf/backup/config.xml.*, /etc/resolv.conf, /var/run/pfcontext.dns.pending,
+#   /etc/context.d/net.pid, /etc/context.d/firstboot, /var/run/pfctlcontext.pid,
+#   /var/log/context.log, /var/run/pfcontext.lock, /var/run/pfcontext.events/.
+# Side effects:
+#   Acquires /var/run/pfcontext.lock (fd 9) for the full run; mounts/unmounts
+#   /mnt/context; modifies live interfaces, default route, hostname, DNS,
+#   admin password, firewall state, and restarts pfSense services on valid updates.
+# FreeBSD / pfSense specifics:
+#   Uses FreeBSD /bin/sh, cd9660 mount, sed -i '', lockf -k -t via lock.sh,
+#   and pfSense pfSsh.php playback ChangePassTool / restartallwan.
+# =============================================================================
+#set -eu
+
+PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin:/root/bin
+LOG="/var/log/context.log"
+[ -n "${PFCTX_LOG:-}" ] && [ "$LOG" = "/var/log/context.log" ] && LOG="$PFCTX_LOG"
+#LOG="/dev/null" # Uncomment for disable logging
+CONTEXT_MOUNT="/mnt/context"
+PID="/etc/context.d/net.pid"
+CONTEXT_DEV="/dev/cd0"
+CONTEXT_FILE="$CONTEXT_MOUNT/context.sh"
+xml_file="/cf/conf/config.xml"
+
+# Locate and source a module from modules/<name> if sentinel function <cmd> is not yet defined.
+# Args: $1 - module filename, $2 - sentinel function name. Returns: 0 if loaded, 1 if not found.
+_ctx_load_module() {
+    _clm_name="$1"
+    _clm_cmd="$2"
+    command -v "$_clm_cmd" >/dev/null 2>&1 && return 0
+    for _cl_cand in "${PFCTX_MODULES_DIR:-}/${_clm_name}" \
+        "$(dirname -- "$0")/modules/${_clm_name}" \
+        "/etc/context.d/modules/${_clm_name}" \
+        "./etc/context.d/modules/${_clm_name}"; do
+        if [ -r "$_cl_cand" ]; then
+            # shellcheck source=/dev/null
+            . "$_cl_cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+if ! _ctx_load_module "lock.sh" "pfctx_flock_acquire"; then
+    _pfs_src=$(printf '%s' "${PFCTX_EVENT_TYPE:-manual}" | tr -cs 'A-Za-z0-9_.-' '_' | sed -e 's/^_//' -e 's/_$//')
+    [ -n "$_pfs_src" ] || _pfs_src="manual"
+    printf '%s [ERROR] [pfcontext:%s] [PID:%s] [RUN:%s] [SRC:%s] [ContextOnly] [RES:ERROR] [RC:1] ERROR: unable to load modules/lock.sh; aborting before any changes\n' \
+        "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo '1970-01-01 00:00:00')" \
+        "${PFCTX_VERSION:-0.4.20}" "$$" "init.$$" "$_pfs_src" >> "$LOG" 2>/dev/null || true
+    exit 1
+fi
+if ! _ctx_load_module "net-state.sh" "pfctx_net_snapshot_init"; then
+    pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "ERROR: unable to load modules/net-state.sh; aborting before any changes"
+    exit 1
+fi
+
+PFCTX_RUN_LOCK="${PFCTX_RUN_LOCK:-/var/run/pfcontext.lock}"
+PFCTX_EVENT_DIR="${PFCTX_EVENT_DIR:-/var/run/pfcontext.events}"
+PFCTX_MAX_RERUNS="${PFCTX_MAX_RERUNS:-5}"
+case "$PFCTX_MAX_RERUNS" in
+    ''|*[!0-9]*) PFCTX_MAX_RERUNS=5 ;;
+esac
+PFCTX_RERUN_COUNT="${PFCTX_RERUN_COUNT:-0}"
+case "$PFCTX_RERUN_COUNT" in
+    ''|*[!0-9]*) PFCTX_RERUN_COUNT=0 ;;
+esac
+PFCTX_MAX_RETRIES="${PFCTX_MAX_RETRIES:-5}"
+case "$PFCTX_MAX_RETRIES" in
+    ''|*[!0-9]*) PFCTX_MAX_RETRIES=5 ;;
+esac
+[ "$PFCTX_MAX_RETRIES" -ge 1 ] || PFCTX_MAX_RETRIES=1
+PFCTX_RETRY_BASE_DELAY="${PFCTX_RETRY_BASE_DELAY:-60}"
+case "$PFCTX_RETRY_BASE_DELAY" in
+    ''|*[!0-9]*) PFCTX_RETRY_BASE_DELAY=60 ;;
+esac
+PFCTX_RETRY_MAX_DELAY="${PFCTX_RETRY_MAX_DELAY:-300}"
+case "$PFCTX_RETRY_MAX_DELAY" in
+    ''|*[!0-9]*) PFCTX_RETRY_MAX_DELAY=300 ;;
+esac
+PFCTX_NO_ENQUEUE_ON_BUSY="${PFCTX_NO_ENQUEUE_ON_BUSY:-0}"
+PFCTX_EVENT_TYPE="${PFCTX_EVENT_TYPE:-manual}"
+PFCTX_ERROR_CLASS="${PFCTX_ERROR_CLASS:-}"
+PFCTX_ERROR_REASON="${PFCTX_ERROR_REASON:-}"
+PFCTX_FIRSTBOOT_FLAG="${PFCTX_FIRSTBOOT_FLAG:-/etc/context.d/firstboot}"
+FIRSTBOOT_FLAG="$PFCTX_FIRSTBOOT_FLAG"
+PFCTX_PKG_BUSY_FILE="${PFCTX_PKG_BUSY_FILE:-/var/run/pfcontext.pkg.busy}"
+PFCTX_RESIZE_LOCK="${PFCTX_RESIZE_LOCK:-/var/run/pfcontext.resize.lock}"
+PFCTX_RESOLV_CONF="${PFCTX_RESOLV_CONF:-/etc/resolv.conf}"
+PFCTX_VAR_ETC_DIR="${PFCTX_VAR_ETC_DIR:-/var/etc}"
+PFCTX_MAX_DNS_SERVERS="${PFCTX_MAX_DNS_SERVERS:-4}"
+PFCTX_PFSENSE_INC_DIR="${PFCTX_PFSENSE_INC_DIR:-/etc/inc}"
+PFCTX_DNS_RELOAD_CMD="${PFCTX_DNS_RELOAD_CMD:-}"
+PFCTX_DNS_PHP_BIN="${PFCTX_DNS_PHP_BIN:-}"
+PFCTX_DNS_PENDING_FILE="${PFCTX_DNS_PENDING_FILE:-/var/run/pfcontext.dns.pending}"
+if [ -z "${PFCTX_APPLY_PENDING_FILE:-}" ]; then
+    if [ "$PFCTX_DNS_PENDING_FILE" != "/var/run/pfcontext.dns.pending" ]; then
+        PFCTX_APPLY_PENDING_FILE="$(dirname -- "$PFCTX_DNS_PENDING_FILE")/pfcontext.apply.pending"
+    elif [ "$PFCTX_RUN_LOCK" != "/var/run/pfcontext.lock" ]; then
+        PFCTX_APPLY_PENDING_FILE="$(dirname -- "$PFCTX_RUN_LOCK")/pfcontext.apply.pending"
+    else
+        PFCTX_APPLY_PENDING_FILE="/var/run/pfcontext.apply.pending"
+    fi
+fi
+PFCTX_BACKUP_KEEP="${PFCTX_BACKUP_KEEP:-30}"
+PFCTX_REQUIRE_DNS_RELOAD="${PFCTX_REQUIRE_DNS_RELOAD:-0}"
+PFCTX_LOG_DEBUG="${PFCTX_LOG_DEBUG:-0}"
+PFCTX_DNS_LIST=""
+# shellcheck disable=SC2034 # Reset before pfctx_dns_collect() in modules/net-state.sh
+PFCTX_DNS_COUNT=0
+PFCTX_VERSION=$(pfctx_read_version "$(dirname -- "$0")")
+if [ "${PFCTX_LOCK_INHERITED:-}" = "$$" ] && [ -n "${PFCTX_RUN_ID:-}" ]; then
+    PFCTX_RUN_ID="${PFCTX_RUN_ID}.r${PFCTX_RERUN_COUNT}"
+else
+    PFCTX_RUN_ID="$(date +%Y%m%d%H%M%S 2>/dev/null || echo 0).$$"
+fi
+export PFCTX_VERSION PFCTX_RUN_ID PFCTX_RERUN_COUNT PFCTX_MAX_RERUNS PFCTX_RUN_LOCK PFCTX_EVENT_DIR PFCTX_EVENT_TYPE PFCTX_CLAIMED_EVENTS \
+       PFCTX_MAX_RETRIES PFCTX_RETRY_BASE_DELAY PFCTX_RETRY_MAX_DELAY PFCTX_NO_ENQUEUE_ON_BUSY PFCTX_ERROR_CLASS PFCTX_ERROR_REASON \
+       PFCTX_PKG_BUSY_FILE PFCTX_RESIZE_LOCK PFCTX_RESOLV_CONF PFCTX_VAR_ETC_DIR PFCTX_MAX_DNS_SERVERS \
+       PFCTX_PFSENSE_INC_DIR PFCTX_DNS_RELOAD_CMD PFCTX_DNS_PHP_BIN PFCTX_DNS_PENDING_FILE PFCTX_APPLY_PENDING_FILE PFCTX_BACKUP_KEEP PFCTX_REQUIRE_DNS_RELOAD PFCTX_LOG_DEBUG
+
+# Clean up temporary snapshot/staging/lock resources on normal exit or fatal error.
+# Args: none. Side effects: removes XML_BASELINE_FILE, network snapshot dir, and module temps; releases fd 9.
+_ctx_on_exit() {
+    if command -v _sync_cleanup_own_tmp >/dev/null 2>&1; then
+        _sync_cleanup_own_tmp
+    fi
+    if [ "${_ctx_keep_snapshot:-0}" -eq 0 ] && command -v pfctx_net_snapshot_cleanup >/dev/null 2>&1; then
+        pfctx_net_snapshot_cleanup
+    fi
+    if [ "${_ctx_apply_keep_prior:-0}" -eq 0 ] && [ -n "${_ctx_apply_prior_file:-}" ]; then
+        rm -f "$_ctx_apply_prior_file" 2>/dev/null || true
+    fi
+    [ -n "${XML_BASELINE_FILE:-}" ] && rm -f "$XML_BASELINE_FILE" 2>/dev/null || true
+    pfctx_flock_release 9 _pfctx_rl
+}
+
+# Cancel this run's apply intent only after XML is proven NOT_SAVED, restoring
+# a pre-existing marker verbatim. Args: none. Returns: 0/1; may replace marker.
+_ctx_cancel_unsaved_apply() {
+    [ "${_ctx_apply_write_started:-0}" -eq 1 ] || return 0
+    _cau_path="${PFCTX_APPLY_PENDING_FILE:-}"
+    [ -n "$_cau_path" ] && [ ! -L "$_cau_path" ] || return 1
+    if [ "${_ctx_apply_had_prior:-0}" -eq 1 ]; then
+        [ -f "${_ctx_apply_prior_file:-}" ] || return 1
+        _cau_dir=$(dirname -- "$_cau_path")
+        _cau_tmp=$(umask 077 && mktemp "$_cau_dir/.pfctx_apply_restore.XXXXXX" 2>/dev/null) || return 1
+        if ! cp "$_ctx_apply_prior_file" "$_cau_tmp" 2>/dev/null \
+            || ! cmp -s "$_ctx_apply_prior_file" "$_cau_tmp" \
+            || [ -L "$_cau_path" ] || ! mv -f "$_cau_tmp" "$_cau_path" 2>/dev/null; then
+            rm -f "$_cau_tmp" 2>/dev/null || true
+            _ctx_apply_keep_prior=1
+            return 1
+        fi
+    elif [ -f "$_cau_path" ]; then
+        [ "$(pfctx_event_read_field "$_cau_path" run_id)" = "${PFCTX_RUN_ID:-0}" ] || return 1
+        rm -f "$_cau_path" 2>/dev/null || return 1
+    fi
+    _ctx_apply_write_started=0
+    return 0
+}
+
+# Signal handler for SIGINT/SIGTERM: rolls back uncommitted runtime changes (D-08), releases locks and exits non-zero.
+# Args: $1 - signal name. Side effects: compensates uncommitted runtime changes, removes temps/snapshot, releases run lock, exits 130.
+_ctx_on_signal() {
+    trap '' INT TERM
+    pfctx_log "WARN" "ContextOnly" "SKIPPED" 130 "Interrupted by signal ${1:-TERM}; releasing run lock and cleaning snapshot"
+    unset _pfctx_pw _pfctx_pw_root _ctx_target_pw PASSWORD PASSWORD_ROOT 2>/dev/null || true
+    # Compensate already-applied runtime network changes ONLY when config.xml was NOT committed (D-08).
+    _ctx_signal_recovery_failed=0
+    if [ "${_ctx_network_committed:-0}" -eq 1 ]; then
+        # A later SSH XML write must not roll back network state whose XML
+        # was already saved or confirmed unchanged by the main sync.
+        :
+    else case "${XML_COMMIT_STATE:-}" in
+        ""|NOT_SAVED)
+            if { [ -n "${PFCTX_NET_JOURNAL:-}" ] && [ -s "$PFCTX_NET_JOURNAL" ]; } \
+                || [ "${_ctx_apply_write_started:-0}" -eq 1 ]; then
+                # A signal may arrive while the ordinary rollback is waiting
+                # for config.lock. Reuse a lock only if its holder provably
+                # still owns it; otherwise release the holder and acquire afresh.
+                _ctx_sig_lock=0
+                if pfctx_flock_is_held _cfl; then
+                    _ctx_sig_lock=1
+                else
+                    pfctx_flock_release 8 _cfl
+                    if pfctx_flock_acquire "${PFCTX_CONFIG_LOCK:-/tmp/config.lock}" "${PFCTX_LOCK_TIMEOUT:-10}" 8 _cfl 0666; then
+                        _ctx_sig_lock=1
+                    fi
+                fi
+                _ctx_sig_baseline="${_PFCTX_COMMIT_BASELINE_HASH:-${XML_BASELINE_HASH:-}}"
+                _ctx_sig_rc=2
+                if [ "$_ctx_sig_lock" -eq 1 ]; then
+                    _ctx_sig_rc=0
+                    pfctx_net_recover_locked "$_ctx_sig_baseline" || _ctx_sig_rc=$?
+                    # The generation proof is valid only if the lock survived it.
+                    pfctx_flock_is_held _cfl || _ctx_sig_rc=2
+                fi
+                if [ "$_ctx_sig_rc" -lt 2 ]; then
+                    _ctx_signal_recovery_failed="$_ctx_sig_rc"
+                    if ! _ctx_cancel_unsaved_apply; then
+                        _ctx_signal_recovery_failed=1
+                        _ctx_apply_keep_prior=1
+                    fi
+                else
+                    _ctx_signal_recovery_failed=1
+                    _ctx_apply_keep_prior=1
+                    pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Cannot prove config generation for signal rollback; retaining network snapshot"
+                fi
+            fi
+            ;;
+        UNKNOWN|SAVED_UNVERIFIED)
+            _ctx_signal_recovery_failed=1
+            _ctx_apply_keep_prior=1
+            pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Interrupted with unknown XML state; retaining network snapshot without rollback"
+            ;;
+    esac; fi
+    if command -v _sync_cleanup_own_tmp >/dev/null 2>&1; then
+        _sync_cleanup_own_tmp
+    fi
+    # A signal inside sync-conf delegates here while retaining config.lock so
+    # no concurrent writer can invalidate a NOT_SAVED decision during rollback.
+    if command -v _cfl_release >/dev/null 2>&1; then
+        _cfl_release
+    fi
+    if [ "$_ctx_signal_recovery_failed" -eq 0 ] && [ "${_ctx_keep_snapshot:-0}" -eq 0 ] \
+        && command -v pfctx_net_snapshot_cleanup >/dev/null 2>&1; then
+        pfctx_net_snapshot_cleanup
+    else
+        pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Signal rollback incomplete; retaining network snapshot ${PFCTX_NET_SNAPSHOT_DIR:-unknown}"
+    fi
+    [ -n "${XML_BASELINE_FILE:-}" ] && rm -f "$XML_BASELINE_FILE" 2>/dev/null || true
+    if [ "${_ctx_apply_keep_prior:-0}" -eq 0 ] && [ -n "${_ctx_apply_prior_file:-}" ]; then
+        rm -f "$_ctx_apply_prior_file" 2>/dev/null || true
+    fi
+    pfctx_flock_release 9 _pfctx_rl
+    trap - EXIT INT TERM
+    exit 130
+}
+
+# Acknowledge (delete) only the inflight event files owned by this PID and matching PFCTX_CLAIM_GEN (D-04).
+# Args: none. Returns: 0. Side effects: deletes matching files in $PFCTX_CLAIMED_EVENTS and clears claim vars.
+_ctx_ack_claimed_events() {
+    [ -n "${PFCTX_CLAIMED_EVENTS:-}" ] || return 0
+    for _cae_f in $PFCTX_CLAIMED_EVENTS; do
+        [ -f "$_cae_f" ] || continue
+        _cae_gen=$(pfctx_event_read_field "$_cae_f" "claim_gen")
+        if [ -n "$_cae_gen" ] && [ "$_cae_gen" != "${PFCTX_CLAIM_GEN:-}" ]; then
+            continue
+        fi
+        _cae_opid=$(pfctx_event_read_field "$_cae_f" "owner_pid")
+        if [ -n "$_cae_opid" ] && [ "$_cae_opid" != "$$" ]; then
+            continue
+        fi
+        rm -f "$_cae_f" 2>/dev/null || true
+    done
+    PFCTX_CLAIMED_EVENTS=""
+    PFCTX_CLAIM_GEN=""
+    export PFCTX_CLAIMED_EVENTS PFCTX_CLAIM_GEN
+}
+
+# Unset per-run context.sh variables and re-exec ContextOnly while holding fd 9 (/var/run/pfcontext.lock).
+# Args: $1 - deferred event type label. Returns: does not return (exec "$0").
+# Side effects: increments PFCTX_RERUN_COUNT, clears context variables, resets traps, replaces process image.
+_ctx_exec_rerun() {
+    _cer_type="$1"
+    if [ "${_ctx_keep_snapshot:-0}" -eq 0 ] && command -v pfctx_net_snapshot_cleanup >/dev/null 2>&1; then
+        pfctx_net_snapshot_cleanup
+    fi
+    PFCTX_RERUN_COUNT=$((PFCTX_RERUN_COUNT + 1))
+    PFCTX_EVENT_TYPE="$_cer_type"
+    export PFCTX_RERUN_COUNT PFCTX_EVENT_TYPE PFCTX_LOCK_INHERITED _pfctx_rl_dir _pfctx_rl_pid PFCTX_RUN_ID PFCTX_CLAIMED_EVENTS PFCTX_CLAIM_GEN
+    for _cer_v in WAN_GATEWAY PASSWORD PASSWORD_ROOT _pfctx_pw _pfctx_pw_root _ctx_target_pw \
+                   BLOCK_PRIVATE_NETWORKS BLOCK_BOGON_NETWORKS \
+                   RC_RELOAD_ALL RC_RELOAD_IFACE RC_RELOAD_DNS SSH_PUBLIC_KEY PFCTL FIRST_BOOT SET_HOSTNAME \
+                   PASSWORD_SYNC_FAILED XML_SYNC_FAILED CONTEXT_ERROR XML_COMMIT_STATE \
+                   XML_BASELINE_FILE XML_BASELINE_HASH XML_BASELINE_TRACKED \
+                   PFCTX_DNS_LIST PFCTX_DNS_COUNT PFCTX_DNS_INVALID_TOKEN \
+                   PFCTX_RECOVERY_STATE _PFCTX_COMMIT_BASELINE_HASH PFCTX_ERROR_CLASS PFCTX_ERROR_REASON \
+                   _ctx_pre_pw_xml_err _ctx_pre_pw_ctx_err _ctx_gw_pre_block _ctx_gw_changed_in_block _ctx_gw_pre_reload; do
+        unset "$_cer_v" 2>/dev/null || true
+    done
+    for _cer_v in $(set | sed -n -e 's/^\(ETH[0-9][0-9]*_[A-Za-z0-9_]*\)=.*/\1/p' -e 's/^\(ETHERNET[0-9][0-9]*_[A-Za-z0-9_]*\)=.*/\1/p'); do
+        unset "$_cer_v" 2>/dev/null || true
+    done
+    trap - EXIT INT TERM
+    exec "$0"
+}
+
+# Check without deleting whether any actionable ev.*, unclaimed inflight.*, due retry.*, or net.pid/iface changes exist.
+# Never treats failed.* (PERMANENT_FAILED) or future retry.* (backoff pending) as actionable.
+# Args: none. Returns: 0 if pending work exists, 1 otherwise.
+_ctx_has_pending_events() {
+    if pfctx_queue_scan_actionable "$PFCTX_EVENT_DIR" "$(pfctx_now_epoch)" "${PFCTX_CLAIMED_EVENTS:-}" >/dev/null 2>&1; then
+        return 0
+    fi
+    if [ -n "${_ctx_pid_fp_now:-}" ] && [ "$_ctx_pid_fp_now" != "${_ctx_pid_fp_start:-}" ]; then
+        return 0
+    fi
+    if [ -n "${_ctx_if_fp_now:-}" ] && [ -n "${_ctx_if_fp_start:-}" ] && [ "$_ctx_if_fp_now" != "$_ctx_if_fp_start" ]; then
+        return 0
+    fi
+    return 1
+}
+
+# Atomically claim visible ev.*, retry.*, and orphaned inflight.* files as inflight.$$.<rerun>.<seq>
+# with INFLIGHT ownership metadata (owner_pid, owner_run_id, claimed_at, attempts).
+# Must run in the current shell (NOT inside $(...)) so PFCTX_CLAIMED_EVENTS and _ctx_next_ev persist.
+# Only files whose mv actually succeeded are appended to PFCTX_CLAIMED_EVENTS.
+# Args: $1 - mode ("startup" skips fingerprint checks, "apply_retry" claims only the named apply retry);
+# $2 - apply run ID for apply_retry mode.
+# Outputs/Side effects: sets _ctx_next_ev and exports PFCTX_CLAIMED_EVENTS. Returns: 0 if claimed, 1 otherwise.
+_ctx_claim_events() {
+    _cce_mode="${1:-rerun}"
+    _cce_apply_run="${2:-}"
+    _cce_claimed=""
+    _cce_first_type=""
+    _cce_seq=0
+    _cce_now=$(pfctx_now_epoch)
+    _cce_gen="${PFCTX_RUN_ID:-$$}.${PFCTX_RERUN_COUNT:-0}"
+    if [ -d "$PFCTX_EVENT_DIR" ] && [ ! -L "$PFCTX_EVENT_DIR" ]; then
+        for _cce_f in "$PFCTX_EVENT_DIR"/ev.* "$PFCTX_EVENT_DIR"/retry.* "$PFCTX_EVENT_DIR"/inflight.*; do
+            [ -f "$_cce_f" ] || continue
+            if [ "$_cce_mode" = "apply_retry" ]; then
+                case "$_cce_f" in "$PFCTX_EVENT_DIR"/retry.*) ;; *) continue ;; esac
+                # apply_run_id can also be inherited by unrelated failures.
+                [ -n "$_cce_apply_run" ] && [ "$(pfctx_event_read_field "$_cce_f" run_id)" = "$_cce_apply_run" ] || continue
+            fi
+            case " ${PFCTX_CLAIMED_EVENTS:-} " in
+                *" ${_cce_f} "*) continue ;;
+            esac
+            _cce_ft=$(pfctx_event_read_field "$_cce_f" "type")
+            _cce_fp=$(pfctx_event_read_field "$_cce_f" "pid")
+            _cce_fc=$(pfctx_event_read_field "$_cce_f" "created_at")
+            _cce_fa=$(pfctx_event_read_field "$_cce_f" "attempts")
+            _cce_fn=$(pfctx_event_read_field "$_cce_f" "next_retry_at")
+            case "$_cce_fa" in ''|*[!0-9]*) _cce_fa=0 ;; esac
+            case "$_cce_fn" in ''|*[!0-9]*) _cce_fn=0 ;; esac
+            case "$_cce_f" in
+                "$PFCTX_EVENT_DIR"/retry.*)
+                    # Do not absorb a retry.* whose backoff timer has not elapsed yet; a failing unrelated
+                    # devd burst would otherwise burn retry attempts prematurely.
+                    if [ "$_cce_fn" -gt "$_cce_now" ] && [ "$_cce_mode" != "apply_retry" ]; then
+                        continue
+                    fi
+                    ;;
+            esac
+            if [ -z "$_cce_first_type" ] && [ -n "$_cce_ft" ]; then
+                _cce_first_type="$_cce_ft"
+            fi
+            _cce_dst="$PFCTX_EVENT_DIR/inflight.$$.${PFCTX_RERUN_COUNT}.${_cce_seq}"
+            while [ -e "$_cce_dst" ]; do
+                _cce_seq=$((_cce_seq + 1))
+                _cce_dst="$PFCTX_EVENT_DIR/inflight.$$.${PFCTX_RERUN_COUNT}.${_cce_seq}"
+            done
+            _cce_meta=$(printf 'state=INFLIGHT\ntype=%s\npid=%s\ncreated_at=%s\nattempts=%s\nnext_retry_at=%s\nowner_pid=%s\nowner_run_id=%s\nclaim_gen=%s\nclaimed_at=%s' \
+                "${_cce_ft:-manual}" "${_cce_fp:-0}" "${_cce_fc:-$_cce_now}" "$_cce_fa" "$_cce_fn" "$$" "${PFCTX_RUN_ID:-$$}" "$_cce_gen" "$_cce_now")
+            # Write new inflight file atomically FIRST; delete source ONLY on verified write so source is never lost (D-04).
+            if pfctx_event_write_atomic "$PFCTX_EVENT_DIR" "$_cce_dst" "$_cce_meta"; then
+                rm -f "$_cce_f" 2>/dev/null || true
+                _cce_claimed="${_cce_claimed}${_cce_claimed:+ }${_cce_dst}"
+            else
+                pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Failed writing inflight claim $_cce_dst; preserving source event $_cce_f"
+            fi
+            _cce_seq=$((_cce_seq + 1))
+        done
+    fi
+    _cce_need=0
+    if [ -n "$_cce_claimed" ]; then
+        _cce_need=1
+    elif [ "$_cce_mode" = "rerun" ]; then
+        if [ -n "${_ctx_pid_fp_now:-}" ] && [ "$_ctx_pid_fp_now" != "${_ctx_pid_fp_start:-}" ]; then
+            _cce_need=1
+            _cce_first_type="net_change"
+        elif [ -n "${_ctx_if_fp_now:-}" ] && [ -n "${_ctx_if_fp_start:-}" ] && [ "$_ctx_if_fp_now" != "$_ctx_if_fp_start" ]; then
+            _cce_need=1
+            _cce_first_type="net_change"
+        fi
+    fi
+    [ "$_cce_need" -eq 1 ] || return 1
+    PFCTX_CLAIMED_EVENTS="${PFCTX_CLAIMED_EVENTS:+${PFCTX_CLAIMED_EVENTS} }${_cce_claimed}"
+    PFCTX_CLAIM_GEN="$_cce_gen"
+    _ctx_next_ev="${_cce_first_type:-deferred}"
+    export PFCTX_CLAIMED_EVENTS PFCTX_CLAIM_GEN
+    return 0
+}
+
+# Transition claimed (or direct) failure into RETRY_PENDING or PERMANENT_FAILED without deleting unclaimed queued ev.*.
+# Args: $1 - default class (TRANSIENT|PERMANENT), $2 - default error reason.
+# Returns: 0. Side effects: writes retry.* or failed.*, clears PFCTX_CLAIMED_EVENTS, logs diagnostic line.
+_ctx_handle_failure() {
+    _chf_cls="${PFCTX_ERROR_CLASS:-${1:-TRANSIENT}}"
+    _chf_rsn="${PFCTX_ERROR_REASON:-${2:-context_error}}"
+    [ "${PFCTX_LOCK_INHERITED:-}" = "$$" ] || return 0
+    _pfctx_tr_state=""
+    _pfctx_tr_file=""
+    if [ "$_chf_cls" = "PERMANENT" ]; then
+        # Run directly in current shell (NOT $(...)) so _pfctx_tr_state and _pfctx_tr_file persist.
+        if pfctx_event_transition_permanent "$PFCTX_EVENT_DIR" "${PFCTX_CLAIMED_EVENTS:-}" "$PFCTX_EVENT_TYPE" "$_chf_rsn" "" >/dev/null; then
+            PFCTX_CLAIMED_EVENTS=""
+            export PFCTX_CLAIMED_EVENTS
+            pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Event transitioned to ${_pfctx_tr_state} (reason=${_chf_rsn}, file=${_pfctx_tr_file})"
+        else
+            pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Failed persisting PERMANENT_FAILED state (reason=${_chf_rsn})"
+        fi
+    else
+        # Run directly in current shell (NOT $(...)) so _pfctx_tr_state (incl. promoted PERMANENT_FAILED) persists.
+        if pfctx_event_transition_retry "$PFCTX_EVENT_DIR" "${PFCTX_CLAIMED_EVENTS:-}" "$PFCTX_EVENT_TYPE" "$_chf_rsn" "$PFCTX_MAX_RETRIES" "$PFCTX_RETRY_BASE_DELAY" "$PFCTX_RETRY_MAX_DELAY" >/dev/null; then
+            PFCTX_CLAIMED_EVENTS=""
+            export PFCTX_CLAIMED_EVENTS
+            if [ "$_pfctx_tr_state" = "PERMANENT_FAILED" ]; then
+                pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Event transitioned to ${_pfctx_tr_state} (reason=${_chf_rsn}, file=${_pfctx_tr_file})"
+            else
+                pfctx_log "WARN" "ContextOnly" "DEFERRED" 1 "Event transitioned to ${_pfctx_tr_state} (reason=${_chf_rsn}, file=${_pfctx_tr_file})"
+            fi
+        else
+            pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Failed persisting RETRY_PENDING state (reason=${_chf_rsn}); retaining claimed inflight events"
+        fi
+    fi
+    return 0
+}
+
+# Release the run lock (fd 9) and perform a boundary check so late events arriving right at unlock are not lost.
+# Args: none. Returns: 0 (if no late event) or re-execs via _ctx_exec_rerun.
+# Side effects: releases fd 9, logs completion, may re-acquire fd 9 and exec "$0".
+_ctx_release_and_check_late() {
+    pfctx_flock_release 9 _pfctx_rl
+    pfctx_log "INFO" "ContextOnly" "OK" 0 "Released run lock $PFCTX_RUN_LOCK"
+    if [ -d "$PFCTX_EVENT_DIR" ] && [ "$PFCTX_RERUN_COUNT" -lt "$PFCTX_MAX_RERUNS" ]; then
+        if _ctx_has_pending_events; then
+            if pfctx_pkg_is_busy "$PFCTX_PKG_BUSY_FILE"; then
+                pfctx_log "INFO" "ContextOnly" "DEFERRED" 0 "Package transaction in progress ($PFCTX_PKG_BUSY_FILE); leaving late queued events for queue-runner"
+            elif pfctx_flock_acquire "$PFCTX_RUN_LOCK" 0 9 _pfctx_rl 0644; then
+                if pfctx_pkg_is_busy "$PFCTX_PKG_BUSY_FILE"; then
+                    pfctx_flock_release 9 _pfctx_rl
+                    pfctx_log "INFO" "ContextOnly" "DEFERRED" 0 "Package transaction started before late rerun ($PFCTX_PKG_BUSY_FILE); leaving queued events for queue-runner"
+                else
+                    PFCTX_LOCK_INHERITED="$$"
+                    export PFCTX_LOCK_INHERITED _pfctx_rl_dir _pfctx_rl_pid
+                    if _ctx_claim_events; then
+                        pfctx_log "INFO" "ContextOnly" "OK" 0 "Picked up boundary deferred event (${_ctx_next_ev}) after unlock"
+                        _ctx_exec_rerun "$_ctx_next_ev"
+                    fi
+                    pfctx_flock_release 9 _pfctx_rl
+                fi
+            fi
+        fi
+    fi
+    pfctx_log "INFO" "ContextOnly" "OK" 0 "Completed run (exit_code=0)"
+}
+
+# Acquire /var/run/pfcontext.lock (fd 9) before creating any XML copies or touching runtime state.
+# On exec() re-run within the same PID (PFCTX_LOCK_INHERITED=$$), fd 9 is already open and held.
+if [ "${PFCTX_LOCK_INHERITED:-}" = "$$" ] && [ -n "${_pfctx_rl_dir:-}" ]; then
+    pfctx_log "INFO" "ContextOnly" "OK" 0 "Re-running ContextOnly for deferred event (rerun=${PFCTX_RERUN_COUNT}/${PFCTX_MAX_RERUNS}, event=${PFCTX_EVENT_TYPE})"
+else
+    if pfctx_pkg_is_busy "$PFCTX_PKG_BUSY_FILE"; then
+        if [ "${PFCTX_NO_ENQUEUE_ON_BUSY:-0}" != "1" ]; then
+            pfctx_enqueue_event "$PFCTX_EVENT_DIR" "$PFCTX_EVENT_TYPE" "$$" >/dev/null 2>&1 || true
+        fi
+        pfctx_log "INFO" "ContextOnly" "DEFERRED" 75 "Package transaction in progress ($PFCTX_PKG_BUSY_FILE); deferring run (event=${PFCTX_EVENT_TYPE}, exit_code=75)"
+        exit 75
+    fi
+    _ctx_lrc=0
+    pfctx_flock_acquire "$PFCTX_RUN_LOCK" 0 9 _pfctx_rl 0644 || _ctx_lrc=$?
+    if [ "$_ctx_lrc" -eq 2 ]; then
+        if [ "${PFCTX_NO_ENQUEUE_ON_BUSY:-0}" = "1" ]; then
+            pfctx_log "INFO" "ContextOnly" "DEFERRED" 75 "Run lock $PFCTX_RUN_LOCK busy during background queue check; skipping self-enqueue (exit_code=75)"
+            exit 75
+        fi
+        _ctx_self_ev=""
+        if _ctx_self_ev=$(pfctx_enqueue_event "$PFCTX_EVENT_DIR" "$PFCTX_EVENT_TYPE" "$$"); then
+            pfctx_log "INFO" "ContextOnly" "DEFERRED" 0 "Lock conflict on $PFCTX_RUN_LOCK; Deferred event queued (type=${PFCTX_EVENT_TYPE})"
+        else
+            _ctx_self_ev=""
+            pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Lock conflict on $PFCTX_RUN_LOCK and failed to queue deferred event (type=${PFCTX_EVENT_TYPE})"
+        fi
+        # Re-check once in case the active holder released the lock right before our event was queued.
+        _ctx_lrc2=0
+        pfctx_flock_acquire "$PFCTX_RUN_LOCK" 0 9 _pfctx_rl 0644 || _ctx_lrc2=$?
+        if [ "$_ctx_lrc2" -eq 0 ]; then
+            if pfctx_pkg_is_busy "$PFCTX_PKG_BUSY_FILE"; then
+                if [ "${PFCTX_NO_ENQUEUE_ON_BUSY:-0}" != "1" ] && [ -z "${_ctx_self_ev:-}" ]; then
+                    pfctx_enqueue_event "$PFCTX_EVENT_DIR" "$PFCTX_EVENT_TYPE" "$$" >/dev/null 2>&1 || true
+                fi
+                pfctx_flock_release 9 _pfctx_rl
+                pfctx_log "INFO" "ContextOnly" "DEFERRED" 75 "Package transaction started during lock re-check ($PFCTX_PKG_BUSY_FILE); deferring run (exit_code=75)"
+                exit 75
+            fi
+            [ -n "${_ctx_self_ev:-}" ] && rm -f "$_ctx_self_ev" 2>/dev/null || true
+            PFCTX_CLAIMED_EVENTS=""
+            PFCTX_CLAIM_GEN=""
+            PFCTX_LOCK_INHERITED="$$"
+            export PFCTX_LOCK_INHERITED _pfctx_rl_dir _pfctx_rl_pid PFCTX_CLAIMED_EVENTS PFCTX_CLAIM_GEN
+            if [ -e "$PFCTX_EVENT_DIR" ]; then
+                pfctx_event_dir_prepare "$PFCTX_EVENT_DIR" || true
+                if _ctx_claim_events "startup"; then
+                    if [ "${PFCTX_EVENT_TYPE:-}" = "queue_runner" ] || [ -z "${PFCTX_EVENT_TYPE:-}" ]; then
+                        PFCTX_EVENT_TYPE="$_ctx_next_ev"
+                        export PFCTX_EVENT_TYPE
+                    fi
+                fi
+            fi
+            pfctx_log "INFO" "ContextOnly" "OK" 0 "Acquired run lock $PFCTX_RUN_LOCK after conflict re-check (event=${PFCTX_EVENT_TYPE})"
+        elif [ "$_ctx_lrc2" -eq 2 ]; then
+            pfctx_log "INFO" "ContextOnly" "DEFERRED" 75 "Run lock $PFCTX_RUN_LOCK busy; deferring to active instance (exit_code=75)"
+            exit 75
+        else
+            pfctx_log "ERROR" "ContextOnly" "ERROR" "$_ctx_lrc2" "Run lock $PFCTX_RUN_LOCK became unavailable during re-check (rc=$_ctx_lrc2, exit_code=1)"
+            exit 1
+        fi
+    elif [ "$_ctx_lrc" -ne 0 ]; then
+        pfctx_log "ERROR" "ContextOnly" "ERROR" "$_ctx_lrc" "Unable to acquire run lock $PFCTX_RUN_LOCK (rc=$_ctx_lrc, exit_code=1)"
+        exit 1
+    else
+        if pfctx_pkg_is_busy "$PFCTX_PKG_BUSY_FILE"; then
+            if [ "${PFCTX_NO_ENQUEUE_ON_BUSY:-0}" != "1" ]; then
+                pfctx_enqueue_event "$PFCTX_EVENT_DIR" "$PFCTX_EVENT_TYPE" "$$" >/dev/null 2>&1 || true
+            fi
+            pfctx_flock_release 9 _pfctx_rl
+            pfctx_log "INFO" "ContextOnly" "DEFERRED" 75 "Package transaction started during lock acquisition ($PFCTX_PKG_BUSY_FILE); deferring run (exit_code=75)"
+            exit 75
+        fi
+        PFCTX_CLAIMED_EVENTS=""
+        PFCTX_CLAIM_GEN=""
+        PFCTX_LOCK_INHERITED="$$"
+        export PFCTX_LOCK_INHERITED _pfctx_rl_dir _pfctx_rl_pid PFCTX_CLAIMED_EVENTS PFCTX_CLAIM_GEN
+        if [ -e "$PFCTX_EVENT_DIR" ]; then
+            pfctx_event_dir_prepare "$PFCTX_EVENT_DIR" || true
+            if _ctx_claim_events "startup"; then
+                if [ "${PFCTX_EVENT_TYPE:-}" = "queue_runner" ] || [ -z "${PFCTX_EVENT_TYPE:-}" ]; then
+                    PFCTX_EVENT_TYPE="$_ctx_next_ev"
+                    export PFCTX_EVENT_TYPE
+                fi
+                pfctx_log "INFO" "ContextOnly" "OK" 0 "Startup claimed queued/orphaned event(s) (type=${PFCTX_EVENT_TYPE}) for single-pass processing"
+            fi
+        fi
+        pfctx_log "INFO" "ContextOnly" "OK" 0 "Acquired run lock $PFCTX_RUN_LOCK (event=${PFCTX_EVENT_TYPE})"
+    fi
+fi
+
+# Do not let a separate event bypass the backoff for an unfinished apply.
+# Keep any claimed events as inflight so they remain actionable when due.
+_ctx_direct_apply_retry=0
+if pfctx_apply_pending_delayed "$PFCTX_APPLY_PENDING_FILE" "$PFCTX_EVENT_DIR" "$(pfctx_now_epoch)"; then
+    # A direct invocation may retry immediately, but it must claim the
+    # existing retry so a failure advances its attempt count.
+    if [ "$PFCTX_EVENT_TYPE" = manual ] && [ -z "${PFCTX_CLAIMED_EVENTS:-}" ] \
+        && _ctx_claim_events apply_retry "$(pfctx_event_read_field "$PFCTX_APPLY_PENDING_FILE" run_id)"; then
+        _ctx_direct_apply_retry=1
+    else
+        if [ -z "${PFCTX_CLAIMED_EVENTS:-}" ] && [ "${PFCTX_NO_ENQUEUE_ON_BUSY:-0}" != "1" ]; then
+            pfctx_enqueue_event "$PFCTX_EVENT_DIR" "$PFCTX_EVENT_TYPE" "$$" >/dev/null 2>&1 || true
+        fi
+        pfctx_log "INFO" "ContextOnly" "DEFERRED" 75 "An earlier configuration apply is under backoff; preserving queued work"
+        pfctx_flock_release 9 _pfctx_rl
+        exit 75
+    fi
+fi
+
+# This run has not saved its working XML yet, regardless of inherited state.
+XML_COMMIT_STATE="NOT_SAVED"
+_ctx_network_committed=0
+_ctx_primary_sync=0
+_ctx_keep_snapshot=0
+export XML_COMMIT_STATE
+_PFCTX_PARENT_EXIT_TRAP="_ctx_on_exit"
+_PFCTX_PARENT_INT_TRAP="_ctx_on_signal INT"
+_PFCTX_PARENT_TERM_TRAP="_ctx_on_signal TERM"
+export _PFCTX_PARENT_EXIT_TRAP _PFCTX_PARENT_INT_TRAP _PFCTX_PARENT_TERM_TRAP
+trap '_ctx_on_exit' EXIT
+trap '_ctx_on_signal INT' INT
+trap '_ctx_on_signal TERM' TERM
+
+# A surviving apply intent can indicate a SIGKILL after XML rename and before
+# cache invalidation. Clear that cache under config.lock before any pfSense PHP
+# API, including ChangePassTool, can read and subsequently write stale data.
+if [ -f "$PFCTX_APPLY_PENDING_FILE" ] && [ ! -L "$PFCTX_APPLY_PENDING_FILE" ]; then
+    _ctx_early_cache="${PFCTX_CONFIG_CACHE:-/tmp/config.cache}"
+    if [ -e "$_ctx_early_cache" ] || [ -L "$_ctx_early_cache" ]; then
+        _ctx_early_lock_rc=0
+        _ctx_early_timeout="${PFCTX_LOCK_TIMEOUT:-10}"
+        case "$_ctx_early_timeout" in ''|*[!0-9]*) _ctx_early_timeout=10 ;; esac
+        [ "$_ctx_early_timeout" -ge 1 ] || _ctx_early_timeout=1
+        pfctx_flock_acquire "${PFCTX_CONFIG_LOCK:-/tmp/config.lock}" "$_ctx_early_timeout" 8 _cfl 0666 || _ctx_early_lock_rc=$?
+        if [ "$_ctx_early_lock_rc" -ne 0 ] || [ -L "$_ctx_early_cache" ] || [ ! -f "$_ctx_early_cache" ] \
+            || ! rm -f "$_ctx_early_cache" 2>/dev/null || [ -e "$_ctx_early_cache" ] || [ -L "$_ctx_early_cache" ]; then
+            pfctx_flock_release 8 _cfl
+            pfctx_set_error_class "TRANSIENT" "pending_cache_invalidation_failed"
+            pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Cannot invalidate cache for pending apply before pfSense API; preserving queued work"
+            _ctx_handle_failure "TRANSIENT" "pending_cache_invalidation_failed"
+            exit 1
+        fi
+        pfctx_flock_release 8 _cfl
+    fi
+fi
+
+_ctx_pid_fp_start=$(pfctx_pid_fingerprint "$PID")
+_ctx_if_fp_start=""
+
+_ctx_ts="$(date +%Y-%m-%d_%H-%M-%S).$$"
+backup_xml_file="/cf/conf/backup/config.xml.${_ctx_ts}"
+if [ -e "$backup_xml_file" ]; then
+    _ctx_seq=1
+    while [ -e "${backup_xml_file}.${_ctx_seq}" ]; do
+        _ctx_seq=$((_ctx_seq + 1))
+    done
+    backup_xml_file="${backup_xml_file}.${_ctx_seq}"
+fi
+# --- BEGIN SNAPSHOT ---
+# The checksum recorded in XML_BASELINE_HASH always describes the bytes of the working copy:
+# hash(xml_file) before cp == hash(xml_file) after cp == hash(copy). Any mismatch, hash failure
+# (including an empty digest) or an invalid XML aborts here, before any runtime change.
+# Abort before any runtime change if the source XML snapshot cannot be safely verified.
+# Args: $1 - diagnostic reason. Side effects: logs error, removes working/baseline copies, exits 1.
+_ctx_snapshot_fail() {
+    _csf_msg="$1"
+    _csf_cls="${2:-TRANSIENT}"
+    _csf_rsn="${3:-snapshot_failed}"
+    pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "ERROR: $_csf_msg; aborting before any runtime changes (net.pid retained, $xml_file untouched)"
+    rm -f "$backup_xml_file" "${XML_BASELINE_FILE:-}" 2>/dev/null || true
+    if command -v _ctx_handle_failure >/dev/null 2>&1; then
+        pfctx_set_error_class "$_csf_cls" "$_csf_rsn"
+        _ctx_handle_failure "$_csf_cls" "$_csf_rsn"
+    fi
+    exit 1
+}
+XML_BASELINE_FILE=""
+XML_BASELINE_HASH=""
+XML_BASELINE_TRACKED=""
+_ctx_bak_dir=$(dirname -- "$backup_xml_file")
+[ ! -L "$_ctx_bak_dir" ] || _ctx_snapshot_fail "refusing symlink backup directory $_ctx_bak_dir" "PERMANENT" "invalid_backup_dir"
+[ -d "$_ctx_bak_dir" ] || mkdir -p "$_ctx_bak_dir" 2>/dev/null || _ctx_snapshot_fail "failed creating backup directory $_ctx_bak_dir" "TRANSIENT" "snapshot_copy_failed"
+_ctx_h_pre=$(pfctx_file_hash "$xml_file") || _ctx_snapshot_fail "failed to compute a valid checksum of $xml_file" "TRANSIENT" "snapshot_hash_failed"
+cp "$xml_file" "$backup_xml_file" 2>/dev/null || _ctx_snapshot_fail "failed to copy $xml_file into $backup_xml_file" "TRANSIENT" "snapshot_copy_failed"
+chmod 0600 "$backup_xml_file" 2>/dev/null || true
+_ctx_h_post=$(pfctx_file_hash "$xml_file") || _ctx_snapshot_fail "failed to compute a valid checksum of $xml_file after copy" "TRANSIENT" "snapshot_hash_failed"
+_ctx_h_copy=$(pfctx_file_hash "$backup_xml_file") || _ctx_snapshot_fail "failed to compute a valid checksum of the working copy $backup_xml_file" "TRANSIENT" "snapshot_hash_failed"
+[ "$_ctx_h_pre" = "$_ctx_h_post" ] || _ctx_snapshot_fail "$xml_file changed while creating the working copy" "TRANSIENT" "snapshot_concurrent_change"
+[ "$_ctx_h_copy" = "$_ctx_h_pre" ] || _ctx_snapshot_fail "working copy checksum does not match $xml_file" "TRANSIENT" "snapshot_copy_mismatch"
+pfctx_validate_xml "$backup_xml_file" || _ctx_snapshot_fail "source configuration $xml_file is not a valid pfSense XML (root/system/interfaces)" "PERMANENT" "invalid_source_xml"
+XML_BASELINE_FILE=$(mktemp "${TMPDIR:-/tmp}/pfctx_base.${$}.XXXXXX" 2>/dev/null) || _ctx_snapshot_fail "failed to create immutable baseline snapshot"
+cp "$backup_xml_file" "$XML_BASELINE_FILE" 2>/dev/null || _ctx_snapshot_fail "failed to populate immutable baseline snapshot"
+[ "$(pfctx_file_hash "$XML_BASELINE_FILE" || echo "")" = "$_ctx_h_copy" ] || _ctx_snapshot_fail "immutable baseline snapshot checksum mismatch"
+chmod 0400 "$XML_BASELINE_FILE" 2>/dev/null || true
+XML_BASELINE_HASH="$_ctx_h_copy"
+XML_BASELINE_TRACKED="YES"
+export XML_BASELINE_FILE XML_BASELINE_HASH XML_BASELINE_TRACKED
+# --- END SNAPSHOT ---
+
+: "${WAN_GATEWAY:=}" # desired WAN gateway from context variables
+: "${PASSWORD_ROOT:=}" # root password override variable
+: "${BLOCK_PRIVATE_NETWORKS:=YES}" # default YES: block private networks on WAN
+: "${BLOCK_BOGON_NETWORKS:=YES}" # default YES: block bogon networks on WAN
+: "${RC_RELOAD_ALL:=NO}" # default is NO, perform a full services restart
+: "${RC_RELOAD_IFACE:=NO}" # по умолчанию NO, рестарт интерфейсов
+RC_RELOAD_DNS="NO" # set to YES only when //system/dnsserver actually changes
+: "${SSH_PUBLIC_KEY:=}" # public key for root access
+: "${PFCTL:=}" # empty = leave pf unchanged; NO/0 disables, YES/1 enables
+: "${FIRST_BOOT:=NO}" # optional context.sh override to force first-boot block
+: "${PASSWORD_SYNC_FAILED:=NO}" # set to YES if backup XML hash sync fails after password change
+: "${XML_SYNC_FAILED:=NO}" # set to YES on non-password XML errors to block config.xml sync
+: "${CONTEXT_ERROR:=NO}" # set to YES on critical errors during contextualization
+
+
+pfctx_log "INFO" "ContextOnly" "OK" 0 "=== START ContextOnly ==="
+# D-12: Validate mountpoint is not a symlink and track mount ownership.
+if [ -L "$CONTEXT_MOUNT" ]; then
+    rm -f "$backup_xml_file" "${XML_BASELINE_FILE:-}" 2>/dev/null || true
+    pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Refusing symlink context mount point $CONTEXT_MOUNT"
+    if [ "${PFCTX_LOCK_INHERITED:-}" = "$$" ]; then
+        pfctx_set_error_class "PERMANENT" "invalid_context_mount"
+        _ctx_handle_failure "PERMANENT" "invalid_context_mount"
+        pfctx_flock_release 9 _pfctx_rl
+    fi
+    exit 1
+fi
+mkdir -p "$CONTEXT_MOUNT" 2>/dev/null || true
+_ctx_mount_rc=0
+_ctx_did_mount=0
+if ! mount 9>&- | grep -q "on $CONTEXT_MOUNT "; then
+    if mount -t cd9660 "$CONTEXT_DEV" "$CONTEXT_MOUNT" 9>&- >/dev/null 2>&1; then
+        _ctx_did_mount=1
+    else
+        _ctx_mount_rc=$?
+    fi
+fi
+
+# Mount the CD-ROM if it is not mounted yet
+# OpenNebula trusted-ISO contract: context.sh is sourced as root; control vars are saved/restored around sourcing.
+# --- BEGIN SAVE CONTROL VARS ---
+# Service/control variables must not be overridable by context.sh (sourced with set -a).
+for _pfctx_pv in PATH TMPDIR CONTEXT_MOUNT CONTEXT_DEV CONTEXT_FILE xml_file backup_xml_file \
+                 XML_BASELINE_FILE XML_BASELINE_HASH XML_BASELINE_TRACKED \
+                 PASSWORD_SYNC_FAILED XML_SYNC_FAILED CONTEXT_ERROR XML_COMMIT_STATE LOG PFCTX_LOG PFCTX_LOG_DEBUG PID \
+                 PFCTX_CONFIG_LOCK PFCTX_LOCK_TIMEOUT PFCTX_CONFIG_CACHE PFCTX_FORCE_CHOWN AUTHORIZED_KEYS_FILE PFCTX_PF_PID_FILE \
+                 PFCTX_FIRSTBOOT_FLAG FIRSTBOOT_FLAG PFCTX_BOOT_ID PFCTX_PKG_BUSY_FILE PFCTX_RESIZE_LOCK \
+                 PFCTX_RESOLV_CONF PFCTX_VAR_ETC_DIR PFCTX_MAX_DNS_SERVERS PFCTX_PFSENSE_INC_DIR PFCTX_DNS_RELOAD_CMD PFCTX_DNS_PHP_BIN PFCTX_DNS_PENDING_FILE PFCTX_APPLY_PENDING_FILE PFCTX_BACKUP_KEEP PFCTX_REQUIRE_DNS_RELOAD \
+                 RC_RELOAD_DNS PFCTX_DNS_LIST PFCTX_DNS_COUNT \
+                 PFCTX_RUN_LOCK PFCTX_EVENT_DIR PFCTX_EVENT_TYPE PFCTX_NOW_EPOCH PFCTX_MAX_RERUNS PFCTX_RERUN_COUNT PFCTX_RUN_ID \
+                 PFCTX_MAX_RETRIES PFCTX_RETRY_BASE_DELAY PFCTX_RETRY_MAX_DELAY PFCTX_NO_ENQUEUE_ON_BUSY \
+                 PFCTX_ERROR_CLASS PFCTX_ERROR_REASON \
+                 PFCTX_VERSION PFCTX_LOCK_INHERITED PFCTX_MODULES_DIR PFCTX_CLAIMED_EVENTS PFCTX_CLAIM_GEN \
+                 PFCTX_NET_SNAPSHOT_DIR PFCTX_NET_JOURNAL PFCTX_RECOVERY_STATE _ctx_network_committed _ctx_primary_sync _ctx_keep_snapshot _ctx_direct_apply_retry \
+                 _pfctx_rl_dir _pfctx_rl_pid _ctx_did_mount \
+                 _ctx_pid_fp_start _ctx_if_fp_start _PFCTX_PARENT_EXIT_TRAP _PFCTX_PARENT_INT_TRAP _PFCTX_PARENT_TERM_TRAP; do
+    eval "if [ \"\${${_pfctx_pv}+set}\" = set ]; then _pfctx_s_${_pfctx_pv}=1; _pfctx_v_${_pfctx_pv}=\$${_pfctx_pv}; else _pfctx_s_${_pfctx_pv}=0; _pfctx_v_${_pfctx_pv}=; fi"
+done
+# --- END SAVE CONTROL VARS ---
+if [ -f "$CONTEXT_FILE" ] && [ ! -L "$CONTEXT_FILE" ]; then
+    pfctx_log "INFO" "ContextOnly" "OK" 0 "Found $CONTEXT_FILE — sourcing"
+     set -a
+    # shellcheck source=/dev/null
+    . "$CONTEXT_FILE"
+    set +a
+    # --- BEGIN RESTORE CONTROL VARS ---
+    for _pfctx_pv in PATH TMPDIR CONTEXT_MOUNT CONTEXT_DEV CONTEXT_FILE xml_file backup_xml_file \
+                     XML_BASELINE_FILE XML_BASELINE_HASH XML_BASELINE_TRACKED \
+                     PASSWORD_SYNC_FAILED XML_SYNC_FAILED CONTEXT_ERROR XML_COMMIT_STATE LOG PFCTX_LOG PFCTX_LOG_DEBUG PID \
+                     PFCTX_CONFIG_LOCK PFCTX_LOCK_TIMEOUT PFCTX_CONFIG_CACHE PFCTX_FORCE_CHOWN AUTHORIZED_KEYS_FILE PFCTX_PF_PID_FILE \
+                     PFCTX_FIRSTBOOT_FLAG FIRSTBOOT_FLAG PFCTX_BOOT_ID PFCTX_PKG_BUSY_FILE PFCTX_RESIZE_LOCK \
+                     PFCTX_RESOLV_CONF PFCTX_VAR_ETC_DIR PFCTX_MAX_DNS_SERVERS PFCTX_PFSENSE_INC_DIR PFCTX_DNS_RELOAD_CMD PFCTX_DNS_PHP_BIN PFCTX_DNS_PENDING_FILE PFCTX_APPLY_PENDING_FILE PFCTX_BACKUP_KEEP PFCTX_REQUIRE_DNS_RELOAD \
+                     RC_RELOAD_DNS PFCTX_DNS_LIST PFCTX_DNS_COUNT \
+                     PFCTX_RUN_LOCK PFCTX_EVENT_DIR PFCTX_EVENT_TYPE PFCTX_NOW_EPOCH PFCTX_MAX_RERUNS PFCTX_RERUN_COUNT PFCTX_RUN_ID \
+                     PFCTX_MAX_RETRIES PFCTX_RETRY_BASE_DELAY PFCTX_RETRY_MAX_DELAY PFCTX_NO_ENQUEUE_ON_BUSY \
+                     PFCTX_ERROR_CLASS PFCTX_ERROR_REASON \
+                     PFCTX_VERSION PFCTX_LOCK_INHERITED PFCTX_MODULES_DIR PFCTX_CLAIMED_EVENTS PFCTX_CLAIM_GEN \
+                     PFCTX_NET_SNAPSHOT_DIR PFCTX_NET_JOURNAL PFCTX_RECOVERY_STATE _ctx_network_committed _ctx_primary_sync _ctx_keep_snapshot _ctx_direct_apply_retry \
+                     _pfctx_rl_dir _pfctx_rl_pid _ctx_did_mount \
+                     _ctx_pid_fp_start _ctx_if_fp_start _PFCTX_PARENT_EXIT_TRAP _PFCTX_PARENT_INT_TRAP _PFCTX_PARENT_TERM_TRAP; do
+        eval "if [ \"\$_pfctx_s_${_pfctx_pv}\" = 1 ]; then ${_pfctx_pv}=\"\$_pfctx_v_${_pfctx_pv}\"; else unset ${_pfctx_pv}; fi"
+    done
+    export XML_BASELINE_FILE XML_BASELINE_HASH XML_BASELINE_TRACKED
+    # --- END RESTORE CONTROL VARS ---
+    # D-11: Move credentials out of exported environment immediately so no child process inherits PASSWORD/PASSWORD_ROOT.
+    _pfctx_pw="${PASSWORD:-}"
+    _pfctx_pw_root="${PASSWORD_ROOT:-}"
+    unset PASSWORD PASSWORD_ROOT
+    # Resolve a per-interface context variable by index and suffix, preferring ETHx_ over ETHERNETx_.
+    # Args: $1 - interface index (0, 1, ...), $2 - variable suffix (MAC, IP, MASK, GATEWAY, TYPE).
+    # Output: variable value on stdout (empty if unset). Returns: 0.
+    get_ctx_var() {
+        idx="$1"
+        suffix="$2"
+        val=""
+        eval "val=\${ETH${idx}_${suffix}:-}"
+        if [ -z "${val:-}" ]; then
+            eval "val=\${ETHERNET${idx}_${suffix}:-}"
+        fi
+        printf '%s' "${val:-}"
+    }
+else
+    _ctx_mnt_line=$(mount 9>&- | grep "on $CONTEXT_MOUNT " | head -n 1 || true)
+    if [ "$_ctx_did_mount" -eq 1 ] || printf '%s\n' "$_ctx_mnt_line" | grep -Eq "cd9660|${CONTEXT_DEV}"; then
+        umount "$CONTEXT_MOUNT" 9>&- >/dev/null 2>&1 || true
+    fi
+    rm -f "$backup_xml_file" "${XML_BASELINE_FILE:-}" 2>/dev/null || true
+    if [ -L "$CONTEXT_FILE" ]; then
+        pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Refusing symlink context file $CONTEXT_FILE"
+        if [ "${PFCTX_LOCK_INHERITED:-}" = "$$" ]; then
+            pfctx_set_error_class "PERMANENT" "invalid_context_file"
+            _ctx_handle_failure "PERMANENT" "invalid_context_file"
+            pfctx_flock_release 9 _pfctx_rl
+        fi
+        exit 1
+    fi
+    if [ "$_ctx_mount_rc" -ne 0 ]; then
+        pfctx_log "ERROR" "ContextOnly" "ERROR" "$_ctx_mount_rc" "Failed to mount CD-ROM $CONTEXT_DEV on $CONTEXT_MOUNT (rc=$_ctx_mount_rc)"
+        if [ "${PFCTX_LOCK_INHERITED:-}" = "$$" ]; then
+            pfctx_set_error_class "TRANSIENT" "cdrom_mount_failed"
+            _ctx_handle_failure "TRANSIENT" "cdrom_mount_failed"
+            pfctx_flock_release 9 _pfctx_rl
+        fi
+        exit 1
+    fi
+    pfctx_log "WARN" "ContextOnly" "DEFERRED" 1 "$CONTEXT_FILE not found, deferring retry and exiting"
+    if [ "${PFCTX_LOCK_INHERITED:-}" = "$$" ]; then
+        _ctx_pid_fp_now=$(pfctx_pid_fingerprint "$PID")
+        _ctx_new_ev=0
+        if [ -d "$PFCTX_EVENT_DIR" ] && [ ! -L "$PFCTX_EVENT_DIR" ]; then
+            for _ce_f in "$PFCTX_EVENT_DIR"/ev.*; do
+                [ -f "$_ce_f" ] && { _ctx_new_ev=1; break; }
+            done
+        fi
+        if [ "$_ctx_new_ev" -eq 0 ] && [ "$_ctx_pid_fp_now" != "${_ctx_pid_fp_start:-}" ]; then
+            _ctx_new_ev=1
+        fi
+        if [ "$_ctx_new_ev" -eq 1 ] && [ "$PFCTX_RERUN_COUNT" -lt "$PFCTX_MAX_RERUNS" ]; then
+            if _ctx_claim_events; then
+                pfctx_log "INFO" "ContextOnly" "OK" 0 "New event (${_ctx_next_ev}) arrived while context.sh missing; re-executing under run lock"
+                _ctx_exec_rerun "$_ctx_next_ev"
+            fi
+        fi
+        pfctx_set_error_class "TRANSIENT" "context_sh_missing"
+        _ctx_handle_failure "TRANSIENT" "context_sh_missing"
+        pfctx_flock_release 9 _pfctx_rl
+    fi
+    exit 1
+fi
+# Unmount the disk after all operations are complete
+# Unmount only if we mounted it or it is a cd9660/$CONTEXT_DEV mount (D-12).
+_ctx_mnt_line=$(mount 9>&- | grep "on $CONTEXT_MOUNT " | head -n 1 || true)
+if [ -n "$_ctx_mnt_line" ] && { [ "$_ctx_did_mount" -eq 1 ] || printf '%s\n' "$_ctx_mnt_line" | grep -Eq "cd9660|${CONTEXT_DEV}"; }; then
+    _ctx_um_rc=0
+    umount "$CONTEXT_MOUNT" 9>&- >/dev/null 2>&1 || _ctx_um_rc=$?
+    if [ "$_ctx_um_rc" -eq 0 ]; then
+        pfctx_log "INFO" "ContextOnly" "CHANGED" 0 "Unmounted $CONTEXT_MOUNT"
+    else
+        pfctx_log "WARN" "ContextOnly" "ERROR" "$_ctx_um_rc" "Failed unmounting $CONTEXT_MOUNT (rc=$_ctx_um_rc)"
+    fi
+elif [ -n "$_ctx_mnt_line" ]; then
+    pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "Skipping unmount of $CONTEXT_MOUNT: not owned by cd9660/$CONTEXT_DEV"
+else
+    pfctx_log "INFO" "ContextOnly" "UNCHANGED" 0 "$CONTEXT_MOUNT already unmounted"
+fi
+
+_ctx_ssh_ready_hash=""
+_ctx_ssh_input_hash=""
+if [ -n "$SSH_PUBLIC_KEY" ]; then
+    _ctx_ssh_input_hash=$(printf '%s' "$SSH_PUBLIC_KEY" | php -r 'echo hash("sha256", stream_get_contents(STDIN));') || _ctx_ssh_input_hash=""
+fi
+_ctx_ssh_key_hash=$(pfctx_event_read_field "$PFCTX_APPLY_PENDING_FILE" ssh_key_hash)
+if [ -n "$_ctx_ssh_key_hash" ]; then
+    _ctx_ssh_live_hash=$(pfctx_file_hash "$xml_file" 2>/dev/null || echo '')
+    if [ "$_ctx_ssh_input_hash" != "$_ctx_ssh_key_hash" ] || [ -z "$_ctx_ssh_live_hash" ] \
+        || [ "$_ctx_ssh_live_hash" != "${XML_BASELINE_HASH:-}" ] \
+        || { [ "$_ctx_ssh_live_hash" != "$(pfctx_event_read_field "$PFCTX_APPLY_PENDING_FILE" config_hash)" ] \
+            && [ "$_ctx_ssh_live_hash" != "$(pfctx_event_read_field "$PFCTX_APPLY_PENDING_FILE" ssh_base_hash)" ]; }; then
+        pfctx_log "ERROR" "ContextOnly" "DEFERRED" 1 "Pending SSH apply requires its original input and a known XML generation"
+        _ctx_handle_failure "TRANSIENT" "ssh_apply_input_changed"
+        exit 1
+    fi
+fi
+# List sorted unique numeric indices declared across ETHx_* and ETHERNETx_* context variables.
+# Args: none. Output: one integer index per line on stdout. Returns: 0.
+_ctx_eth_indices() {
+    set | sed -n \
+        -e 's/^ETH\([0-9][0-9]*\)_[A-Za-z0-9_]*=.*/\1/p' \
+        -e 's/^ETHERNET\([0-9][0-9]*\)_[A-Za-z0-9_]*=.*/\1/p' | sort -nu
+}
+
+# --- Pre-validation and initial runtime network snapshot (before any OS mutation) ---
+if [ -n "${BLOCK_PRIVATE_NETWORKS:-}" ] && [ "$BLOCK_PRIVATE_NETWORKS" != "YES" ] && [ "$BLOCK_PRIVATE_NETWORKS" != "NO" ]; then
+    XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
+    pfctx_set_error_class "PERMANENT" "invalid_block_private_networks"
+    pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Invalid BLOCK_PRIVATE_NETWORKS '$BLOCK_PRIVATE_NETWORKS' before network changes"
+fi
+if [ -n "${BLOCK_BOGON_NETWORKS:-}" ] && [ "$BLOCK_BOGON_NETWORKS" != "YES" ] && [ "$BLOCK_BOGON_NETWORKS" != "NO" ]; then
+    XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
+    pfctx_set_error_class "PERMANENT" "invalid_block_bogon_networks"
+    pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Invalid BLOCK_BOGON_NETWORKS '$BLOCK_BOGON_NETWORKS' before network changes"
+fi
+if [ -n "${WAN_GATEWAY:-}" ]; then
+    _ctx_pre_gw=$(printf '%s' "$WAN_GATEWAY" | tr -d "\"'[:space:]")
+    if [ -n "$_ctx_pre_gw" ] && ! pfctx_net_valid_ipv4 "$_ctx_pre_gw"; then
+        XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
+        pfctx_set_error_class "PERMANENT" "invalid_wan_gateway"
+        pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Invalid WAN_GATEWAY '$WAN_GATEWAY' before network changes"
+    fi
+fi
+
+_ctx_indices=$(_ctx_eth_indices)
+PFCTX_DNS_LIST=""
+# shellcheck disable=SC2034 # Reset before pfctx_dns_collect() in modules/net-state.sh
+PFCTX_DNS_COUNT=0
+if [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ]; then
+    if ! pfctx_dns_collect "$_ctx_indices"; then
+        XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
+        pfctx_set_error_class "PERMANENT" "invalid_dns_server"
+        pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Invalid DNS server '${PFCTX_DNS_INVALID_TOKEN:-}' in context before network changes"
+    fi
+fi
+
+# --- NETWORKS / INTERFACES ---------------------------------------------------
+
+# Allocate the next free optN role/description and advance next_opt and used_networks.
+# Args: none (reads/updates network, desc, used_networks, next_opt in caller scope). Returns: 0.
+_ctx_alloc_opt() {
+    _cao_cand="opt${next_opt}"
+    while :; do
+        case " $used_networks " in
+            *" $_cao_cand "*)
+                next_opt=$((next_opt + 1))
+                _cao_cand="opt${next_opt}"
+                ;;
+            *)
+                break
+                ;;
+        esac
+    done
+    network="$_cao_cand"
+    used_networks="${used_networks}${used_networks:+ }${network}"
+    desc="OPT${next_opt}"
+    next_opt=$((next_opt + 1))
+}
+
+# Ensure child element <$3> under parent XPath <$2> in XML file $1 equals value $4.
+# Sets _cxs_changed=1 when XML is modified; skips xml ed when already matching.
+# Args: $1 - XML file path, $2 - parent XPath, $3 - child tag name, $4 - desired value.
+# Returns: 0 on success, 1 on XML error.
+_ctx_xml_set_child() {
+    _cxs_file="$1"
+    _cxs_parent="$2"
+    _cxs_tag="$3"
+    _cxs_val="$4"
+    _cxs_xpath="${_cxs_parent}/${_cxs_tag}"
+    _cxs_cnt=$(pfctx_xml_count "$_cxs_xpath" "$_cxs_file") || return 1
+    if [ "$_cxs_cnt" -eq 1 ]; then
+        _cxs_cur=$(xml sel -t -v "$_cxs_xpath" "$_cxs_file" 2>/dev/null) || return 1
+        [ "$_cxs_cur" = "$_cxs_val" ] && return 0
+        xml ed -L -u "$_cxs_xpath" -v "$_cxs_val" "$_cxs_file" >/dev/null 2>&1 || return 1
+        _cxs_changed=1
+        return 0
+    elif [ "$_cxs_cnt" -eq 0 ]; then
+        xml ed -L -s "$_cxs_parent" -t elem -n "$_cxs_tag" -v "$_cxs_val" "$_cxs_file" >/dev/null 2>&1 || return 1
+        _cxs_changed=1
+        return 0
+    else
+        xml ed -L -d "$_cxs_xpath" -s "$_cxs_parent" -t elem -n "$_cxs_tag" -v "$_cxs_val" "$_cxs_file" >/dev/null 2>&1 || return 1
+        _cxs_changed=1
+        return 0
+    fi
+}
+
+_ctx_if_fp_start=$(pfctx_ifaces_fingerprint)
+added_if_count=0
+_ctx_iface_runtime_changed=0
+
+if [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ]; then
+    if ! pfctx_net_snapshot_init "${XML_BASELINE_FILE:-$xml_file}" "$PFCTX_RESOLV_CONF"; then
+        XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
+        pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Failed creating runtime network snapshot before modifications"
+    else
+        pfctx_net_gw_checkpoint "before_context" >/dev/null
+    fi
+fi
+
+if [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ]; then
+    # Collect unique lowercase MAC addresses declared in context variables (ETHx_* takes precedence over ETHERNETx_*).
+    _ctx_all_macs=""
+    for _ci in $_ctx_indices; do
+        _cmac=$(get_ctx_var "$_ci" "MAC" | tr -d "\"'[:space:]" | tr '[:upper:]' '[:lower:]')
+        [ -n "$_cmac" ] || continue
+        case " $_ctx_all_macs " in
+            *" $_cmac "*)
+                pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "Duplicate MAC $_cmac in context index ${_ci}; ignoring duplicate entry"
+                ;;
+            *)
+                _ctx_all_macs="${_ctx_all_macs}${_ctx_all_macs:+ }${_cmac}"
+                ;;
+        esac
+    done
+
+    if [ -n "$_ctx_all_macs" ]; then
+        _ctx_ifl_rc=0
+        sys_ifaces=$(ifconfig -l 2>/dev/null) || _ctx_ifl_rc=$?
+        if [ "$_ctx_ifl_rc" -ne 0 ] || [ -z "$(printf '%s' "$sys_ifaces" | tr -d '[:space:]')" ]; then
+            _ctx_ifl_log_rc="$_ctx_ifl_rc"
+            [ "$_ctx_ifl_log_rc" -eq 0 ] && _ctx_ifl_log_rc=1
+            XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
+            pfctx_set_error_class "TRANSIENT" "iface_inventory_failed"
+            pfctx_log "ERROR" "ContextOnly" "ERROR" "$_ctx_ifl_log_rc" "Failed listing system network interfaces via ifconfig -l; refusing to modify network assignments"
+        fi
+    fi
+
+    if [ -n "$_ctx_all_macs" ] && [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ]; then
+        _matched_sys_ifs=""
+        _claimed_ctx_indices=""
+        _claimed_ctx_macs=""
+        _matched_pairs=""
+        for iface in $sys_ifaces; do
+            pfctx_net_is_virtual_iface "$iface" && continue
+            _ctx_if_rc=0
+            _ctx_if_out=$(ifconfig "$iface" 2>/dev/null) || _ctx_if_rc=$?
+            if [ "$_ctx_if_rc" -ne 0 ]; then
+                XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
+                pfctx_set_error_class "TRANSIENT" "iface_inventory_failed"
+                pfctx_log "ERROR" "ContextOnly" "ERROR" "$_ctx_if_rc" "Failed querying interface $iface via ifconfig; refusing partial inventory"
+                break
+            fi
+            sys_mac=$(printf '%s\n' "$_ctx_if_out" | awk '/ether/{print tolower($2); exit}')
+            [ -n "$sys_mac" ] || continue
+            case " $_claimed_ctx_macs " in
+                *" $sys_mac "*) continue ;;
+            esac
+            for _ci in $_ctx_indices; do
+                case " $_claimed_ctx_indices " in
+                    *" $_ci "*) continue ;;
+                esac
+                ctx_mac=$(get_ctx_var "$_ci" "MAC" | tr -d "\"'[:space:]" | tr '[:upper:]' '[:lower:]')
+                [ -n "$ctx_mac" ] || continue
+                if [ "$ctx_mac" = "$sys_mac" ]; then
+                    _claimed_ctx_indices="${_claimed_ctx_indices} ${_ci}"
+                    _claimed_ctx_macs="${_claimed_ctx_macs} ${ctx_mac}"
+                    _matched_sys_ifs="${_matched_sys_ifs} ${iface}"
+                    _matched_pairs="${_matched_pairs}${_matched_pairs:+
+}${iface}|${sys_mac}|${_ci}"
+                    break
+                fi
+            done
+        done
+
+        # Partition existing XML roles into context-managed vs unmanaged/third-party (never delete third-party/VLAN/unmanaged NICs).
+        _xml_roles=""
+        if [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ]; then
+            _ctx_xr_cnt=""
+            if ! _ctx_xr_cnt=$(pfctx_xml_count "//interfaces/*" "$backup_xml_file"); then
+                XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
+                pfctx_set_error_class "TRANSIENT" "xml_roles_read_failed"
+                pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Failed counting interface roles in $backup_xml_file"
+            elif [ "$_ctx_xr_cnt" -gt 0 ]; then
+                _ctx_xr_rc=0
+                _xml_roles_raw=$(xml sel -t -m "//interfaces/*" -v "local-name()" -n "$backup_xml_file" 2>/dev/null) || _ctx_xr_rc=$?
+                if [ "$_ctx_xr_rc" -ne 0 ]; then
+                    XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
+                    pfctx_set_error_class "TRANSIENT" "xml_roles_read_failed"
+                    pfctx_log "ERROR" "ContextOnly" "ERROR" "$_ctx_xr_rc" "Failed reading interface roles from $backup_xml_file"
+                else
+                    _xml_roles=$(printf '%s\n' "$_xml_roles_raw" | awk 'NF && !seen[$0]++')
+                fi
+            fi
+        fi
+        _managed_xml_roles=""
+        _unmanaged_roles=""
+        _orig_wan_mac=""
+        _orig_wan_if=""
+        _orig_lan_mac=""
+        _orig_lan_if=""
+        for _xr in $_xml_roles; do
+            _xr_if=$(xml sel -t -v "//interfaces/${_xr}/if" "$backup_xml_file" 2>/dev/null | head -n 1 || true)
+            _xr_mac=$(xml sel -t -v "//interfaces/${_xr}/spoofmac" "$backup_xml_file" 2>/dev/null | head -n 1 | tr -d "\"'[:space:]" | tr '[:upper:]' '[:lower:]' || true)
+            _xr_managed=0
+            if [ -n "$_xr_mac" ]; then
+                case " $_ctx_all_macs " in
+                    *" $_xr_mac "*) _xr_managed=1 ;;
+                esac
+            fi
+            if [ "$_xr_managed" -eq 0 ] && [ -n "$_xr_if" ]; then
+                case " $_matched_sys_ifs " in
+                    *" $_xr_if "*) _xr_managed=1 ;;
+                esac
+            fi
+            if [ "$_xr_managed" -eq 0 ] && [ -n "$_xr_if" ] && [ -n "$_xr_mac" ] \
+                && ! pfctx_net_is_virtual_iface "$_xr_if" && ! pfctx_net_iface_exists "$_xr_if"; then
+                _xr_managed=1
+            fi
+            if [ "$_xr_managed" -eq 1 ]; then
+                _managed_xml_roles="${_managed_xml_roles}${_managed_xml_roles:+ }${_xr}"
+                case "$_xr" in
+                    wan) _orig_wan_mac="$_xr_mac"; _orig_wan_if="$_xr_if" ;;
+                    lan) _orig_lan_mac="$_xr_mac"; _orig_lan_if="$_xr_if" ;;
+                esac
+            else
+                _unmanaged_roles="${_unmanaged_roles}${_unmanaged_roles:+ }${_xr}"
+            fi
+        done
+
+        # Fail closed if no context NIC matched any host NIC while managed WAN/LAN roles exist in XML.
+        if [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ] && [ -z "$_matched_pairs" ]; then
+            case " $_managed_xml_roles " in
+                *" wan "*|*" lan "*)
+                    XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
+                    pfctx_set_error_class "TRANSIENT" "iface_inventory_incomplete"
+                    pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "No context MAC matched host interfaces while managed WAN/LAN roles exist; refusing to drop assignments"
+                    ;;
+            esac
+        fi
+
+        _plan_file="$PFCTX_NET_SNAPSHOT_DIR/iface.plan"
+        : > "$_plan_file"
+        _preserve_managed_roles=""
+        _plan_roles=""
+        if [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ]; then
+        lan_assigned=false
+        wan_assigned=false
+        next_opt=1
+        used_networks=""
+        for _ur in $_unmanaged_roles; do
+            used_networks="${used_networks}${used_networks:+ }${_ur}"
+            case "$_ur" in
+                wan) wan_assigned=true ;;
+                lan) lan_assigned=true ;;
+                opt[0-9]*)
+                    _ur_idx=$(printf '%s' "$_ur" | sed 's/^opt//')
+                    case "$_ur_idx" in
+                        ''|*[!0-9]*) ;;
+                        *)
+                            _ur_next=$((_ur_idx + 1))
+                            [ "$_ur_next" -gt "$next_opt" ] && next_opt="$_ur_next"
+                            ;;
+                    esac
+                    ;;
+            esac
+        done
+
+        # Pre-scan explicit wan/lan TYPE requests so omitted-TYPE preservation never shadows an explicit assignment.
+        _ctx_explicit_wan=0
+        _ctx_explicit_lan=0
+        while IFS='|' read -r _ps_if _ps_mac _ps_idx; do
+            [ -n "${_ps_if:-}" ] || continue
+            _ps_t=$(get_ctx_var "$_ps_idx" "TYPE" | tr -d "\"'[:space:]" | tr '[:upper:]' '[:lower:]')
+            case "$_ps_t" in
+                wan) _ctx_explicit_wan=1 ;;
+                lan) _ctx_explicit_lan=1 ;;
+            esac
+        done <<EOF
+$_matched_pairs
+EOF
+
+        # Build desired interface plan and validate IP/netmask BEFORE mutating any runtime NIC.
+        while IFS='|' read -r iface sys_mac idx; do
+            [ -n "${iface:-}" ] || continue
+            ip_addr=$(get_ctx_var "$idx" "IP" | tr -d "\"'[:space:]")
+            mask=$(get_ctx_var "$idx" "MASK" | tr -d "\"'[:space:]")
+            gw=$(get_ctx_var "$idx" "GATEWAY" | tr -d "\"'[:space:]")
+            iface_type=$(get_ctx_var "$idx" "TYPE" | tr -d "\"'[:space:]")
+
+            if [ -n "$iface_type" ]; then
+                lower_type=$(printf '%s' "$iface_type" | tr '[:upper:]' '[:lower:]')
+                case "$lower_type" in
+                    lan)
+                        if [ "$lan_assigned" = "false" ]; then
+                            network="lan"
+                            desc="LAN"
+                            lan_assigned=true
+                            used_networks="${used_networks}${used_networks:+ }${network}"
+                        else
+                            pfctx_log "WARN" "ContextOnly" "OK" 0 "Duplicate LAN request for $iface (MAC=$sys_mac) — assigning OPT"
+                            _ctx_alloc_opt
+                        fi
+                        ;;
+                    wan)
+                        if [ "$wan_assigned" = "false" ]; then
+                            network="wan"
+                            desc="WAN"
+                            wan_assigned=true
+                            used_networks="${used_networks}${used_networks:+ }${network}"
+                        else
+                            pfctx_log "WARN" "ContextOnly" "OK" 0 "Duplicate WAN request for $iface (MAC=$sys_mac) — assigning OPT"
+                            _ctx_alloc_opt
+                        fi
+                        ;;
+                    opt[0-9]*)
+                        candidate="$lower_type"
+                        if printf '%s\n' "$used_networks" | tr ' ' '\n' | grep -qx "$candidate"; then
+                            _ctx_alloc_opt
+                        else
+                            network="$candidate"
+                            desc=$(printf '%s' "$network" | tr '[:lower:]' '[:upper:]')
+                            used_networks="${used_networks}${used_networks:+ }${network}"
+                            opt_index=$(printf '%s' "$candidate" | sed 's/^opt//')
+                            case "$opt_index" in
+                                ''|*[!0-9]*) ;;
+                                *)
+                                    opt_index=$((opt_index + 1))
+                                    [ "$opt_index" -gt "$next_opt" ] && next_opt="$opt_index"
+                                    ;;
+                            esac
+                        fi
+                        ;;
+                    *)
+                        _ctx_alloc_opt
+                        ;;
+                esac
+            else
+                # Preserve existing XML wan/lan role for this NIC when TYPE is omitted and no explicit request exists (D-01).
+                if [ "$wan_assigned" = "false" ] && [ "$_ctx_explicit_wan" -eq 0 ] \
+                    && { { [ -n "$_orig_wan_mac" ] && [ "$sys_mac" = "$_orig_wan_mac" ]; } \
+                        || { [ -z "$_orig_wan_mac" ] && [ -n "$_orig_wan_if" ] && [ "$iface" = "$_orig_wan_if" ]; }; }; then
+                    network="wan"
+                    desc="WAN"
+                    wan_assigned=true
+                    used_networks="${used_networks}${used_networks:+ }${network}"
+                elif [ "$lan_assigned" = "false" ] && [ "$_ctx_explicit_lan" -eq 0 ] \
+                    && { { [ -n "$_orig_lan_mac" ] && [ "$sys_mac" = "$_orig_lan_mac" ]; } \
+                        || { [ -z "$_orig_lan_mac" ] && [ -n "$_orig_lan_if" ] && [ "$iface" = "$_orig_lan_if" ]; }; }; then
+                    network="lan"
+                    desc="LAN"
+                    lan_assigned=true
+                    used_networks="${used_networks}${used_networks:+ }${network}"
+                else
+                    _ctx_alloc_opt
+                fi
+            fi
+
+            if [ -n "$ip_addr" ] || [ -n "$mask" ]; then
+                if ! pfctx_net_valid_ipv4 "$ip_addr"; then
+                    XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
+                    pfctx_set_error_class "PERMANENT" "invalid_interface_ip"
+                    pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Invalid IPv4 address '$ip_addr' for interface $iface ($network)"
+                    break
+                fi
+                if ! prefix=$(pfctx_net_mask_to_prefix "$mask"); then
+                    XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
+                    pfctx_set_error_class "PERMANENT" "invalid_interface_mask"
+                    pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Invalid or non-contiguous IPv4 netmask '$mask' for interface $iface ($network)"
+                    break
+                fi
+                printf '%s|%s|%s|%s|%s|%s|%s|%s\n' \
+                    "$network" "$iface" "$sys_mac" "$ip_addr" "$mask" "$prefix" "$desc" "$gw" >> "$_plan_file"
+                _plan_roles="${_plan_roles}${_plan_roles:+ }${network}"
+                if [ "$network" = "wan" ] && [ -n "$gw" ]; then
+                    WAN_GATEWAY="$gw"
+                fi
+            else
+                _preserve_managed_roles="${_preserve_managed_roles}${_preserve_managed_roles:+ }${network}"
+                if [ "$network" = "wan" ] && [ -n "$gw" ]; then
+                    WAN_GATEWAY="$gw"
+                fi
+            fi
+        done <<EOF
+$_matched_pairs
+EOF
+        fi
+
+        _detached_midrun_roles=""
+        # Apply runtime interface updates (skipping ifconfig completely when runtime already matches).
+        if [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ]; then
+            while IFS='|' read -r _pl_net _pl_if _pl_mac _pl_ip _pl_mask _pl_prefix _pl_desc _pl_gw; do
+                [ -n "${_pl_net:-}" ] || continue
+                if ! pfctx_net_iface_exists "$_pl_if"; then
+                    pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "Interface $_pl_if (MAC=$_pl_mac) detached before configuration; skipping stale interface"
+                    _detached_midrun_roles="${_detached_midrun_roles}${_detached_midrun_roles:+ }${_pl_net}"
+                    continue
+                fi
+                _ctx_if_rc=0
+                pfctx_net_apply_iface "$_pl_if" "$_pl_mac" "$_pl_net" "$_pl_ip" "$_pl_mask" "$_pl_desc" || _ctx_if_rc=$?
+                if [ "$_ctx_if_rc" -eq 1 ]; then
+                    XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
+                    break
+                elif [ "$_ctx_if_rc" -eq 0 ]; then
+                    _ctx_iface_runtime_changed=1
+                    pfctx_log "INFO" "ContextOnly" "CHANGED" 0 "Added $_pl_if → $_pl_desc ($_pl_ip/$_pl_prefix)"
+                    added_if_count=$((added_if_count + 1))
+                elif [ "$_ctx_if_rc" -eq 3 ]; then
+                    pfctx_log "INFO" "ContextOnly" "CHANGED" 0 "Updated description on $_pl_if → $_pl_desc"
+                fi
+            done < "$_plan_file"
+        fi
+
+        # Reconcile //interfaces/* in $backup_xml_file without dropping extra WebGUI/PF tags or touching unchanged XML.
+        if [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ]; then
+            for _mr in $_managed_xml_roles; do
+                _mr_keep=0
+                case " $_plan_roles $_preserve_managed_roles " in
+                    *" $_mr "*) _mr_keep=1 ;;
+                esac
+                case " $_detached_midrun_roles " in
+                    *" $_mr "*) _mr_keep=0 ;;
+                esac
+                if [ "$_mr_keep" -eq 0 ]; then
+                    if ! xml ed -L -d "//interfaces/${_mr}" "$backup_xml_file" >/dev/null 2>&1; then
+                        XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
+                        pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Failed removing stale managed interface $_mr from $backup_xml_file"
+                        break
+                    fi
+                else
+                    _mr_cnt=$(pfctx_xml_count "//interfaces/${_mr}" "$backup_xml_file" || echo "0")
+                    if [ "$_mr_cnt" -gt 1 ]; then
+                        if ! xml ed -L -d "//interfaces/${_mr}" "$backup_xml_file" >/dev/null 2>&1; then
+                            XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
+                            pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Failed deduplicating interface $_mr in $backup_xml_file"
+                            break
+                        fi
+                    fi
+                fi
+            done
+        fi
+
+        if [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ]; then
+            while IFS='|' read -r _pl_net _pl_if _pl_mac _pl_ip _pl_mask _pl_prefix _pl_desc _pl_gw; do
+                [ -n "${_pl_net:-}" ] || continue
+                case " $_detached_midrun_roles " in
+                    *" $_pl_net "*) continue ;;
+                esac
+                _ex_cnt=$(pfctx_xml_count "//interfaces/${_pl_net}" "$backup_xml_file" || echo "err")
+                if [ "$_ex_cnt" = "1" ]; then
+                    _cur_if="" _cur_mac="" _cur_ip="" _cur_sub="" _cur_desc="" _cur_en_cnt="0"
+                    if _cur_pack=$(xml sel -t \
+                        -v "//interfaces/${_pl_net}/if" -o '@PFCTX_F@' \
+                        -v "translate(//interfaces/${_pl_net}/spoofmac,'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz')" -o '@PFCTX_F@' \
+                        -v "//interfaces/${_pl_net}/ipaddr" -o '@PFCTX_F@' \
+                        -v "//interfaces/${_pl_net}/subnet" -o '@PFCTX_F@' \
+                        -v "count(//interfaces/${_pl_net}/enable)" -o '@PFCTX_F@' \
+                        -v "//interfaces/${_pl_net}/descr" \
+                        "$backup_xml_file" 2>/dev/null); then
+                        _cur_nl='
+'
+                        _cur_if="${_cur_pack%%@PFCTX_F@*}"; _cur_pack="${_cur_pack#*@PFCTX_F@}"
+                        _cur_mac="${_cur_pack%%@PFCTX_F@*}"; _cur_pack="${_cur_pack#*@PFCTX_F@}"
+                        _cur_ip="${_cur_pack%%@PFCTX_F@*}"; _cur_pack="${_cur_pack#*@PFCTX_F@}"
+                        _cur_sub="${_cur_pack%%@PFCTX_F@*}"; _cur_pack="${_cur_pack#*@PFCTX_F@}"
+                        _cur_en_cnt="${_cur_pack%%@PFCTX_F@*}"; _cur_desc="${_cur_pack#*@PFCTX_F@}"
+                        _cur_if="${_cur_if%%"$_cur_nl"*}"
+                        _cur_mac="${_cur_mac%%"$_cur_nl"*}"
+                        _cur_ip="${_cur_ip%%"$_cur_nl"*}"
+                        _cur_sub="${_cur_sub%%"$_cur_nl"*}"
+                        _cur_desc="${_cur_desc%%"$_cur_nl"*}"
+                        case "$_cur_en_cnt" in
+                            ''|*[!0-9]*) _cur_en_cnt="0" ;;
+                        esac
+                    fi
+                    if [ "$_cur_if" = "$_pl_if" ] \
+                        && [ "$_cur_mac" = "$_pl_mac" ] \
+                        && [ "$_cur_ip" = "$_pl_ip" ] \
+                        && [ "$_cur_sub" = "$_pl_prefix" ] \
+                        && [ "$_cur_desc" = "$_pl_desc" ] \
+                        && [ "$_cur_en_cnt" -eq 1 ]; then
+                        continue
+                    fi
+                    _cxs_changed=0
+                    if ! _ctx_xml_set_child "$backup_xml_file" "//interfaces/${_pl_net}" "descr" "$_pl_desc" \
+                        || ! _ctx_xml_set_child "$backup_xml_file" "//interfaces/${_pl_net}" "ipaddr" "$_pl_ip" \
+                        || ! _ctx_xml_set_child "$backup_xml_file" "//interfaces/${_pl_net}" "if" "$_pl_if" \
+                        || ! _ctx_xml_set_child "$backup_xml_file" "//interfaces/${_pl_net}" "spoofmac" "$_pl_mac" \
+                        || ! _ctx_xml_set_child "$backup_xml_file" "//interfaces/${_pl_net}" "subnet" "$_pl_prefix"; then
+                        XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
+                        pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Failed updating interface $_pl_net ($_pl_if) in $backup_xml_file"
+                        break
+                    fi
+                    if [ "$_cur_en_cnt" -eq 0 ]; then
+                        if ! xml ed -L -s "//interfaces/${_pl_net}" -t elem -n "enable" -v "YES" "$backup_xml_file" >/dev/null 2>&1; then
+                            XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
+                            pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Failed adding <enable> to $_pl_net in $backup_xml_file"
+                            break
+                        fi
+                        _cxs_changed=1
+                    elif [ "$_cur_en_cnt" -gt 1 ]; then
+                        if ! xml ed -L -d "//interfaces/${_pl_net}/enable" -s "//interfaces/${_pl_net}" -t elem -n "enable" -v "YES" "$backup_xml_file" >/dev/null 2>&1; then
+                            XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
+                            pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Failed deduplicating <enable> in $_pl_net"
+                            break
+                        fi
+                        _cxs_changed=1
+                    fi
+                    if [ "$_cxs_changed" -eq 1 ]; then
+                        sed -i '' \
+                            -e "s|<descr>${_pl_desc}</descr>|<descr><![CDATA[${_pl_desc}]]></descr>|g" \
+                            -e 's|<enable>YES</enable>|<enable></enable>|g' \
+                            "$backup_xml_file" 2>/dev/null || true
+                    fi
+                elif [ "$_ex_cnt" = "0" ]; then
+                    if ! xml ed -L \
+                        -s "//interfaces" -t elem -n "$_pl_net" -v "" \
+                        -s "//interfaces/$_pl_net" -t elem -n "descr" -v "$_pl_desc" \
+                        -s "//interfaces/$_pl_net" -t elem -n "enable" -v "YES" \
+                        -s "//interfaces/$_pl_net" -t elem -n "ipaddr" -v "$_pl_ip" \
+                        -s "//interfaces/$_pl_net" -t elem -n "if" -v "$_pl_if" \
+                        -s "//interfaces/$_pl_net" -t elem -n "spoofmac" -v "$_pl_mac" \
+                        -s "//interfaces/$_pl_net" -t elem -n "subnet" -v "$_pl_prefix" \
+                        "$backup_xml_file" >/dev/null 2>&1; then
+                        XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
+                        pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Failed writing interface $_pl_net ($_pl_if) into $backup_xml_file"
+                        break
+                    fi
+                    sed -i '' \
+                        -e "s|<descr>${_pl_desc}</descr>|<descr><![CDATA[${_pl_desc}]]></descr>|g" \
+                        -e 's|<enable>YES</enable>|<enable></enable>|g' \
+                        "$backup_xml_file" 2>/dev/null || true
+                else
+                    XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
+                    pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Unexpected XML interface count ($_ex_cnt) for $_pl_net"
+                    break
+                fi
+            done < "$_plan_file"
+        fi
+
+        if [ "$_ctx_iface_runtime_changed" -eq 1 ] && [ "${XML_SYNC_FAILED:-NO}" != "YES" ]; then
+            RC_RELOAD_IFACE="YES" # Interface restart is required
+        fi
+    fi
+fi
+pfctx_log "INFO" "ContextOnly" "OK" 0 "Total interfaces configured: $added_if_count"
+pfctx_net_gw_checkpoint "after_ifconfig" >/dev/null
+# --- /Networks ---------------------------------------------------------------
+# DNS (collected and pre-validated from ETHx_DNS / ETHERNETx_DNS; preserves third-party XML/DHCP settings)
+if [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ] && [ -n "${PFCTX_DNS_LIST:-}" ]; then
+    _dns_res_rc=0
+    pfctx_dns_apply_resolvconf "$backup_xml_file" "$PFCTX_DNS_LIST" "$PFCTX_RESOLV_CONF" "$PFCTX_VAR_ETC_DIR" || _dns_res_rc=$?
+    if [ "$_dns_res_rc" -eq 1 ]; then
+        XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
+        pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Failed updating $PFCTX_RESOLV_CONF"
+    fi
+    if [ "${XML_SYNC_FAILED:-NO}" != "YES" ]; then
+        _dns_xml_rc=0
+        pfctx_dns_xml_update_servers "$backup_xml_file" "$PFCTX_DNS_LIST" || _dns_xml_rc=$?
+        if [ "$_dns_xml_rc" -eq 0 ]; then
+            RC_RELOAD_DNS="YES"
+            export RC_RELOAD_DNS
+            pfctx_log "INFO" "ContextOnly" "CHANGED" 0 "Set DNS: $PFCTX_DNS_LIST"
+        elif [ "$_dns_xml_rc" -eq 1 ]; then
+            XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
+            pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Failed writing DNS entries into $backup_xml_file"
+        fi
+    fi
+fi
+# Hostname (if variable not empty SET_HOSTNAME; validate RFC 1123 characters before mutation, D-14)
+if [ -n "${SET_HOSTNAME:-}" ] && [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ]; then
+    _hn_valid=0
+    case "$SET_HOSTNAME" in
+        *[!A-Za-z0-9.-]*|-*|*-|.*|*.|*..*|*.-*|*-.*) _hn_valid=0 ;;
+        *) [ "${#SET_HOSTNAME}" -le 253 ] && _hn_valid=1 ;;
+    esac
+    if [ "$_hn_valid" -ne 1 ]; then
+        XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
+        pfctx_set_error_class "PERMANENT" "invalid_hostname"
+        pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Invalid SET_HOSTNAME value '$SET_HOSTNAME', refusing hostname update"
+    else
+    _hn_cur=$(pfctx_net_get_hostname)
+    if [ "$_hn_cur" != "$SET_HOSTNAME" ]; then
+        # Journal intent before the child can mutate state and deliver a signal.
+        if ! pfctx_net_record_change "HOSTNAME|${_hn_cur}|${SET_HOSTNAME}"; then
+            XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
+            pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Failed journaling hostname change"
+        elif hostname "$SET_HOSTNAME" 9>&- >/dev/null 2>&1; then
+            :
+        else
+            XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
+            pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Failed setting hostname to $SET_HOSTNAME"
+        fi
+    fi
+    if [ "${XML_SYNC_FAILED:-NO}" != "YES" ]; then
+        _hn_xml_cnt=$(pfctx_xml_count "//system/hostname" "$backup_xml_file" || echo "err")
+        _hn_xml_val=""
+        [ "$_hn_xml_cnt" = "1" ] && _hn_xml_val=$(xml sel -t -v "//system/hostname" "$backup_xml_file" 2>/dev/null || true)
+        if [ "$_hn_xml_cnt" = "1" ] && [ "$_hn_xml_val" = "$SET_HOSTNAME" ]; then
+            :
+        else
+            _hn_ed_ok=0
+            if [ "$_hn_xml_cnt" = "0" ]; then
+                xml ed -L -s "//system" -t elem -n "hostname" -v "$SET_HOSTNAME" "$backup_xml_file" >/dev/null 2>&1 && _hn_ed_ok=1
+            elif [ "$_hn_xml_cnt" = "1" ]; then
+                xml ed -L -u "//system/hostname" -v "$SET_HOSTNAME" "$backup_xml_file" >/dev/null 2>&1 && _hn_ed_ok=1
+            else
+                xml ed -L -d "//system/hostname" -s "//system" -t elem -n "hostname" -v "$SET_HOSTNAME" "$backup_xml_file" >/dev/null 2>&1 && _hn_ed_ok=1
+            fi
+            if [ "$_hn_ed_ok" -eq 1 ]; then
+                pfctx_log "INFO" "ContextOnly" "CHANGED" 0 "Set hostname: $SET_HOSTNAME"
+            else
+                XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
+                pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Failed writing hostname $SET_HOSTNAME into $backup_xml_file"
+            fi
+        fi
+    fi
+    fi
+fi
+_ctx_pre_pw_xml_err="${XML_SYNC_FAILED:-NO}"
+_ctx_pre_pw_ctx_err="${CONTEXT_ERROR:-NO}"
+# --- Password override logic ---
+PASSWORD_SYNC_FAILED="NO"
+XML_SYNC_FAILED="NO"
+CONTEXT_ERROR="NO"
+[ "${_ctx_pre_pw_xml_err:-NO}" = "YES" ] && XML_SYNC_FAILED="YES"
+[ "${_ctx_pre_pw_ctx_err:-NO}" = "YES" ] && CONTEXT_ERROR="YES"
+export PASSWORD_SYNC_FAILED XML_SYNC_FAILED CONTEXT_ERROR
+
+# Load modules/lock.sh ONLY when this password block is sourced standalone in isolated unit tests
+# without ContextOnly's top section already loaded.
+if ! command -v pfctx_log >/dev/null 2>&1 || ! command -v pfctx_file_hash >/dev/null 2>&1; then
+    for _pw_lcand in "${PFCTX_MODULES_DIR:-}/lock.sh" "/etc/context.d/modules/lock.sh" "./etc/context.d/modules/lock.sh"; do
+        if [ -r "$_pw_lcand" ]; then
+            # shellcheck source=/dev/null
+            . "$_pw_lcand"
+            break
+        fi
+    done
+    if ! command -v pfctx_log >/dev/null 2>&1 || ! command -v pfctx_file_hash >/dev/null 2>&1; then
+        printf 'pfcontext: ERROR: unable to load modules/lock.sh for pfctx_log/pfctx_file_hash\n' >&2
+        return 1 2>/dev/null || exit 1
+    fi
+fi
+if [ "${XML_BASELINE_TRACKED:-NO}" != "YES" ] && [ -r "$xml_file" ]; then
+    if ! XML_BASELINE_HASH=$(pfctx_file_hash "$xml_file"); then
+        XML_BASELINE_HASH=""
+    fi
+    XML_BASELINE_TRACKED="YES"
+    export XML_BASELINE_HASH XML_BASELINE_TRACKED
+fi
+
+# Copy $1 to $2 and print the checksum of the copy; fails unless hash($1) before == hash($1) after == hash($2).
+_ctx_stable_copy() {
+    _sc_a=$(pfctx_file_hash "$1") || return 1
+    cp "$1" "$2" 2>/dev/null || return 1
+    _sc_b=$(pfctx_file_hash "$1") || return 1
+    _sc_c=$(pfctx_file_hash "$2") || return 1
+    [ "$_sc_a" = "$_sc_b" ] && [ "$_sc_a" = "$_sc_c" ] || return 1
+    printf '%s' "$_sc_c"
+}
+
+# Whitespace-insensitive comparison of two config states that ignores ONLY what pfSense's own
+# password change (local_user_set_password() + write_config(), auth.inc/config.lib.inc) rewrites:
+# the admin user's password/md5-hash/sha512-hash/bcrypt-hash, hasync/new_password and <revision>.
+_ctx_changepass_expected() {
+    _ce_xsl="${backup_xml_file}.norm.xsl"
+    _ce_a="${backup_xml_file}.norm.a"
+    _ce_b="${backup_xml_file}.norm.b"
+    if ! cat > "$_ce_xsl" <<'XSLEOF'
+<?xml version="1.0"?>
+<xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+<xsl:output method="xml" indent="no" omit-xml-declaration="yes"/>
+<xsl:strip-space elements="*"/>
+<xsl:template match="@*|node()"><xsl:copy><xsl:apply-templates select="@*|node()"/></xsl:copy></xsl:template>
+<xsl:template match="/pfsense/revision"/>
+<xsl:template match="/pfsense/hasync/new_password"/>
+<xsl:template match="/pfsense/system/user[name='admin']/password"/>
+<xsl:template match="/pfsense/system/user[name='admin']/md5-hash"/>
+<xsl:template match="/pfsense/system/user[name='admin']/sha512-hash"/>
+<xsl:template match="/pfsense/system/user[name='admin']/bcrypt-hash"/>
+</xsl:stylesheet>
+XSLEOF
+    then
+        rm -f "$_ce_xsl" "$_ce_a" "$_ce_b"
+        return 1
+    fi
+    _ce_rc=1
+    if xml tr "$_ce_xsl" "$1" > "$_ce_a" 2>/dev/null && xml tr "$_ce_xsl" "$2" > "$_ce_b" 2>/dev/null \
+        && [ -s "$_ce_a" ] && cmp -s "$_ce_a" "$_ce_b"; then
+        _ce_rc=0
+    fi
+    rm -f "$_ce_xsl" "$_ce_a" "$_ce_b"
+    return "$_ce_rc"
+}
+
+# Read raw unescaped text of a single XML node with rc=0 even for empty elements (<tag/> or <![CDATA[]]>).
+# Uses xmlstarlet -T (text output, no XML entity escaping) + trailing sentinel 'X' so empty values never return rc=1
+# and values with &, <, > never double-escape on subsequent xml ed -v round-trips.
+# Args: $1 - XPath, $2 - XML file path. Output: raw text on stdout. Returns: 0 on success, 1 on xml sel error.
+_ctx_xml_read_text() {
+    _cxrt_raw=$(xml sel -T -t -v "$1" -o "X" "$2" 2>/dev/null) || return 1
+    case "$_cxrt_raw" in
+        *X) printf '%s' "${_cxrt_raw%X}" ;;
+        *) return 1 ;;
+    esac
+}
+
+# Copy the <revision> written by write_config() ($1) into the working copy ($2).
+# Handles empty tags (<username/>, <description/>), CDATA, and XML entities (&, <, >) safely.
+_ctx_sync_revision() {
+    _cr_cnt=$(xml sel -t -v "count(/pfsense/revision)" "$1" 2>/dev/null) || return 1
+    [ "$_cr_cnt" = "0" ] && return 0
+    [ "$_cr_cnt" = "1" ] || return 1
+    _cr_has=$(xml sel -t -v "count(/pfsense/revision)" "$2" 2>/dev/null) || return 1
+    if [ "$_cr_has" = "0" ]; then
+        xml ed -L -s /pfsense -t elem -n revision -v "" "$2" >/dev/null 2>&1 || return 1
+    elif [ "$_cr_has" != "1" ]; then
+        return 1
+    fi
+    for _cr_c in time description username; do
+        _cr_n=$(xml sel -t -v "count(/pfsense/revision/$_cr_c)" "$1" 2>/dev/null) || return 1
+        _cr_t=$(xml sel -t -v "count(/pfsense/revision/$_cr_c)" "$2" 2>/dev/null) || return 1
+        if [ "$_cr_n" = "0" ]; then
+            if [ "$_cr_t" != "0" ]; then
+                xml ed -L -d "/pfsense/revision/$_cr_c" "$2" >/dev/null 2>&1 || return 1
+            fi
+            continue
+        fi
+        [ "$_cr_n" = "1" ] || return 1
+        _cr_v=$(_ctx_xml_read_text "/pfsense/revision/$_cr_c" "$1") || return 1
+        if [ "$_cr_t" = "0" ]; then
+            xml ed -L -s /pfsense/revision -t elem -n "$_cr_c" -v "$_cr_v" "$2" >/dev/null 2>&1 || return 1
+        elif [ "$_cr_t" = "1" ]; then
+            xml ed -L -u "/pfsense/revision/$_cr_c" -v "$_cr_v" "$2" >/dev/null 2>&1 || return 1
+        else
+            xml ed -L -d "/pfsense/revision/$_cr_c" -s /pfsense/revision -t elem -n "$_cr_c" -v "$_cr_v" "$2" >/dev/null 2>&1 || return 1
+        fi
+        _cr_chk=$(_ctx_xml_read_text "/pfsense/revision/$_cr_c" "$2") || return 1
+        [ "$_cr_chk" = "$_cr_v" ] || return 1
+    done
+    return 0
+}
+
+# Sync expected password-change side-effects (legacy hash removal and hasync/new_password) from $1 into $2.
+# Uses XSLT document() copy for hasync/new_password so plaintext HA password never enters argv/env/shell vars (D-11)
+# and empty tags or XML entities (&, <, >) round-trip cleanly.
+_ctx_sync_pw_side_effects() {
+    for _cw_tag in password md5-hash sha512-hash; do
+        _cw_post_n=$(xml sel -t -v "count(/pfsense/system/user[name='admin']/$_cw_tag)" "$1" 2>/dev/null) || return 1
+        _cw_bak_n=$(xml sel -t -v "count(/pfsense/system/user[name='admin']/$_cw_tag)" "$2" 2>/dev/null) || return 1
+        if [ "$_cw_post_n" = "0" ] && [ "$_cw_bak_n" != "0" ]; then
+            xml ed -L -d "/pfsense/system/user[name='admin']/$_cw_tag" "$2" >/dev/null 2>&1 || return 1
+        fi
+    done
+    _cw_hy_n=$(xml sel -t -v "count(/pfsense/hasync/new_password)" "$1" 2>/dev/null) || return 1
+    if [ "$_cw_hy_n" = "1" ]; then
+        _cw_bak_hy_sec=$(xml sel -t -v "count(/pfsense/hasync)" "$2" 2>/dev/null) || return 1
+        if [ "$_cw_bak_hy_sec" = "0" ]; then
+            xml ed -L -s /pfsense -t elem -n hasync -v "" "$2" >/dev/null 2>&1 || return 1
+        fi
+        _cw_bak_hy_n=$(xml sel -t -v "count(/pfsense/hasync/new_password)" "$2" 2>/dev/null) || return 1
+        if [ "$_cw_bak_hy_n" = "0" ]; then
+            xml ed -L -s /pfsense/hasync -t elem -n new_password -v "" "$2" >/dev/null 2>&1 || return 1
+        elif [ "$_cw_bak_hy_n" != "1" ]; then
+            xml ed -L -d "/pfsense/hasync/new_password" -s /pfsense/hasync -t elem -n new_password -v "" "$2" >/dev/null 2>&1 || return 1
+        fi
+        _cw_xsl="${2}.hy.xsl"
+        _cw_tmp="${2}.hy.tmp"
+        if ! cat > "$_cw_xsl" <<'HYXSL'
+<?xml version="1.0"?>
+<xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+<xsl:param name="src"/>
+<xsl:template match="@*|node()"><xsl:copy><xsl:apply-templates select="@*|node()"/></xsl:copy></xsl:template>
+<xsl:template match="/pfsense/hasync/new_password"><xsl:copy-of select="document($src)/pfsense/hasync/new_password"/></xsl:template>
+</xsl:stylesheet>
+HYXSL
+        then
+            rm -f "$_cw_xsl" "$_cw_tmp"
+            return 1
+        fi
+        _cw_tr_rc=0
+        xml tr "$_cw_xsl" -s "src=$1" "$2" > "$_cw_tmp" 2>/dev/null || _cw_tr_rc=$?
+        rm -f "$_cw_xsl"
+        if [ "$_cw_tr_rc" -ne 0 ] || [ ! -s "$_cw_tmp" ] || ! mv -f "$_cw_tmp" "$2" 2>/dev/null; then
+            rm -f "$_cw_tmp"
+            return 1
+        fi
+        chmod 0600 "$2" 2>/dev/null || true
+    fi
+    return 0
+}
+
+# Verify a plaintext password against a stored bcrypt hash using PHP password_verify() via stdin.
+# Args: $1 - stored bcrypt hash, $2 - plaintext password.
+# Returns: 0 match, 1 mismatch, 2 empty/missing input, 3 invalid hash format, 4 password > 72 bytes.
+verify_bcrypt_hash() {
+    printf '%s\n%s' "$1" "$2" | php -r '
+$in = stream_get_contents(STDIN);
+if ($in === false) { exit(2); }
+$parts = explode("\n", $in, 2);
+if (count($parts) !== 2) { exit(2); }
+$hash = $parts[0];
+$pass = $parts[1];
+if ($pass === "") { exit(2); }
+if (strlen($pass) > 72) { exit(4); }
+if ($hash === "") { exit(2); }
+if (!preg_match("/^[$]2[aby][$](?:0[4-9]|[12][0-9]|3[01])[$][.\/A-Za-z0-9]{21}[.Oeu][.\/A-Za-z0-9]{31}\z/", $hash)) { exit(3); }
+exit(password_verify($pass, $hash) ? 0 : 1);
+' >/dev/null 2>&1
+}
+
+_ctx_target_pw="${_pfctx_pw:-${PASSWORD:-}}"
+if [ -n "${_pfctx_pw_root:-${PASSWORD_ROOT:-}}" ]; then
+    _ctx_target_pw="${_pfctx_pw_root:-${PASSWORD_ROOT:-}}"
+    pfctx_log "INFO" "ContextOnly" "OK" 0 "PASSWORD_ROOT detected → override PASSWORD"
+fi
+unset _pfctx_pw _pfctx_pw_root
+# Password admin (playback)
+if [ -n "${_ctx_target_pw:-}" ]; then
+    old_hash=""
+    xml_sel_rc=0
+    old_hash=$(xml sel -t -m "//user[name='admin']" -v "bcrypt-hash" -n "$backup_xml_file" 2>/dev/null) || xml_sel_rc=$?
+    if [ "$xml_sel_rc" -ne 0 ]; then
+        old_hash=""
+        CONTEXT_ERROR="YES"
+        export CONTEXT_ERROR
+        pfctx_log "ERROR" "ContextOnly" "ERROR" "$xml_sel_rc" "ERROR: xml sel failed reading admin bcrypt-hash (xml_rc=$xml_sel_rc), discarding output"
+    fi
+    verify_rc=0
+    verify_bcrypt_hash "$old_hash" "$_ctx_target_pw" || verify_rc=$?
+    case "$verify_rc" in
+        0)
+            pfctx_log "INFO" "ContextOnly" "UNCHANGED" 0 "Admin password unchanged"
+            ;;
+        1)
+            _pre_cp_ok=1
+            _cp_keep_diag=0
+            _cp_pre_file="${backup_xml_file}.cp-pre"
+            _cp_post_file="${backup_xml_file}.cp-post"
+            _cp_pre_hash=""
+            if [ -z "${XML_BASELINE_HASH:-}" ]; then
+                _pre_cp_ok=0
+                XML_SYNC_FAILED="YES"
+                CONTEXT_ERROR="YES"
+                export XML_SYNC_FAILED CONTEXT_ERROR
+                pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "ERROR: baseline checksum of $xml_file is unavailable, aborting password change"
+            elif ! _cp_pre_hash=$(_ctx_stable_copy "$xml_file" "$_cp_pre_file") || [ "$_cp_pre_hash" != "$XML_BASELINE_HASH" ]; then
+                _pre_cp_ok=0
+                _cp_keep_diag=1
+                XML_SYNC_FAILED="YES"
+                CONTEXT_ERROR="YES"
+                export XML_SYNC_FAILED CONTEXT_ERROR
+                command -v pfctx_set_error_class >/dev/null 2>&1 && pfctx_set_error_class "TRANSIENT" "config_concurrent_modification"
+                pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "ERROR: concurrent modification of $xml_file detected before ChangePassTool, aborting password change (diagnostics preserved at $backup_xml_file and $_cp_pre_file)"
+            fi
+            if [ "$_pre_cp_ok" -eq 1 ]; then
+                changepass_rc=0
+                _cp_out=$(printf '%s' "$_ctx_target_pw" | pfSsh.php playback ChangePassTool admin 9>&- 2>&1) || changepass_rc=$?
+                if [ -n "${_cp_out:-}" ]; then
+                    if [ "$changepass_rc" -eq 0 ]; then
+                        pfctx_log "INFO" "ContextOnly" "OK" 0 "ChangePassTool: $_cp_out"
+                    else
+                        pfctx_log "ERROR" "ContextOnly" "ERROR" "$changepass_rc" "ChangePassTool output: $_cp_out"
+                    fi
+                fi
+                if [ "$changepass_rc" -eq 0 ]; then
+                    new_hash=""
+                    new_sel_rc=0
+                    new_hash=$(xml sel -t -m "//user[name='admin']" -v "bcrypt-hash" -n "$xml_file" 2>/dev/null) || new_sel_rc=$?
+                    if [ "$new_sel_rc" -ne 0 ]; then
+                        new_hash=""
+                    fi
+                    if [ "$new_sel_rc" -ne 0 ] || [ -z "$new_hash" ]; then
+                        PASSWORD_SYNC_FAILED="YES"
+                        CONTEXT_ERROR="YES"
+                        export PASSWORD_SYNC_FAILED CONTEXT_ERROR
+                        pfctx_log "ERROR" "ContextOnly" "ERROR" "${new_sel_rc:-1}" "ERROR: unable to read new admin bcrypt-hash from $xml_file (rc=$new_sel_rc), aborting backup XML sync"
+                    else
+                        new_verify_rc=0
+                        verify_bcrypt_hash "$new_hash" "$_ctx_target_pw" || new_verify_rc=$?
+                        if [ "$new_verify_rc" -ne 0 ]; then
+                            PASSWORD_SYNC_FAILED="YES"
+                            CONTEXT_ERROR="YES"
+                            export PASSWORD_SYNC_FAILED CONTEXT_ERROR
+                            pfctx_log "ERROR" "ContextOnly" "ERROR" "$new_verify_rc" "ERROR: new admin bcrypt-hash in $xml_file failed validation (rc=$new_verify_rc), aborting backup XML sync"
+                        else
+                            pfctx_log "INFO" "ContextOnly" "CHANGED" 0 "Admin password changed"
+                            _cp_post_hash=""
+                            _cp_post_hash_val=""
+                            if ! _cp_post_hash=$(_ctx_stable_copy "$xml_file" "$_cp_post_file") \
+                                || ! _cp_post_hash_val=$(xml sel -t -m "//user[name='admin']" -v "bcrypt-hash" -n "$_cp_post_file" 2>/dev/null) \
+                                || [ "$_cp_post_hash_val" != "$new_hash" ] \
+                                || ! _ctx_changepass_expected "$_cp_pre_file" "$_cp_post_file"; then
+                                _cp_keep_diag=1
+                                XML_SYNC_FAILED="YES"
+                                CONTEXT_ERROR="YES"
+                                export XML_SYNC_FAILED CONTEXT_ERROR
+                                pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "ERROR: unexpected changes in $xml_file besides the admin password hash and revision (concurrent modification during or after ChangePassTool), aborting config.xml sync; the new password is kept (no rollback), diagnostics preserved at $backup_xml_file, $_cp_pre_file, $_cp_post_file"
+                            else
+                                _cp_ed_rc=0
+                                _cp_bak_bh_cnt=$(xml sel -t -v "count(//user[name='admin']/bcrypt-hash)" "$backup_xml_file" 2>/dev/null || echo "err")
+                                case "$_cp_bak_bh_cnt" in
+                                    ''|*[!0-9]*)
+                                        _cp_ed_rc=1
+                                        ;;
+                                    0)
+                                        xml ed -L -s "//user[name='admin']" -t elem -n "bcrypt-hash" -v "$new_hash" "$backup_xml_file" >/dev/null 2>&1 || _cp_ed_rc=$?
+                                        ;;
+                                    1)
+                                        xml ed -L -u "//user[name='admin']/bcrypt-hash" -v "$new_hash" "$backup_xml_file" >/dev/null 2>&1 || _cp_ed_rc=$?
+                                        ;;
+                                    *)
+                                        xml ed -L -d "//user[name='admin']/bcrypt-hash" -s "//user[name='admin']" -t elem -n "bcrypt-hash" -v "$new_hash" "$backup_xml_file" >/dev/null 2>&1 || _cp_ed_rc=$?
+                                        ;;
+                                esac
+                                if [ "$_cp_ed_rc" -eq 0 ]; then
+                                    synced_hash=""
+                                    synced_sel_rc=0
+                                    synced_hash=$(xml sel -t -m "//user[name='admin']" -v "bcrypt-hash" -n "$backup_xml_file" 2>/dev/null) || synced_sel_rc=$?
+                                    if [ "$synced_sel_rc" -ne 0 ]; then
+                                        synced_hash=""
+                                    fi
+                                    if [ "$synced_sel_rc" -eq 0 ] && [ "$synced_hash" = "$new_hash" ]; then
+                                        if ! _ctx_sync_revision "$_cp_post_file" "$backup_xml_file" \
+                                            || ! _ctx_sync_pw_side_effects "$_cp_post_file" "$backup_xml_file"; then
+                                            _cp_keep_diag=1
+                                            PASSWORD_SYNC_FAILED="YES"
+                                            CONTEXT_ERROR="YES"
+                                            export PASSWORD_SYNC_FAILED CONTEXT_ERROR
+                                            pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "ERROR: failed to sync config revision/password metadata into backup XML, aborting config.xml sync"
+                                        else
+                                            _bf_upd_ok=1
+                                            if [ -n "${XML_BASELINE_FILE:-}" ]; then
+                                                _bf_h=""
+                                                if ! chmod 0600 "$XML_BASELINE_FILE" 2>/dev/null \
+                                                    || ! cp "$_cp_post_file" "$XML_BASELINE_FILE" 2>/dev/null \
+                                                    || ! cmp -s "$_cp_post_file" "$XML_BASELINE_FILE" >/dev/null 2>&1 \
+                                                    || ! _bf_h=$(pfctx_file_hash "$XML_BASELINE_FILE") \
+                                                    || [ "$_bf_h" != "$_cp_post_hash" ] \
+                                                    || ! chmod 0400 "$XML_BASELINE_FILE" 2>/dev/null; then
+                                                    _bf_upd_ok=0
+                                                fi
+                                            fi
+                                            if [ "$_bf_upd_ok" -eq 1 ]; then
+                                                XML_BASELINE_HASH="$_cp_post_hash"
+                                                export XML_BASELINE_HASH
+                                                pfctx_log "INFO" "ContextOnly" "CHANGED" 0 "Synced admin bcrypt-hash into backup XML"
+                                            else
+                                                _cp_keep_diag=1
+                                                PASSWORD_SYNC_FAILED="YES"
+                                                XML_SYNC_FAILED="YES"
+                                                CONTEXT_ERROR="YES"
+                                                export PASSWORD_SYNC_FAILED XML_SYNC_FAILED CONTEXT_ERROR
+                                                pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "ERROR: failed to update or verify immutable baseline snapshot $XML_BASELINE_FILE after password change, aborting config.xml sync"
+                                            fi
+                                        fi
+                                    else
+                                        PASSWORD_SYNC_FAILED="YES"
+                                        CONTEXT_ERROR="YES"
+                                        export PASSWORD_SYNC_FAILED CONTEXT_ERROR
+                                        pfctx_log "ERROR" "ContextOnly" "ERROR" "${synced_sel_rc:-1}" "ERROR: backup XML bcrypt-hash verification failed after write (rc=$synced_sel_rc), aborting config.xml sync"
+                                    fi
+                                else
+                                    PASSWORD_SYNC_FAILED="YES"
+                                    CONTEXT_ERROR="YES"
+                                    export PASSWORD_SYNC_FAILED CONTEXT_ERROR
+                                    pfctx_log "ERROR" "ContextOnly" "ERROR" "$_cp_ed_rc" "ERROR: failed to write admin bcrypt-hash into backup XML, aborting config.xml sync"
+                                fi
+                            fi
+                        fi
+                    fi
+                else
+                    PASSWORD_SYNC_FAILED="YES"
+                    CONTEXT_ERROR="YES"
+                    export PASSWORD_SYNC_FAILED CONTEXT_ERROR
+                    post_err_hash=""
+                    post_err_sel_rc=0
+                    post_err_hash=$(xml sel -t -m "//user[name='admin']" -v "bcrypt-hash" -n "$xml_file" 2>/dev/null) || post_err_sel_rc=$?
+                    if [ "$post_err_sel_rc" -ne 0 ] || [ -z "$post_err_hash" ]; then
+                        pfctx_log "ERROR" "ContextOnly" "ERROR" "$changepass_rc" "ERROR: failed to change admin password via ChangePassTool (rc=$changepass_rc) and unable to read $xml_file (xml_rc=$post_err_sel_rc), aborting config.xml sync"
+                    elif [ "$post_err_hash" != "$old_hash" ]; then
+                        pfctx_log "ERROR" "ContextOnly" "ERROR" "$changepass_rc" "ERROR: failed to change admin password via ChangePassTool (rc=$changepass_rc) after modifying $xml_file, aborting config.xml sync to prevent overwrite"
+                    else
+                        pfctx_log "ERROR" "ContextOnly" "ERROR" "$changepass_rc" "ERROR: failed to change admin password via ChangePassTool (rc=$changepass_rc), aborting config.xml sync"
+                    fi
+                fi
+            fi
+            if [ "$_cp_keep_diag" -eq 0 ]; then
+                rm -f "${backup_xml_file}.cp-pre" "${backup_xml_file}.cp-post"
+            fi
+            ;;
+        4)
+            CONTEXT_ERROR="YES"
+            export CONTEXT_ERROR
+            command -v pfctx_set_error_class >/dev/null 2>&1 && pfctx_set_error_class "PERMANENT" "password_too_long"
+            pfctx_log "ERROR" "ContextOnly" "ERROR" 4 "ERROR: admin password exceeds maximum bcrypt length of 72 bytes, skipping password change"
+            ;;
+        *)
+            CONTEXT_ERROR="YES"
+            export CONTEXT_ERROR
+            pfctx_log "ERROR" "ContextOnly" "ERROR" "$verify_rc" "ERROR: failed to verify existing admin password hash (rc=$verify_rc, xml_rc=$xml_sel_rc), skipping password change"
+            ;;
+    esac
+else
+    pfctx_log "INFO" "ContextOnly" "SKIPPED" 0 "Admin password not provided, skipping password change"
+fi
+unset _ctx_target_pw _pfctx_pw _pfctx_pw_root
+# --- Gateway and default route configuration ---
+# Standalone dependency loader when GW_BLOCK is sourced without modules/lock.sh or modules/net-state.sh loaded.
+if ! command -v pfctx_log >/dev/null 2>&1 || ! command -v pfctx_xml_count >/dev/null 2>&1; then
+    for _gw_lcand in "${PFCTX_MODULES_DIR:-}/lock.sh" "/etc/context.d/modules/lock.sh" "./etc/context.d/modules/lock.sh"; do
+        if [ -r "$_gw_lcand" ]; then
+            # shellcheck source=/dev/null
+            . "$_gw_lcand"
+            break
+        fi
+    done
+    if ! command -v pfctx_log >/dev/null 2>&1 || ! command -v pfctx_xml_count >/dev/null 2>&1; then
+        printf 'pfcontext: ERROR: unable to load modules/lock.sh for pfctx_log/pfctx_xml_count\n' >&2
+        return 1 2>/dev/null || exit 1
+    fi
+fi
+if ! command -v pfctx_net_valid_ipv4 >/dev/null 2>&1; then
+    for _gw_ncand in "${PFCTX_MODULES_DIR:-}/net-state.sh" "/etc/context.d/modules/net-state.sh" "./etc/context.d/modules/net-state.sh"; do
+        if [ -r "$_gw_ncand" ]; then
+            # shellcheck source=/dev/null
+            . "$_gw_ncand"
+            break
+        fi
+    done
+    if ! command -v pfctx_net_valid_ipv4 >/dev/null 2>&1; then
+        printf 'pfcontext: ERROR: unable to load modules/net-state.sh for pfctx_net_valid_ipv4\n' >&2
+        return 1 2>/dev/null || exit 1
+    fi
+fi
+
+# Obtain the WAN gateway from context variables using the WAN interface MAC address
+_gw_xml_wan_if=""
+if [ -r "$backup_xml_file" ]; then
+    _gw_xml_wan_if=$(xml sel -t -v "//interfaces/wan/if" "$backup_xml_file" 2>/dev/null || true)
+fi
+if command -v _ctx_eth_indices >/dev/null 2>&1; then
+    _gw_indices=$(_ctx_eth_indices)
+else
+    _gw_indices=$(set | sed -n -e 's/^ETH\([0-9][0-9]*\)_[A-Za-z0-9_]*=.*/\1/p' -e 's/^ETHERNET\([0-9][0-9]*\)_[A-Za-z0-9_]*=.*/\1/p' | sort -nu)
+fi
+for ifeth in $(ifconfig -l 2>/dev/null); do
+    _gw_ifout=$(ifconfig "$ifeth" 2>/dev/null || true)
+    eth_mac=$(printf '%s\n' "$_gw_ifout" | awk '/ether/ {print $2; exit}')
+    [ -n "$eth_mac" ] || continue
+    if [ "$ifeth" = "${_gw_xml_wan_if:-}" ] || printf '%s\n' "$_gw_ifout" | grep -q 'description: WAN'; then
+        pfctx_log "INFO" "ContextOnly" "OK" 0 "Found WAN interface $ifeth (MAC=$eth_mac)"
+        _gw_mac_lc=$(printf '%s' "$eth_mac" | tr '[:upper:]' '[:lower:]')
+        for _gw_idx in $_gw_indices; do
+            eval "_gw_ctx_mac=\${ETH${_gw_idx}_MAC:-}"
+            _gw_src="ETH${_gw_idx}"
+            if [ -z "$_gw_ctx_mac" ]; then
+                eval "_gw_ctx_mac=\${ETHERNET${_gw_idx}_MAC:-}"
+                _gw_src="ETHERNET${_gw_idx}"
+            fi
+            _gw_ctx_mac=$(printf '%s' "$_gw_ctx_mac" | tr -d "\"'[:space:]" | tr '[:upper:]' '[:lower:]')
+            [ -n "$_gw_ctx_mac" ] || continue
+            if [ "$_gw_ctx_mac" = "$_gw_mac_lc" ]; then
+                eval "_gw_cand=\${ETH${_gw_idx}_GATEWAY:-}"
+                if [ -z "$_gw_cand" ]; then
+                    eval "_gw_cand=\${ETHERNET${_gw_idx}_GATEWAY:-}"
+                fi
+                _gw_cand=$(printf '%s' "$_gw_cand" | tr -d "\"'[:space:]")
+                if [ -n "$_gw_cand" ]; then
+                    WAN_GATEWAY="$_gw_cand"
+                    pfctx_log "INFO" "ContextOnly" "OK" 0 "Detected WAN_GATEWAY=$WAN_GATEWAY from ${_gw_src}"
+                fi
+                break
+            fi
+        done
+    fi
+done
+
+WAN_GATEWAY=$(printf '%s' "${WAN_GATEWAY:-}" | tr -d "\"'[:space:]")
+
+if [ "${XML_SYNC_FAILED:-NO}" = "YES" ] || [ "${CONTEXT_ERROR:-NO}" = "YES" ]; then
+    pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "Skipping gateway configuration due to earlier errors"
+elif [ -z "$WAN_GATEWAY" ]; then
+    pfctx_log "INFO" "ContextOnly" "SKIPPED" 0 "WAN_GATEWAY not provided, skipping gateway configuration"
+elif ! pfctx_net_valid_ipv4 "$WAN_GATEWAY"; then
+    XML_SYNC_FAILED="YES"
+    CONTEXT_ERROR="YES"
+    export XML_SYNC_FAILED CONTEXT_ERROR
+    command -v pfctx_set_error_class >/dev/null 2>&1 && pfctx_set_error_class "PERMANENT" "invalid_wan_gateway"
+    pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "ERROR: invalid WAN_GATEWAY '$WAN_GATEWAY', skipping route and gateway update"
+else
+    _gw_wan_cnt=""
+    if ! _gw_wan_cnt=$(pfctx_xml_count "//interfaces/wan" "$backup_xml_file"); then
+        XML_SYNC_FAILED="YES"
+        CONTEXT_ERROR="YES"
+        export XML_SYNC_FAILED CONTEXT_ERROR
+        pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "ERROR: failed to read WAN interface count from $backup_xml_file, skipping gateway update"
+    elif [ "$_gw_wan_cnt" -ne 1 ]; then
+        XML_SYNC_FAILED="YES"
+        CONTEXT_ERROR="YES"
+        export XML_SYNC_FAILED CONTEXT_ERROR
+        pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "ERROR: target interface wan missing or ambiguous in $backup_xml_file (count=$_gw_wan_cnt), skipping gateway update"
+    else
+        current_gw=$(pfctx_net_get_default_gw)
+        _ctx_gw_pre_block="$current_gw"
+        _ctx_gw_changed_in_block=0
+        _gw_snap_orig=""
+        # On FreeBSD, an earlier IFACE subnet change can implicitly drop the kernel's old default route;
+        # fall back to the snapshotted pre-run default_gw so NOT_SAVED rollback never loses it.
+        if [ -n "${PFCTX_NET_SNAPSHOT_DIR:-}" ] && [ -s "$PFCTX_NET_SNAPSHOT_DIR/default_gw" ]; then
+            _gw_snap_orig=$(cat "$PFCTX_NET_SNAPSHOT_DIR/default_gw" 2>/dev/null || true)
+        fi
+        _gw_rec_old="$current_gw"
+        if [ -z "$_gw_rec_old" ] && [ -n "$_gw_snap_orig" ] && [ -n "${PFCTX_NET_JOURNAL:-}" ] && grep -q '^IFACE|' "$PFCTX_NET_JOURNAL" 2>/dev/null; then
+            _gw_rec_old="$_gw_snap_orig"
+        fi
+        _gw_route_ok=1
+        if [ "$current_gw" != "$WAN_GATEWAY" ]; then
+            _gw_signal=""
+            pfctx_log "INFO" "ContextOnly" "OK" 0 "Current default gateway: ${current_gw:-"(none)"} differs from desired: $WAN_GATEWAY — updating route"
+            if ! pfctx_net_record_change "ROUTE|${_gw_rec_old:-}|${WAN_GATEWAY}"; then
+                _gw_route_ok=0
+                XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
+                pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Failed journaling default route change"
+            fi
+            # Complete the route replacement before handling a pending signal.
+            # An empty table between delete and add is not proof of ownership.
+            if [ -n "${_PFCTX_PARENT_TERM_TRAP:-}" ]; then
+                trap '_gw_signal=INT' INT
+                trap '_gw_signal=TERM' TERM
+            fi
+            [ -z "$_gw_signal" ] || _ctx_on_signal "$_gw_signal"
+            if [ "$_gw_route_ok" -eq 1 ] && [ -n "$current_gw" ]; then
+                if ! route delete default "$current_gw" >/dev/null 2>&1; then
+                    _gw_route_ok=0
+                    XML_SYNC_FAILED="YES"
+                    CONTEXT_ERROR="YES"
+                    export XML_SYNC_FAILED CONTEXT_ERROR
+                    pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "ERROR: route delete default failed, preserving existing configuration"
+                fi
+            fi
+            if [ "$_gw_route_ok" -eq 1 ]; then
+                if ! route add default "$WAN_GATEWAY" >/dev/null 2>&1; then
+                    _gw_route_ok=0
+                    XML_SYNC_FAILED="YES"
+                    CONTEXT_ERROR="YES"
+                    export XML_SYNC_FAILED CONTEXT_ERROR
+                    pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "ERROR: route add default $WAN_GATEWAY failed"
+                    if [ -n "$current_gw" ]; then
+                        if route add default "$current_gw" >/dev/null 2>&1; then
+                            pfctx_log "INFO" "ContextOnly" "RECOVERED" 0 "Restored previous default route $current_gw after failure"
+                        else
+                            pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "ERROR: failed to restore previous default route $current_gw"
+                        fi
+                    fi
+                else
+                    _ctx_gw_changed_in_block=1
+                    # Journal the installed route's full identity (gateway and
+                    # interface) before a deferred signal can trigger rollback;
+                    # rollback deletes only a route matching it (D-08).
+                    _gw_rid=$(pfctx_net_get_default_gw netif || true)
+                    if [ "${_gw_rid%% *}" = "$WAN_GATEWAY" ] && [ -n "${_gw_rid#* }" ] && [ "${_gw_rid#* }" != "$_gw_rid" ]; then
+                        pfctx_net_record_change "ROUTE_ID|${WAN_GATEWAY}|${_gw_rid#* }" \
+                            || pfctx_log "WARN" "ContextOnly" "ERROR" 1 "Failed journaling default route identity; rollback will not delete it"
+                    else
+                        pfctx_log "WARN" "ContextOnly" "ERROR" 1 "Cannot read back installed default route identity (actual=${_gw_rid:-none}); rollback will not delete it"
+                    fi
+                fi
+            fi
+            if [ -n "${_PFCTX_PARENT_TERM_TRAP:-}" ]; then
+                trap '_ctx_on_signal INT' INT
+                trap '_ctx_on_signal TERM' TERM
+                [ -z "$_gw_signal" ] || _ctx_on_signal "$_gw_signal"
+            fi
+        else
+            pfctx_log "INFO" "ContextOnly" "UNCHANGED" 0 "Current default gateway: $current_gw matches desired: $WAN_GATEWAY — no route change needed"
+        fi
+
+        if [ "$_gw_route_ok" -eq 1 ]; then
+            _gw_sec_cnt=""
+            _gw_item_cnt=""
+            _gw_def_cnt=""
+            _gw_if_cnt=""
+            _gw_other_cnt=""
+            _gw_cnts=""
+            _gw_cnt_ok=0
+            if _gw_cnts=$(xml sel -t \
+                -v "count(//pfsense/gateways)" -o " " \
+                -v "count(//gateways/gateway_item[name='WANGW'])" -o " " \
+                -v "count(//gateways/defaultgw4)" -o " " \
+                -v "count(//interfaces/wan/gateway)" -o " " \
+                -v "count(//interfaces/*[local-name()!='wan']/gateway[text()='WANGW'])" \
+                "$backup_xml_file" 2>/dev/null); then
+                IFS=' ' read -r _gw_sec_cnt _gw_item_cnt _gw_def_cnt _gw_if_cnt _gw_other_cnt _gw_cnt_extra <<EOF
+$_gw_cnts
+EOF
+                if [ -z "$_gw_cnt_extra" ] \
+                    && [ -n "$_gw_sec_cnt" ] && [ -n "$_gw_item_cnt" ] && [ -n "$_gw_def_cnt" ] \
+                    && [ -n "$_gw_if_cnt" ] && [ -n "$_gw_other_cnt" ]; then
+                    case "${_gw_sec_cnt}${_gw_item_cnt}${_gw_def_cnt}${_gw_if_cnt}${_gw_other_cnt}" in
+                        *[!0-9]*) ;;
+                        *) _gw_cnt_ok=1 ;;
+                    esac
+                fi
+            fi
+            if [ "$_gw_cnt_ok" -ne 1 ]; then
+                XML_SYNC_FAILED="YES"
+                CONTEXT_ERROR="YES"
+                export XML_SYNC_FAILED CONTEXT_ERROR
+                pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "ERROR: failed reading gateway counts from $backup_xml_file"
+            else
+                _gw_xml_match=0
+                if [ "$_gw_sec_cnt" -eq 1 ] && [ "$_gw_item_cnt" -eq 1 ] && [ "$_gw_def_cnt" -eq 1 ] && [ "$_gw_if_cnt" -eq 1 ] && [ "$_gw_other_cnt" -eq 0 ]; then
+                    _cur_xml_gw=$(xml sel -t -v "//gateways/gateway_item[name='WANGW']/gateway" "$backup_xml_file" 2>/dev/null || true)
+                    _cur_xml_if=$(xml sel -t -v "//gateways/gateway_item[name='WANGW']/interface" "$backup_xml_file" 2>/dev/null || true)
+                    _cur_xml_proto=$(xml sel -t -v "//gateways/gateway_item[name='WANGW']/ipprotocol" "$backup_xml_file" 2>/dev/null || true)
+                    _cur_xml_def=$(xml sel -t -v "//gateways/defaultgw4" "$backup_xml_file" 2>/dev/null || true)
+                    _cur_xml_ifgw=$(xml sel -t -v "//interfaces/wan/gateway" "$backup_xml_file" 2>/dev/null || true)
+                    if [ "$_cur_xml_gw" = "$WAN_GATEWAY" ] \
+                        && [ "$_cur_xml_if" = "wan" ] \
+                        && [ "$_cur_xml_proto" = "inet" ] \
+                        && [ "$_cur_xml_def" = "WANGW" ] \
+                        && [ "$_cur_xml_ifgw" = "WANGW" ]; then
+                        _gw_xml_match=1
+                    fi
+                fi
+
+                if [ "$_gw_xml_match" -eq 1 ]; then
+                    pfctx_log "INFO" "ContextOnly" "UNCHANGED" 0 "Gateway WANGW in $backup_xml_file already matches $WAN_GATEWAY"
+                else
+                    _gw_ed_ok=1
+                    if [ "$_gw_sec_cnt" -eq 0 ]; then
+                        pfctx_log "INFO" "ContextOnly" "OK" 0 "Gateways section missing — creating one"
+                        if ! xml ed -L -s "//pfsense" -t elem -n "gateways" -v "" "$backup_xml_file" >/dev/null 2>&1; then
+                            _gw_ed_ok=0
+                        fi
+                    elif [ "$_gw_sec_cnt" -gt 1 ]; then
+                        _gw_ed_ok=0
+                        pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "ERROR: ambiguous gateways sections in $backup_xml_file (count=$_gw_sec_cnt)"
+                    fi
+
+                    if [ "$_gw_ed_ok" -eq 1 ]; then
+                        if [ "$_gw_item_cnt" -eq 1 ]; then
+                            # Update or insert a child element inside //gateways/gateway_item[name='WANGW'] in-place (D-13).
+                            # Args: $1 - child tag, $2 - value, $3 - "1" to keep existing value if already present (0 = overwrite).
+                            # Returns: 0 on success, 1 on XML error.
+                            _gw_set_child() {
+                                _gsc_tag="$1"; _gsc_val="$2"; _gsc_only_if_missing="${3:-0}"
+                                _gsc_xp="//gateways/gateway_item[name='WANGW']/${_gsc_tag}"
+                                _gsc_n=$(pfctx_xml_count "$_gsc_xp" "$backup_xml_file") || return 1
+                                if [ "$_gsc_n" -eq 0 ]; then
+                                    xml ed -L -s "//gateways/gateway_item[name='WANGW']" -t elem -n "$_gsc_tag" -v "$_gsc_val" "$backup_xml_file" >/dev/null 2>&1 || return 1
+                                elif [ "$_gsc_only_if_missing" -eq 0 ]; then
+                                    if [ "$_gsc_n" -eq 1 ]; then
+                                        xml ed -L -u "$_gsc_xp" -v "$_gsc_val" "$backup_xml_file" >/dev/null 2>&1 || return 1
+                                    else
+                                        xml ed -L -d "$_gsc_xp" -s "//gateways/gateway_item[name='WANGW']" -t elem -n "$_gsc_tag" -v "$_gsc_val" "$backup_xml_file" >/dev/null 2>&1 || return 1
+                                    fi
+                                fi
+                            }
+                            if ! _gw_set_child "interface" "wan" 0 \
+                                || ! _gw_set_child "gateway" "$WAN_GATEWAY" 0 \
+                                || ! _gw_set_child "ipprotocol" "inet" 0 \
+                                || ! _gw_set_child "defaultgw4" "yes" 0 \
+                                || ! _gw_set_child "weight" "1" 1 \
+                                || ! _gw_set_child "descr" "Default IPv4 Gateway" 1 \
+                                || ! xml ed -L \
+                                    -d "//gateways/defaultgw4" \
+                                    -d "//interfaces/wan/gateway" \
+                                    -d "//interfaces/*/gateway[text()='WANGW']" \
+                                    -s "//gateways" -t elem -n "defaultgw4" -v "WANGW" \
+                                    -s "//interfaces/wan" -t elem -n "gateway" -v "WANGW" \
+                                    "$backup_xml_file" >/dev/null 2>&1; then
+                                _gw_ed_ok=0
+                            fi
+                        else
+                            if ! xml ed -L \
+                                -d "//gateways/gateway_item[name='WANGW']" \
+                                -d "//gateways/defaultgw4" \
+                                -d "//interfaces/wan/gateway" \
+                                -d "//interfaces/*/gateway[text()='WANGW']" \
+                                -s "//gateways" -t elem -n "gateway_item" -v "" \
+                                -s "//gateways/gateway_item[last()]" -t elem -n "interface" -v "wan" \
+                                -s "//gateways/gateway_item[last()]" -t elem -n "gateway" -v "$WAN_GATEWAY" \
+                                -s "//gateways/gateway_item[last()]" -t elem -n "name" -v "WANGW" \
+                                -s "//gateways/gateway_item[last()]" -t elem -n "weight" -v "1" \
+                                -s "//gateways/gateway_item[last()]" -t elem -n "ipprotocol" -v "inet" \
+                                -s "//gateways/gateway_item[last()]" -t elem -n "descr" -v "Default IPv4 Gateway" \
+                                -s "//gateways/gateway_item[last()]" -t elem -n "defaultgw4" -v "yes" \
+                                -s "//gateways" -t elem -n "defaultgw4" -v "WANGW" \
+                                -s "//interfaces/wan" -t elem -n "gateway" -v "WANGW" \
+                                "$backup_xml_file" >/dev/null 2>&1; then
+                                _gw_ed_ok=0
+                            fi
+                        fi
+                    fi
+
+                    if [ "$_gw_ed_ok" -eq 1 ]; then
+                        _post_item_cnt=$(pfctx_xml_count "//gateways/gateway_item[name='WANGW']" "$backup_xml_file" || echo "")
+                        _post_def_cnt=$(pfctx_xml_count "//gateways/defaultgw4" "$backup_xml_file" || echo "")
+                        _post_if_cnt=$(pfctx_xml_count "//interfaces/wan/gateway" "$backup_xml_file" || echo "")
+                        _post_gw=$(xml sel -t -v "//gateways/gateway_item[name='WANGW']/gateway" "$backup_xml_file" 2>/dev/null || true)
+                        _post_def=$(xml sel -t -v "//gateways/defaultgw4" "$backup_xml_file" 2>/dev/null || true)
+                        _post_ifgw=$(xml sel -t -v "//interfaces/wan/gateway" "$backup_xml_file" 2>/dev/null || true)
+                        if [ "$_post_item_cnt" = "1" ] && [ "$_post_def_cnt" = "1" ] && [ "$_post_if_cnt" = "1" ] \
+                            && [ "$_post_gw" = "$WAN_GATEWAY" ] && [ "$_post_def" = "WANGW" ] && [ "$_post_ifgw" = "WANGW" ]; then
+                            pfctx_log "INFO" "ContextOnly" "CHANGED" 0 "Updated gateway WANGW ($WAN_GATEWAY) on wan"
+                        else
+                            XML_SYNC_FAILED="YES"
+                            CONTEXT_ERROR="YES"
+                            export XML_SYNC_FAILED CONTEXT_ERROR
+                            pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "ERROR: post-write verification failed for gateway WANGW in $backup_xml_file"
+                        fi
+                    else
+                        XML_SYNC_FAILED="YES"
+                        CONTEXT_ERROR="YES"
+                        export XML_SYNC_FAILED CONTEXT_ERROR
+                        pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "ERROR: failed to write gateway WANGW into $backup_xml_file"
+                    fi
+                fi
+            fi
+        fi
+    fi
+fi
+
+if command -v pfctx_net_gw_checkpoint >/dev/null 2>&1; then
+    pfctx_net_gw_checkpoint "after_gateway" >/dev/null
+fi
+# --- ADDITIONAL MODULES — DO NOT CHANGE THE EXECUTION ORDER ---
+# 1. Disable/Enable the pfSense firewall (pfctl)
+# shellcheck disable=SC1091
+. /etc/context.d/modules/pfctl.sh
+# Write-ahead DNS pending marker BEFORE sync-conf.sh commits config.xml so SIGKILL right after
+# mv -f never loses deferred DNS sync and unpersisted markers fail before config.xml is touched.
+# Also validate any existing PFCTX_APPLY_PENDING_FILE (persisted on prior restartallwan failure, D-07).
+_ctx_dns_pending_pre=0
+_ctx_dns_pending_created=0
+_ctx_apply_write_started=0
+_ctx_apply_had_prior=0
+_ctx_apply_keep_prior=0
+_ctx_apply_prior_file=""
+if [ "${PASSWORD_SYNC_FAILED:-NO}" != "YES" ] && [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ]; then
+    _ctx_dp_pre_rc=0
+    pfctx_dns_pending_check "$PFCTX_DNS_PENDING_FILE" || _ctx_dp_pre_rc=$?
+    case "$_ctx_dp_pre_rc" in
+        0) _ctx_dns_pending_pre=1 ;;
+        2) _ctx_dns_pending_pre=0 ;;
+        *)
+            XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
+            pfctx_set_error_class "PERMANENT" "invalid_dns_pending_file"
+            pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Refusing invalid DNS pending marker $PFCTX_DNS_PENDING_FILE before config.xml sync"
+            ;;
+    esac
+    if [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ]; then
+        if [ -L "$PFCTX_APPLY_PENDING_FILE" ] || { [ -e "$PFCTX_APPLY_PENDING_FILE" ] && [ ! -f "$PFCTX_APPLY_PENDING_FILE" ]; }; then
+            XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
+            pfctx_set_error_class "PERMANENT" "invalid_apply_pending_file"
+            pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Refusing invalid apply pending marker $PFCTX_APPLY_PENDING_FILE before config.xml sync"
+        elif [ -f "$PFCTX_APPLY_PENDING_FILE" ]; then
+            _ctx_apply_had_prior=1
+            _ctx_apply_prior_file=$(umask 077 && mktemp "${TMPDIR:-/tmp}/pfctx_apply_prior.XXXXXX" 2>/dev/null) || _ctx_apply_prior_file=""
+            if [ -z "$_ctx_apply_prior_file" ] || ! cp "$PFCTX_APPLY_PENDING_FILE" "$_ctx_apply_prior_file" 2>/dev/null \
+                || ! cmp -s "$PFCTX_APPLY_PENDING_FILE" "$_ctx_apply_prior_file"; then
+                XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
+                pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Cannot preserve existing apply intent before XML sync"
+            fi
+            # Carry old obligations into any new write-ahead intent, even when
+            # the current context no longer explicitly requests the reload.
+            [ "$(pfctx_event_read_field "$PFCTX_APPLY_PENDING_FILE" "reload_all")" = "YES" ] && RC_RELOAD_ALL="YES"
+            [ "$(pfctx_event_read_field "$PFCTX_APPLY_PENDING_FILE" "reload_iface")" = "YES" ] && RC_RELOAD_IFACE="YES"
+        fi
+    fi
+    if [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ] && [ "${RC_RELOAD_DNS:-NO}" = "YES" ]; then
+        _ctx_dp_body=$(printf 'pending=1\nrun_id=%s\ncreated_at=%s' "${PFCTX_RUN_ID:-0}" "$(pfctx_now_epoch)")
+        if pfctx_dns_pending_write "$PFCTX_DNS_PENDING_FILE" "$_ctx_dp_body"; then
+            _ctx_dns_pending_created=1
+        else
+            XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
+            pfctx_set_error_class "TRANSIENT" "dns_pending_write_failed"
+            pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Failed persisting DNS pending marker $PFCTX_DNS_PENDING_FILE; aborting config.xml sync to prevent lost DNS reload"
+        fi
+    fi
+fi
+# 2. Sync config.xml (if there are changes)
+# shellcheck disable=SC1091
+. /etc/context.d/modules/sync-conf.sh
+_ctx_reload_config_hash=""
+case "${XML_COMMIT_STATE:-}" in
+    SAVED) _ctx_network_committed=1; _ctx_reload_config_hash="$_cc_src_hash" ;;
+    UNCHANGED) _ctx_network_committed=1; _ctx_reload_config_hash="$_PFCTX_COMMIT_BASELINE_HASH" ;;
+esac
+if [ "${XML_COMMIT_STATE:-}" = "NOT_SAVED" ]; then
+    if ! _ctx_cancel_unsaved_apply; then
+        _ctx_apply_keep_prior=1
+        CONTEXT_ERROR="YES"; export CONTEXT_ERROR
+        pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Cannot restore earlier apply intent; backup=${_ctx_apply_prior_file:-none}"
+    fi
+    if [ "$_ctx_dns_pending_created" -eq 1 ] && [ "$_ctx_dns_pending_pre" -eq 0 ]; then
+        if ! pfctx_dns_pending_clear "$PFCTX_DNS_PENDING_FILE"; then
+            pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Failed cleaning transient DNS pending marker $PFCTX_DNS_PENDING_FILE after NOT_SAVED"
+        fi
+    fi
+elif [ "${PASSWORD_SYNC_FAILED:-NO}" != "YES" ] && [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ]; then
+    case "${XML_COMMIT_STATE:-}" in
+        SAVED|UNCHANGED|"")
+            _ctx_dp_post_rc=0
+            pfctx_dns_pending_check "$PFCTX_DNS_PENDING_FILE" || _ctx_dp_post_rc=$?
+            case "$_ctx_dp_post_rc" in
+                0)
+                    RC_RELOAD_DNS="YES"
+                    ;;
+                1)
+                    CONTEXT_ERROR="YES"; export CONTEXT_ERROR
+                    pfctx_set_error_class "PERMANENT" "invalid_dns_pending_file"
+                    pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Invalid DNS pending marker $PFCTX_DNS_PENDING_FILE after config.xml sync"
+                    ;;
+                2)
+                    if [ "${XML_COMMIT_STATE:-}" = "SAVED" ] && [ "${RC_RELOAD_DNS:-NO}" = "YES" ]; then
+                        _ctx_dp_body=$(printf 'pending=1\nrun_id=%s\ncreated_at=%s' "${PFCTX_RUN_ID:-0}" "$(pfctx_now_epoch)")
+                        if ! pfctx_dns_pending_write "$PFCTX_DNS_PENDING_FILE" "$_ctx_dp_body"; then
+                            CONTEXT_ERROR="YES"; export CONTEXT_ERROR
+                            pfctx_set_error_class "TRANSIENT" "dns_pending_write_failed"
+                            pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "DNS pending marker $PFCTX_DNS_PENDING_FILE vanished and could not be persisted after SAVED"
+                        fi
+                    fi
+                    ;;
+            esac
+            if [ -f "$PFCTX_APPLY_PENDING_FILE" ] && [ ! -L "$PFCTX_APPLY_PENDING_FILE" ]; then
+                [ "$(pfctx_event_read_field "$PFCTX_APPLY_PENDING_FILE" "reload_iface")" = "YES" ] && RC_RELOAD_IFACE="YES"
+                [ "$(pfctx_event_read_field "$PFCTX_APPLY_PENDING_FILE" "reload_all")" = "YES" ] && RC_RELOAD_ALL="YES"
+            fi
+            ;;
+    esac
+fi
+export RC_RELOAD_ALL RC_RELOAD_IFACE RC_RELOAD_DNS
+_ctx_gw_pre_reload=$(pfctx_net_gw_checkpoint "after_xml_sync")
+# Targeted recovery / XML_COMMIT_STATE policy dispatch (before service reload):
+# - NOT_SAVED (or failure before save): roll back only current-run runtime changes safely;
+# - SAVED_UNVERIFIED / UNKNOWN: inspect or keep diagnostics, NEVER roll back blindly or reload services.
+if [ "${XML_COMMIT_STATE:-}" = "SAVED_UNVERIFIED" ]; then
+    pfctx_set_error_class "PERMANENT" "xml_commit_saved_unverified"
+    pfctx_net_handle_saved_unverified "$xml_file" "$backup_xml_file" "${_PFCTX_COMMIT_BASELINE_HASH:-}"
+elif [ "${XML_COMMIT_STATE:-}" = "UNKNOWN" ]; then
+    pfctx_set_error_class "PERMANENT" "xml_commit_unknown"
+    PFCTX_RECOVERY_STATE="SKIPPED_UNKNOWN"
+    export PFCTX_RECOVERY_STATE
+    pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "SKIPPED_UNKNOWN: XML_COMMIT_STATE=UNKNOWN; refusing network rollback or service reload"
+elif [ "${XML_COMMIT_STATE:-}" = "SAVED" ] && [ "${CONTEXT_ERROR:-NO}" = "YES" ]; then
+    PFCTX_RECOVERY_STATE="SKIPPED_SAVED"
+    export PFCTX_RECOVERY_STATE
+    pfctx_log "ERROR" "ContextOnly" "SKIPPED" 1 "SKIPPED_SAVED: XML_COMMIT_STATE=SAVED; refusing network/DNS rollback on post-save error"
+elif [ "${XML_COMMIT_STATE:-}" = "NOT_SAVED" ] \
+    || [ "${PASSWORD_SYNC_FAILED:-NO}" = "YES" ] \
+    || [ "${XML_SYNC_FAILED:-NO}" = "YES" ] \
+    || [ "${CONTEXT_ERROR:-NO}" = "YES" ]; then
+    # sync-conf has released config.lock. Reacquire it and verify the original
+    # generation before rollback so a WebGUI save is never silently reversed.
+    _ctx_rb_lock_rc=0
+    _cfl_acquire || _ctx_rb_lock_rc=$?
+    _ctx_rb_rc=2
+    if [ "$_ctx_rb_lock_rc" -eq 0 ]; then
+        _ctx_rb_rc=0
+        pfctx_net_recover_locked "${_PFCTX_COMMIT_BASELINE_HASH:-}" || _ctx_rb_rc=$?
+        # The generation proof is valid only if the lock survived it.
+        pfctx_flock_is_held _cfl || _ctx_rb_rc=2
+    fi
+    if [ "$_ctx_rb_rc" -ne 0 ]; then _ctx_keep_snapshot=1; fi
+    if [ "$_ctx_rb_rc" -eq 2 ]; then
+        XML_COMMIT_STATE="UNKNOWN"; CONTEXT_ERROR="YES"
+        PFCTX_RECOVERY_STATE="SKIPPED_UNKNOWN"
+        export XML_COMMIT_STATE CONTEXT_ERROR PFCTX_RECOVERY_STATE
+        if [ "$_ctx_rb_lock_rc" -ne 2 ] || [ "${PFCTX_ERROR_REASON:-}" != "config_lock_timeout" ]; then
+            pfctx_set_error_class "PERMANENT" "network_rollback_state_unknown"
+        fi
+        pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Cannot prove config generation before rollback; retaining network snapshot ${PFCTX_NET_SNAPSHOT_DIR:-unknown}"
+    fi
+    _cfl_release
+fi
+# 3. Reload interfaces (if required)
+# shellcheck disable=SC1091
+. /etc/context.d/modules/reload-iface.sh
+pfctx_net_gw_checkpoint "after_reload" >/dev/null
+# Post-reload static WAN gateway reconciliation (handles interface_bring_down dropping defaultgw4).
+if [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${PASSWORD_SYNC_FAILED:-NO}" != "YES" ]; then
+    case "${XML_COMMIT_STATE:-}" in
+        SAVED|UNCHANGED|"")
+            if ! pfctx_net_reconcile_gateway "$xml_file" "${_ctx_gw_pre_reload:-}" "${_ctx_gw_pre_block:-}" "${_ctx_gw_changed_in_block:-0}"; then
+                CONTEXT_ERROR="YES"
+                export CONTEXT_ERROR
+            fi
+            ;;
+    esac
+fi
+pfctx_net_gw_checkpoint "before_finish" >/dev/null
+# 4. SSH module for adding an SSH key
+# shellcheck disable=SC1091
+[ -n "${SSH_PUBLIC_KEY:-}" ] && . /etc/context.d/modules/addsshkey.sh
+if [ -n "$_ctx_ssh_ready_hash" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ]; then
+    if [ -L "$PFCTX_APPLY_PENDING_FILE" ] || [ ! -f "$PFCTX_APPLY_PENDING_FILE" ] \
+        || [ "$(pfctx_event_read_field "$PFCTX_APPLY_PENDING_FILE" run_id)" != "$PFCTX_RUN_ID" ] \
+        || [ "$(pfctx_event_read_field "$PFCTX_APPLY_PENDING_FILE" config_hash)" != "$_ctx_ssh_ready_hash" ] \
+        || [ "$(pfctx_file_hash "$xml_file" 2>/dev/null || echo '')" != "$_ctx_ssh_ready_hash" ] \
+        || ! rm -f "$PFCTX_APPLY_PENDING_FILE" 2>/dev/null || [ -e "$PFCTX_APPLY_PENDING_FILE" ]; then
+        CONTEXT_ERROR="YES"; export CONTEXT_ERROR
+        pfctx_set_error_class "TRANSIENT" "ssh_apply_pending_clear_failed"
+        pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Cannot safely clear SSH apply intent"
+    fi
+fi
+
+# FIRST RUN — EXECUTE ON FIRST INITIALIZATION OR WHEN FIRST_BOOT=YES
+# Persistent marker $FIRSTBOOT_FLAG is written atomically only after a clean run (no cron @reboot 180s hack).
+if [ "${PASSWORD_SYNC_FAILED:-NO}" = "YES" ] || [ "${XML_SYNC_FAILED:-NO}" = "YES" ] || [ "${CONTEXT_ERROR:-NO}" = "YES" ]; then
+    if [ ! -e "$FIRSTBOOT_FLAG" ] && [ ! -L "$FIRSTBOOT_FLAG" ]; then
+        pfctx_log "WARN" "ContextOnly" "SKIPPED" 1 "Skipping first-boot flag creation due to prior errors; next run/retry will retry initialization"
+    fi
+elif [ -L "$FIRSTBOOT_FLAG" ] || [ -d "$FIRSTBOOT_FLAG" ] || { [ -e "$FIRSTBOOT_FLAG" ] && [ ! -f "$FIRSTBOOT_FLAG" ]; }; then
+    CONTEXT_ERROR="YES"
+    export CONTEXT_ERROR
+    pfctx_set_error_class "PERMANENT" "invalid_firstboot_flag"
+    pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Refusing non-regular or symlink firstboot marker $FIRSTBOOT_FLAG"
+elif [ ! -f "$FIRSTBOOT_FLAG" ]; then
+    # Placeholder for first boot modules / operations
+    :
+
+    _fb_dir=$(dirname -- "$FIRSTBOOT_FLAG")
+    _fb_boot_id=$(pfctx_boot_id)
+    _fb_now=$(pfctx_now_epoch)
+    _fb_body=$(printf 'state=INITIALIZED\ninitialized_at=%s\nversion=%s\nboot_id=%s\nrun_id=%s' \
+        "$_fb_now" "$PFCTX_VERSION" "$_fb_boot_id" "$PFCTX_RUN_ID")
+    if [ -d "$_fb_dir" ] && [ ! -L "$_fb_dir" ] \
+        && pfctx_event_write_atomic "$_fb_dir" "$FIRSTBOOT_FLAG" "$_fb_body" \
+        && [ -f "$FIRSTBOOT_FLAG" ] && [ ! -L "$FIRSTBOOT_FLAG" ]; then
+        pfctx_log "INFO" "ContextOnly" "CHANGED" 0 "First boot operations completed, created $FIRSTBOOT_FLAG"
+    else
+        CONTEXT_ERROR="YES"
+        export CONTEXT_ERROR
+        pfctx_set_error_class "TRANSIENT" "firstboot_flag_write_failed"
+        pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Failed persisting firstboot marker $FIRSTBOOT_FLAG"
+    fi
+elif [ "${FIRST_BOOT:-NO}" = "YES" ]; then
+    # Placeholder for forced first boot modules / operations
+    :
+
+    pfctx_log "INFO" "ContextOnly" "OK" 0 "First boot operations completed (FIRST_BOOT=YES, $FIRSTBOOT_FLAG preserved)"
+else
+    pfctx_log "INFO" "ContextOnly" "SKIPPED" 0 "Not first boot ($FIRSTBOOT_FLAG exists, FIRST_BOOT=${FIRST_BOOT:-NO}), skipping first boot modules"
+fi
+
+# Remove the PID file after successful completion of operations 
+if ! command -v pfctx_log >/dev/null 2>&1; then
+    for _tl_lcand in "${PFCTX_MODULES_DIR:-}/lock.sh" "/etc/context.d/modules/lock.sh" "./etc/context.d/modules/lock.sh"; do
+        if [ -r "$_tl_lcand" ]; then
+            # shellcheck source=/dev/null
+            . "$_tl_lcand"
+            break
+        fi
+    done
+    if ! command -v pfctx_log >/dev/null 2>&1; then
+        printf 'pfcontext: ERROR: unable to load modules/lock.sh for pfctx_log\n' >&2
+        return 1 2>/dev/null || exit 1
+    fi
+fi
+if [ "${PASSWORD_SYNC_FAILED:-NO}" = "YES" ] || [ "${XML_SYNC_FAILED:-NO}" = "YES" ] || [ "${CONTEXT_ERROR:-NO}" = "YES" ]; then
+    if [ "${_ctx_keep_snapshot:-0}" -eq 0 ] && command -v pfctx_net_snapshot_cleanup >/dev/null 2>&1; then
+        pfctx_net_snapshot_cleanup
+    fi
+    if [ "${PFCTX_LOCK_INHERITED:-}" = "$$" ]; then
+        if command -v _ctx_handle_failure >/dev/null 2>&1; then
+            _ctx_handle_failure "TRANSIENT" "context_error"
+        fi
+        pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "FINISH WITH ERRORS (PASSWORD_SYNC_FAILED=${PASSWORD_SYNC_FAILED:-NO}, XML_SYNC_FAILED=${XML_SYNC_FAILED:-NO}, CONTEXT_ERROR=${CONTEXT_ERROR:-NO}); retaining $PID; releasing run lock $PFCTX_RUN_LOCK (exit_code=1)"
+        pfctx_flock_release 9 _pfctx_rl
+    else
+        pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "FINISH WITH ERRORS (PASSWORD_SYNC_FAILED=${PASSWORD_SYNC_FAILED:-NO}, XML_SYNC_FAILED=${XML_SYNC_FAILED:-NO}, CONTEXT_ERROR=${CONTEXT_ERROR:-NO}); retaining $PID (exit_code=1)"
+    fi
+    exit 1
+fi
+
+if [ "${PFCTX_LOCK_INHERITED:-}" = "$$" ]; then
+    if command -v pfctx_net_snapshot_cleanup >/dev/null 2>&1; then
+        pfctx_net_snapshot_cleanup
+    fi
+    if command -v _ctx_ack_claimed_events >/dev/null 2>&1; then
+        _ctx_ack_claimed_events
+    fi
+    # An early apply retry has acknowledged only the exact retry it claimed.
+    if [ "$_ctx_direct_apply_retry" -eq 0 ] && command -v pfctx_event_clear_resolved >/dev/null 2>&1; then
+        _ctx_cleared_res=$(pfctx_event_clear_resolved "$PFCTX_EVENT_DIR")
+        if [ "${_ctx_cleared_res:-0}" -gt 0 ] 2>/dev/null; then
+            pfctx_log "INFO" "ContextOnly" "RECOVERED" 0 "Cleared ${_ctx_cleared_res} previous retry/failure marker(s) after clean run"
+        fi
+    fi
+    _ctx_pid_fp_now=$(pfctx_pid_fingerprint "$PID")
+    _ctx_if_fp_now=$(pfctx_ifaces_fingerprint)
+    # Remove net.pid ONLY if it was not modified during this run (e.g. concurrent devd IFATTACH/DETACH).
+    if [ -f "$PID" ] && [ "$_ctx_pid_fp_now" = "$_ctx_pid_fp_start" ]; then
+        if rm -f "$PID" 2>/dev/null && [ ! -e "$PID" ]; then
+            pfctx_log "INFO" "ContextOnly" "CHANGED" 0 "Removed processed interface trigger file $PID"
+        else
+            pfctx_log "WARN" "ContextOnly" "ERROR" 1 "Failed removing processed interface trigger file $PID"
+        fi
+        _ctx_pid_fp_start=$(pfctx_pid_fingerprint "$PID")
+        _ctx_pid_fp_now="$_ctx_pid_fp_start"
+    elif [ -f "$PID" ]; then
+        pfctx_log "INFO" "ContextOnly" "OK" 0 "Retaining $PID updated during run for deferred processing"
+    fi
+
+    pfctx_log "INFO" "ContextOnly" "OK" 0 "FINISH"
+
+    if _ctx_has_pending_events; then
+        if pfctx_pkg_is_busy "$PFCTX_PKG_BUSY_FILE"; then
+            pfctx_log "INFO" "ContextOnly" "DEFERRED" 0 "Package transaction in progress ($PFCTX_PKG_BUSY_FILE); skipping rerun and leaving pending events queued"
+        elif [ "$PFCTX_RERUN_COUNT" -lt "$PFCTX_MAX_RERUNS" ]; then
+            if _ctx_claim_events; then
+                pfctx_log "INFO" "ContextOnly" "OK" 0 "Pending event (${_ctx_next_ev}); re-executing under run lock"
+                _ctx_exec_rerun "$_ctx_next_ev"
+            fi
+        else
+            pfctx_log "WARN" "ContextOnly" "DEFERRED" 0 "Reached max reruns limit (${PFCTX_MAX_RERUNS}); stopping re-execution loop and leaving pending events queued"
+        fi
+    fi
+
+    _ctx_release_and_check_late
+else
+    if [ -f "$PID" ]; then
+        if rm -f "$PID" 2>/dev/null && [ ! -e "$PID" ]; then
+            pfctx_log "INFO" "ContextOnly" "CHANGED" 0 "Removed processed interface trigger file $PID"
+        else
+            pfctx_log "WARN" "ContextOnly" "ERROR" 1 "Failed removing processed interface trigger file $PID"
+        fi
+    fi
+    pfctx_log "INFO" "ContextOnly" "OK" 0 "FINISH"
+fi

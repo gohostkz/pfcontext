@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<pfsense>
+  <system>
+    <hostname>pfsense-test</hostname>
+    <domain>localdomain</domain>
+    <dnsserver>1.1.1.1</dnsserver>
+    <dnsserver>8.8.8.8</dnsserver>
+    <dnsallowoverride></dnsallowoverride>
+    <user>
+      <name>admin</name>
+      <descr><![CDATA[System Administrator]]></descr>
+      <scope>system</scope>
+      <groupname>admins</groupname>
+      <bcrypt-hash>__BCRYPT_HASH__</bcrypt-hash>
+      <uid>0</uid>
+    </user>
+  </system>
+  <interfaces/>
+</pfsense>

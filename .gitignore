@@ -1,0 +1,16 @@
+pfSense/dist/
+pfSense/root@*/
+STAGE_*/
+output/
+__pycache__/
+*.pyc
+*.pkg
+*.tar
+*.log
+.env
+id_*
+*.pem
+*.key
+*.p12
+*.pfx
+*.pkgsave

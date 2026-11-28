@@ -1,0 +1,233 @@
+#!/bin/sh
+# =============================================================================
+# Script: pkg/pkg-pre-deinstall
+# Purpose: FreeBSD pkg(8) pre-deinstall lifecycle hook for pfcontext.
+#   1. Coordinates with ContextOnly, ResizeZfs, queue-runner.sh, and pfctl_off
+#      via $PKG_ROOTDIR/var/run/pfcontext.pkg.busy and waits for active lock
+#      files (pfcontext.lock, pfcontext.resize.lock, pfcontext.boot.lock,
+#      pfcontext.boot.lock.worker) without ever deleting any .lock file.
+#   2. On full removal (`PKG_UPGRADE != true`):
+#      - Preserves config.xml, /cf/conf/backup/*, /var/log/context.log and
+#        rotated /var/log/context.log* archives, /etc/context.d/firstboot,
+#        /etc/rc.initial, SSH keys, and pf state;
+#      - Cleans only regular non-symlink ephemeral runtime markers
+#        pfcontext.boot.state and contextallrun_started;
+#      - If PFCTL=NO marker (/var/run/pfctlcontext.pid) is active, preserves
+#        current pf firewall state (never cuts off admin access), warns loudly
+#        on stderr, and removes regular non-symlink pfctlcontext.pid.
+# Inputs:
+#   PKG_ROOTDIR (optional rootdir for pkg -r),
+#   PKG_UPGRADE ("true" during pkg upgrade),
+#   PFCTX_PKG_WAIT_TIMEOUT (max seconds to wait for active locks; default 30).
+# Outputs / Exit codes:
+#   0 - safe to remove packaged files
+#   1 - active pfcontext lock timed out or unsafe symlink at pfcontext.pkg.busy
+# Dependencies:
+#   POSIX /bin/sh, rm, mktemp, mv, date, sleep, lockf or flock or php.
+# Modified system files:
+#   Creates $PKG_ROOTDIR/var/run/pfcontext.pkg.busy (if absent); on full
+#   removal deletes only regular non-symlink pfcontext.boot.state,
+#   contextallrun_started, and pfctlcontext.pid. NEVER deletes .lock files.
+# Side effects:
+#   Never runs pfctl or touches config.xml, logs, backups, or firstboot.
+# FreeBSD / pfSense specifics:
+#   During `pkg upgrade`, pkg(8) invokes new pre-install -> old pre-deinstall
+#   -> extract -> new post-install with PKG_UPGRADE=true.
+# =============================================================================
+
+set -u
+
+_root="${PKG_ROOTDIR:-}"
+_root="${_root%/}"
+
+_varrun="${_root}/var/run"
+_busy_file="${_varrun}/pfcontext.pkg.busy"
+
+_wait_to="${PFCTX_PKG_WAIT_TIMEOUT:-30}"
+case "$_wait_to" in
+    ''|*[!0-9]*) _wait_to=30 ;;
+esac
+
+# Wait up to $2 seconds for an existing regular non-symlink flock lock file $1 to become free.
+# Never creates or deletes the lock file itself.
+# Args: $1 - lock file path, $2 - timeout seconds. Returns: 0 if free, 1 if still busy.
+_ppd_wait_lock() {
+    _dwl_file="$1"
+    _dwl_to="$2"
+    [ -f "$_dwl_file" ] && [ ! -L "$_dwl_file" ] || return 0
+    if command -v lockf >/dev/null 2>&1; then
+        lockf -k -t "$_dwl_to" "$_dwl_file" true >/dev/null 2>&1
+        return $?
+    elif command -v flock >/dev/null 2>&1; then
+        flock -x -E 75 -w "$_dwl_to" "$_dwl_file" true >/dev/null 2>&1
+        return $?
+    elif command -v php >/dev/null 2>&1; then
+        php -r '
+            $f = $argv[1]; $to = (int)$argv[2];
+            if (!file_exists($f)) { exit(0); }
+            $fp = @fopen($f, "r+");
+            if (!$fp) { exit(1); }
+            $deadline = microtime(true) + $to;
+            while (!flock($fp, LOCK_EX | LOCK_NB)) {
+                if (microtime(true) >= $deadline) { fclose($fp); exit(1); }
+                usleep(50000);
+            }
+            flock($fp, LOCK_UN);
+            fclose($fp);
+            exit(0);
+        ' "$_dwl_file" "$_dwl_to" >/dev/null 2>&1
+        return $?
+    fi
+    return 0
+}
+
+# Read current OS boot identifier (mirrors lock.sh pfctx_boot_id).
+# Args: none. Output: non-empty boot_id string on stdout. Returns: 0.
+_ppd_boot_id() {
+    _dbi_val=""
+    if [ -n "${PFCTX_BOOT_ID:-}" ]; then
+        _dbi_val=$(printf '%s' "$PFCTX_BOOT_ID" | tr -d '[:space:]')
+    elif command -v sysctl >/dev/null 2>&1; then
+        _dbi_val=$(sysctl -n kern.boot_id 2>/dev/null | tr -d '[:space:]' || echo "")
+    fi
+    if [ -z "$_dbi_val" ] && [ -r /proc/sys/kernel/random/boot_id ]; then
+        _dbi_val=$(tr -d '[:space:]' < /proc/sys/kernel/random/boot_id 2>/dev/null || echo "")
+    fi
+    [ -n "$_dbi_val" ] || _dbi_val="varrun"
+    printf '%s' "$_dbi_val"
+}
+
+# Read a single key=value field from a regular metadata file.
+# Args: $1 - file path, $2 - key name. Output: value on stdout. Returns: 0.
+_ppd_read_field() {
+    _drf_f="$1"
+    _drf_k="$2"
+    [ -f "$_drf_f" ] && [ ! -L "$_drf_f" ] && [ -r "$_drf_f" ] || return 0
+    _drf_pfx="${_drf_k}="
+    while IFS= read -r _drf_line || [ -n "$_drf_line" ]; do
+        case "$_drf_line" in
+            "${_drf_pfx}"*)
+                printf '%s' "${_drf_line#"$_drf_pfx"}"
+                return 0
+                ;;
+        esac
+    done < "$_drf_f" 2>/dev/null || true
+}
+
+# Atomically write $busy_file inside $_varrun unless already owned by an active pkg upgrade,
+# refusing to clobber another live pkg transaction (D-20).
+# Args: none. Sets: _ppd_own_busy (0|1). Returns: 0 on success, 1 on conflict, symlink, or write failure.
+# Identify a live pkg process and optional start time; unknown ps output stays busy.
+# Args: $1 PID, $2 optional lstart. Returns: 0 for a matching live owner, 1 otherwise.
+_ppd_pkg_matches() {
+    _pkgid_pid="${1:-}"; _pkgid_start="${2:-}"
+    case "$_pkgid_pid" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$_pkgid_pid" -gt 1 ] 2>/dev/null && kill -0 "$_pkgid_pid" 2>/dev/null || return 1
+    _pkgid_comm=$(ps -o comm= -p "$_pkgid_pid" 2>/dev/null | tr -d '[:space:]')
+    [ -n "$_pkgid_comm" ] || return 0
+    case "${_pkgid_comm##*/}" in pkg|pkg-static|'[pkg]'|'[pkg-static]') ;; *) return 1 ;; esac
+    if [ -n "$_pkgid_start" ]; then
+        _pkgid_actual=$(TZ=UTC LC_ALL=C ps -o lstart= -p "$_pkgid_pid" 2>/dev/null | awk '{$1=$1; print}')
+        [ -z "$_pkgid_actual" ] || [ "$_pkgid_actual" = "$_pkgid_start" ] || return 1
+    fi
+    return 0
+}
+
+# Find the pkg ancestor even when a shell sits between it and the hook.
+# Args: none. Output: pkg PID or direct parent as compatibility fallback.
+_ppd_pkg_ancestor() {
+    _pkganc_pid="${PPID:-0}"; _pkganc_i=0
+    while [ "$_pkganc_i" -lt 8 ]; do
+        case "$_pkganc_pid" in ''|*[!0-9]*|0|1) break ;; esac
+        _pkganc_comm=$(ps -o comm= -p "$_pkganc_pid" 2>/dev/null | tr -d '[:space:]')
+        case "${_pkganc_comm##*/}" in pkg|pkg-static|'[pkg]'|'[pkg-static]') printf '%s' "$_pkganc_pid"; return 0 ;; esac
+        _pkganc_pid=$(ps -o ppid= -p "$_pkganc_pid" 2>/dev/null | tr -d '[:space:]')
+        _pkganc_i=$((_pkganc_i + 1))
+    done
+    printf '%s' "${PPID:-0}"
+}
+
+_ppd_ensure_busy() {
+    _ppd_own_busy=0
+    if [ ! -e "$_varrun" ] && [ ! -L "$_varrun" ]; then
+        mkdir -p "$_varrun" 2>/dev/null || return 1
+    fi
+    [ -d "$_varrun" ] && [ ! -L "$_varrun" ] || return 1
+    [ ! -L "$_busy_file" ] && [ ! -d "$_busy_file" ] || return 1
+    _deb_bid=$(_ppd_boot_id)
+    _deb_owner=$(_ppd_pkg_ancestor)
+    _deb_start=$(TZ=UTC LC_ALL=C ps -o lstart= -p "$_deb_owner" 2>/dev/null | awk '{$1=$1; print}')
+    if [ -f "$_busy_file" ]; then
+        _deb_ep=$(_ppd_read_field "$_busy_file" "pkg_pid")
+        _deb_eb=$(_ppd_read_field "$_busy_file" "boot_id")
+        _deb_es=$(_ppd_read_field "$_busy_file" "pkg_start")
+        case "$_deb_ep" in
+            ''|*[!0-9]*) ;;
+            *)
+                if [ "$_deb_ep" -gt 1 ] 2>/dev/null && [ "$_deb_ep" != "$_deb_owner" ] \
+                    && { [ -z "$_deb_eb" ] || [ "$_deb_eb" = "$_deb_bid" ]; } \
+                    && _ppd_pkg_matches "$_deb_ep" "$_deb_es"; then
+                    printf '%s\n' "pfcontext: ERROR: another live pkg transaction (pid=${_deb_ep}) holds ${_busy_file}." >&2
+                    return 1
+                fi
+                ;;
+        esac
+        if [ "${PKG_UPGRADE:-}" = "true" ] && [ "$_deb_ep" = "$_deb_owner" ] \
+            && { [ -z "$_deb_es" ] || [ "$_deb_es" = "$_deb_start" ]; }; then
+            return 0
+        fi
+    fi
+    _deb_now=$(date +%s 2>/dev/null || echo 0)
+    _deb_tmp=$(umask 077 && mktemp "${_varrun}/.pfctx_busy.XXXXXX" 2>/dev/null) || return 1
+    if ! printf 'pkg_pid=%s\npkg_start=%s\nphase=%s\ncreated_at=%s\nboot_id=%s\n' "$_deb_owner" "$_deb_start" "${PKG_UPGRADE:-deinstall}" "$_deb_now" "$_deb_bid" > "$_deb_tmp" 2>/dev/null; then
+        rm -f "$_deb_tmp" 2>/dev/null || true
+        return 1
+    fi
+    if [ -L "$_busy_file" ] || ! mv -f "$_deb_tmp" "$_busy_file" 2>/dev/null; then
+        rm -f "$_deb_tmp" 2>/dev/null || true
+        return 1
+    fi
+    _ppd_own_busy=1
+    return 0
+}
+
+if ! _ppd_ensure_busy; then
+    printf '%s\n' "pfcontext: ERROR: unable to create package busy marker ${_busy_file}." >&2
+    exit 1
+fi
+
+for _lf in \
+    "${_varrun}/pfcontext.lock" \
+    "${_varrun}/pfcontext.resize.lock" \
+    "${_varrun}/pfcontext.boot.lock" \
+    "${_varrun}/pfcontext.boot.lock.worker"; do
+    if ! _ppd_wait_lock "$_lf" "$_wait_to"; then
+        if [ "${_ppd_own_busy:-0}" -eq 1 ] && [ -f "$_busy_file" ] && [ ! -L "$_busy_file" ] \
+            && [ "$(_ppd_read_field "$_busy_file" pkg_pid)" = "$_deb_owner" ] \
+            && [ "$(_ppd_read_field "$_busy_file" pkg_start)" = "$_deb_start" ]; then
+            rm -f "$_busy_file" 2>/dev/null || true
+        fi
+        printf '%s\n' "pfcontext: ERROR: active pfcontext lock ${_lf} did not release within ${_wait_to}s; aborting removal cleanly." >&2
+        exit 1
+    fi
+done
+
+if [ "${PKG_UPGRADE:-}" != "true" ]; then
+    for _m in \
+        "${_varrun}/pfcontext.boot.state" \
+        "${_varrun}/contextallrun_started"; do
+        if [ -f "$_m" ] && [ ! -L "$_m" ]; then
+            rm -f "$_m" 2>/dev/null || true
+        fi
+    done
+
+    _pf_pid="${_varrun}/pfctlcontext.pid"
+    if [ -f "$_pf_pid" ] && [ ! -L "$_pf_pid" ]; then
+        printf '%s\n' "pfcontext: WARNING: PFCTL=NO marker (${_pf_pid}) was active during package removal." >&2
+        printf '%s\n' "pfcontext: Current pf(4) firewall state was NOT modified to preserve administrative access; pfctl_off cron guard is being removed." >&2
+        printf '%s\n' "pfcontext: Verify firewall rules before running 'pfctl -e' or rebooting." >&2
+        rm -f "$_pf_pid" 2>/dev/null || true
+    fi
+fi
+
+exit 0

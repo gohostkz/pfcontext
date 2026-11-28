@@ -1,0 +1,66 @@
+# pfcontext isolated regression test suite
+
+The `tests/` directory contains standalone regression tests that exercise the `pfcontext` scripts without touching a live pfSense configuration (`/cf/conf/config.xml`), system users, network interfaces or the `pf` packet filter.
+
+## Layout
+
+- `tests/run.sh` — runner for all `tests/test_*.sh` suites.
+- `tests/test_password.sh` — password handling, `ChangePassTool`, `bcrypt` limits (72 bytes), `stdin` read timeouts, partial failure handling and consistency of `sync-conf.sh` / `reload-iface.sh`.
+- `tests/test_pfctl.sh` — module `etc/context.d/modules/pfctl.sh` (WAN detection without relying on `$network`, idempotent `blockpriv`/`blockbogons`, XML tag deduplication, `RC_RELOAD_IFACE` control, XML error handling and blocking of unsafe synchronization).
+- `tests/test_gateway.sh` — `WAN_GATEWAY`, `defaultgw4`, `route`, IPv4 validation, route rollback on failure and distinct handling of `diff` exit codes (`0`/`1`/`>=2`) in `sync-conf.sh`.
+- `tests/test_dns.sh` — DNS processing (`ETHx_DNS`/`ETHERNETx_DNS`, WAN priority and interface order, 1–4+ servers, IPv4/IPv6 validation and deduplication), consistency of `config.xml`/`resolv.conf` with pfSense (`Unbound` resolver/forwarding, `dnsmasq`, `no_system_dns`, `dnslocalhost`, dynamic DHCP `nameserver_*`/`searchdomain_*`), preservation of unrelated XML settings, no redundant rewrites or restarts, rollback on XML save failure, recovery after drift, the write-ahead life cycle of `PFCTX_DNS_PENDING_FILE` (write/delete failures, `SIGKILL`, `SAVED`/`UNCHANGED`/`NOT_SAVED`, `RC_RELOAD_ALL`), strict PHP dependency checks, pfSense API / `is_service_running()` return codes and post-verification of the real `resolv.conf` (32 scenarios).
+- `tests/test_config_sync.sh` — atomic `config.xml` saving, XML validation with `xmlstarlet`, preservation of permissions and symlinks, protection against concurrent changes, preservation of `bcrypt-hash` and SSH keys, error and signal handling (27 scenarios).
+- `tests/test_config_concurrency.sh` — consistency of the source XML copy, tracking of expected `ChangePassTool` changes, integration with the pfSense `/tmp/config.lock` (interaction with PHP `flock()`, timeout, release on `SIGTERM`/`SIGKILL`), commit states (`NOT_SAVED`/`SAVED_UNVERIFIED`), `addsshkey.sh` audit and protection of internal variables from being overridden in `context.sh`, provable lock ownership (FreeBSD `lockf(1)` model, `tests/fixtures/lockf_freebsd_model.py`), the `authorized_keys` race with the WebGUI `local_user_set()`, multiple keys in `SSH_PUBLIC_KEY` (ND-02) (35 scenarios).
+- `tests/test_context_concurrency.sh` — serialization of `ContextOnly` runs (`/var/run/pfcontext.lock`), deferred events (`EX_TEMPFAIL=75`), abnormal termination (`SIGTERM`/`SIGKILL` without FD leaks), no deadlocks with `ChangePassTool` and `/tmp/config.lock`, strict `XML_BASELINE_FILE` checks, `authorizedkeys` conflicts and isolation of test temporary directories (24 scenarios).
+- `tests/test_runtime_recovery.sh` — snapshot of the initial network state, pre-validation, targeted two-phase rollback on `XML_COMMIT_STATE=NOT_SAVED`, protection against overwriting external changes/DHCP/VIP/aliases/independent routes/LAN/PF/passwords, the `SAVED`/`SAVED_UNVERIFIED`/`UNKNOWN`/`UNCHANGED` policies, static WAN gateway reconciliation after `restartallwan`, NIC removal diagnostics and event queue edge cases (`PFCTX_MAX_RERUNS`, `inflight.*`, cleanup of own `ev.*`) (61 scenarios; the default route is rolled back only when both the gateway and the interface match `ROUTE_ID`).
+- `tests/test_event_queue.sh` — event queue life cycle (`PENDING` -> `INFLIGHT` -> `ACKNOWLEDGED` / `RETRY_PENDING` -> `PERMANENT_FAILED`), the once-a-minute handler `modules/queue-runner.sh`, resilience to PID reuse for orphaned `inflight.*`, unavailable CD-ROM and missing `context.sh`, `/tmp/config.lock` timeout, backoff retries and protection against loops on permanent errors, no self-generated events, `SIGKILL` after network changes (keeping WebGUI edits) and idempotency without redundant restarts (22 scenarios).
+- `tests/test_idempotency_reconcile.sh` — strict `ContextOnly` idempotency, no redundant restarts or XML rewrites, `ETHx`/`ETHERNETx` deduplication, MAC-based interface matching for different network drivers, detection of runtime↔XML drift without `net.pid`, recovery after `SIGKILL` and preservation of unrelated/DHCP/VIP settings (28 scenarios).
+- `tests/test_pfctl_runtime.sh` — runtime `pf(4)` control in `reload-iface.sh` and `pfctl_off`: strict parsing of `pfctl -s info`, return code and post-state verification, no false success messages, symlink protection for `pfctlcontext.pid`, serialization of `cron` races through `PFCTX_RUN_LOCK` and `PFCTL` semantics (`YES`/`NO`/unset) (22 scenarios).
+- `tests/test_boot_service.sh` — the native boot service `/usr/local/etc/rc.d/pfcontext.sh`, a single run per OS boot, atomic serialization of concurrent calls, the order `ResizeZfs -> ContextOnly`, failures during boot, OS reboot, the `FIRST_BOOT` life cycle without `cron @reboot`/180s, `SIGTERM`/`SIGINT` handling in `queue-runner.sh` and the `INSTALL.md` contract (19 scenarios).
+- `tests/test_packaging.sh` — FreeBSD `pkg(8)` builds (`build-package.sh`), separate CE 2.8.x (`FreeBSD:15:amd64`, `OSVERSION=1500029`) / CE 2.9.x (`FreeBSD:16:amd64`, `OSVERSION=1600018`) targets, atomic staging/repo, `+MANIFEST`, permissions/owners, `pkg repo`, refusal without `pkg` or `xmlstarlet`, clean install, migration (`rc.initial`, `/etc/cron.d/context.pkgsave`), reinstall, upgrade, rollback, removal, protection against PID reuse and the `pkg(8)` process reaper (`devd`/`cron` + `queue-runner.sh`), protection against `pkg` ↔ `ContextOnly`/`ResizeZfs`/`queue-runner.sh`/`pfctl_off`/`boot.lock.worker` races, preservation of lock files/logs/backups, safe removal with `PFCTL=NO`, symlinks and `AGENTS.md` requirements (26 scenarios).
+- `tests/test_logging_rotation.sh` — the unified `pfctx_log` log format, `DEBUG` level (`PFCTX_LOG_DEBUG`), propagation of `RUN_ID`/`PFCTX_EVENT_TYPE` to all modules, filtering/masking of confidential data (`bcrypt-hash`, private and OpenSSH keys, `PASSWORD*`), removal of false success messages (`ResizeZfs`, `gpart`/`growfs`, `umount`, `net.pid`), native rotation `/usr/local/etc/newsyslog.conf.d/pfcontext.conf` (`JBCN`) synchronized to `/var/etc/newsyslog.conf.d/pfcontext.conf` on both pfSense branches (including a `/var` RAM disk), preservation of logs/backups and an up-to-date `INSTALL.md` (16 scenarios).
+- `tests/test_resize_zfs.sh` — `ResizeZfs` audit for FreeBSD 15/16 (ZFS and UFS): detection of the root disk/partition/pool from the actual `/` (`mount -p`, `glabel status -s`, `zpool status -P -L`, `gpart show`), GPT geometry for `4Kn`/`>2 TiB`, fail-closed `diskinfo` and foreign GPT `[MODIFIED]`, refusal on ambiguous or unsafe topologies (mirror/stripe/DEGRADED/GELI/generic `label/*`/MBR/partition type mismatch/blocking swap), strict idempotency (`0` mutating commands), size checks before and after (`gpart show`, `zpool list -H -p`, `df -k /`, `growfs -N /` and `growfs -y /`), recovery after partial expansion and `SIGKILL` (write-ahead `resize.inflight.*`, `PFCTX_RESIZE_LOCK` held while a mutator is alive), coalescing of concurrent `GEOM SIZECHANGE` events, automatic completion of `DEFERRED`/`rc=75` through `queue-runner.sh`, the order `ResizeZfs -> ContextOnly`, exponential backoff and the `etc/devd/context.conf` contract (38 scenarios).
+- `tests/test_runner_contract.sh` — isolated tests of the `tests/run.sh` contract: the `FAIL_ON_SKIP=1` policy and the mandatory PHP syntax check (`php -l`) of `ChangePassTool` (3 scenarios).
+- `tests/fixtures/config.xml` — XML fixture template for temporary test files.
+
+## Requirements
+
+- POSIX-compatible `/bin/sh`
+- `php` CLI (a version with `password_hash`, `password_verify`, `stream_select`)
+- `python3` (used for isolated emulation of `xml`/`xmlstarlet` on temporary files when `xml` is missing, and for predictable fault-injection checks)
+- Standard utilities: `mktemp`, `grep`, `sed`, `diff`, `cp`, `rm`
+
+## Running
+
+Run all tests:
+
+```sh
+FAIL_ON_SKIP=1 sh tests/run.sh
+```
+
+If the PHP binary is outside the standard `PATH`, set `PHP_BINARY`:
+
+```sh
+PHP_BINARY=/path/to/php sh tests/run.sh
+```
+
+To run with the real `xmlstarlet` binary (for example on FreeBSD/pfSense) set `XMLSTARLET_BINARY` and `REQUIRE_REAL_XMLSTARLET=1` (if the binary is not found, the tests report `SKIP` instead of emulating it):
+
+```sh
+REQUIRE_REAL_XMLSTARLET=1 XMLSTARLET_BINARY=/usr/local/bin/xml sh tests/run.sh
+```
+
+Run a single suite:
+
+```sh
+PHP_BINARY=/path/to/php sh tests/test_password.sh
+```
+
+## Output format and exit codes
+
+- Every scenario prints a status: `PASS`, `FAIL` or `SKIP`.
+- `tests/run.sh` runs a mandatory `php -l` on the playback fragment with `<?php` prepended; a missing PHP or a syntax error aborts the run. With `FAIL_ON_SKIP=1` any `SKIP` also produces a non-zero exit code.
+- All temporary files are created with `mktemp` and removed when the corresponding suite finishes.
+- The tests use pfSense stubs (`pfSsh.php`, `config.inc`, `auth.inc`, `functions.inc`) and do not replace integration testing on a real pfSense/FreeBSD system.
+
+Test case titles and diagnostic messages inside the scripts are in Russian.

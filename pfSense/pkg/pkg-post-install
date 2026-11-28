@@ -1,0 +1,542 @@
+#!/bin/sh
+# =============================================================================
+# Script: pkg/pkg-post-install
+# Purpose: FreeBSD pkg(8) post-install lifecycle hook for pfcontext.
+#   1. Clears the regular non-symlink package busy marker ($PKG_ROOTDIR/var/run/pfcontext.pkg.busy).
+#   2. Syncs packaged /usr/local/etc/newsyslog.conf.d/pfcontext.conf to
+#      $PKG_ROOTDIR/var/etc/newsyslog.conf.d/pfcontext.conf when /var/etc exists
+#      (refusing symlinks, atomic replacement).
+#   3. Restarts devd via pfSense's native `start_devd()` command (`/sbin/devd -q -f
+#      /etc/pfSense-devd.conf` — NEVER sending SIGHUP, because FreeBSD devd terminates
+#      on SIGHUP via gensighand) and reloads/starts cron (`touch /etc/cron.d` + SIGHUP
+#      to cron.pid or `cron -s`), then verifies both daemons are alive.
+#   4. Never invokes ContextOnly/ResizeZfs or touches config.xml, locks, logs,
+#      backups, network interfaces, SSH keys, or /etc/rc.initial.
+# Inputs:
+#   PKG_ROOTDIR (non-empty during staged pkg -r operations),
+#   PKG_UPGRADE ("true" on pkg upgrade),
+#   PFCTX_PKG_NO_SERVICE_RELOAD ("1" to skip daemon restart/check),
+#   PFCTX_PKG_TEST_DAEMONS ("1" to run daemon restart/check against mock overrides in tests),
+#   PFCTX_DEVD_BIN, PFCTX_DEVD_CONF, PFCTX_DEVD_PID,
+#   PFCTX_CRON_BIN, PFCTX_CRON_PID, PFCTX_CRON_DIR.
+# Outputs / Exit codes:
+#   0 - busy marker cleared, newsyslog synced (if /var/etc exists), and devd/cron verified
+#   1 - newsyslog symlink/write error or devd/cron restart/health verification failed
+# Dependencies:
+#   POSIX /bin/sh, kill, sleep, touch, tr, rm, cp, chmod, mv, mktemp.
+# Modified system files:
+#   Removes regular non-symlink $PKG_ROOTDIR/var/run/pfcontext.pkg.busy;
+#   syncs $PKG_ROOTDIR/var/etc/newsyslog.conf.d/pfcontext.conf (0644);
+#   touches /etc/cron.d and restarts devd (updates /var/run/devd.pid).
+# Side effects:
+#   None on config.xml, lock files, logs, backups, SSH keys, or pf.
+# FreeBSD / pfSense specifics:
+#   FreeBSD sbin/devd/devd.cc registers `signal(SIGHUP, gensighand)` which sets
+#   `romeo_must_die = 1` (terminates devd). pfSense starts devd with
+#   `/sbin/devd -q -f /etc/pfSense-devd.conf` (etc/inc/util.inc) and cron with
+#   `/usr/sbin/cron -s` + SIGHUP reload (etc/inc/services.inc).
+# =============================================================================
+
+set -u
+
+_root="${PKG_ROOTDIR:-}"
+_root="${_root%/}"
+
+_busy_file="${_root}/var/run/pfcontext.pkg.busy"
+
+# Read current OS boot identifier (mirrors lock.sh pfctx_boot_id).
+# Args: none. Output: non-empty boot_id string on stdout. Returns: 0.
+_ppi_boot_id() {
+    _pbi_val=""
+    if [ -n "${PFCTX_BOOT_ID:-}" ]; then
+        _pbi_val=$(printf '%s' "$PFCTX_BOOT_ID" | tr -d '[:space:]')
+    elif command -v sysctl >/dev/null 2>&1; then
+        _pbi_val=$(sysctl -n kern.boot_id 2>/dev/null | tr -d '[:space:]' || echo "")
+    fi
+    if [ -z "$_pbi_val" ] && [ -r /proc/sys/kernel/random/boot_id ]; then
+        _pbi_val=$(tr -d '[:space:]' < /proc/sys/kernel/random/boot_id 2>/dev/null || echo "")
+    fi
+    [ -n "$_pbi_val" ] || _pbi_val="varrun"
+    printf '%s' "$_pbi_val"
+}
+
+# Read a single key=value field from a regular metadata file.
+# Args: $1 - file path, $2 - key name. Output: value on stdout. Returns: 0.
+_ppi_read_field() {
+    _prf_f="$1"
+    _prf_k="$2"
+    [ -f "$_prf_f" ] && [ ! -L "$_prf_f" ] && [ -r "$_prf_f" ] || return 0
+    _prf_pfx="${_prf_k}="
+    while IFS= read -r _prf_line || [ -n "$_prf_line" ]; do
+        case "$_prf_line" in
+            "${_prf_pfx}"*)
+                printf '%s' "${_prf_line#"$_prf_pfx"}"
+                return 0
+                ;;
+        esac
+    done < "$_prf_f" 2>/dev/null || true
+}
+
+# Clear $_busy_file only if it is a regular non-symlink file not owned by a different live pkg transaction.
+# Args: none. Returns: 0.
+# Identify a live pkg process and optional start time; unknown ps output stays busy.
+# Args: $1 PID, $2 optional lstart. Returns: 0 for a matching live owner, 1 otherwise.
+_ppi_pkg_matches() {
+    _pkgid_pid="${1:-}"; _pkgid_start="${2:-}"
+    case "$_pkgid_pid" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$_pkgid_pid" -gt 1 ] 2>/dev/null && kill -0 "$_pkgid_pid" 2>/dev/null || return 1
+    _pkgid_comm=$(ps -o comm= -p "$_pkgid_pid" 2>/dev/null | tr -d '[:space:]')
+    [ -n "$_pkgid_comm" ] || return 0
+    case "${_pkgid_comm##*/}" in pkg|pkg-static|'[pkg]'|'[pkg-static]') ;; *) return 1 ;; esac
+    if [ -n "$_pkgid_start" ]; then
+        _pkgid_actual=$(TZ=UTC LC_ALL=C ps -o lstart= -p "$_pkgid_pid" 2>/dev/null | awk '{$1=$1; print}')
+        [ -z "$_pkgid_actual" ] || [ "$_pkgid_actual" = "$_pkgid_start" ] || return 1
+    fi
+    return 0
+}
+
+# Find the pkg ancestor even when a shell sits between it and the hook.
+# Args: none. Output: pkg PID or direct parent as compatibility fallback.
+_ppi_pkg_ancestor() {
+    _pkganc_pid="${PPID:-0}"; _pkganc_i=0
+    while [ "$_pkganc_i" -lt 8 ]; do
+        case "$_pkganc_pid" in ''|*[!0-9]*|0|1) break ;; esac
+        _pkganc_comm=$(ps -o comm= -p "$_pkganc_pid" 2>/dev/null | tr -d '[:space:]')
+        case "${_pkganc_comm##*/}" in pkg|pkg-static|'[pkg]'|'[pkg-static]') printf '%s' "$_pkganc_pid"; return 0 ;; esac
+        _pkganc_pid=$(ps -o ppid= -p "$_pkganc_pid" 2>/dev/null | tr -d '[:space:]')
+        _pkganc_i=$((_pkganc_i + 1))
+    done
+    printf '%s' "${PPID:-0}"
+}
+
+_ppi_clear_busy() {
+    [ -f "$_busy_file" ] && [ ! -L "$_busy_file" ] || return 0
+    _pcb_ep=$(_ppi_read_field "$_busy_file" "pkg_pid")
+    _pcb_eb=$(_ppi_read_field "$_busy_file" "boot_id")
+    _pcb_es=$(_ppi_read_field "$_busy_file" "pkg_start")
+    _pcb_owner=$(_ppi_pkg_ancestor)
+    _pcb_bid=$(_ppi_boot_id)
+    case "$_pcb_ep" in
+        ''|*[!0-9]*) ;;
+        *)
+            if [ "$_pcb_ep" -gt 1 ] 2>/dev/null && [ "$_pcb_ep" != "$_pcb_owner" ] \
+                && { [ -z "$_pcb_eb" ] || [ "$_pcb_eb" = "$_pcb_bid" ]; } \
+                && _ppi_pkg_matches "$_pcb_ep" "$_pcb_es"; then
+                printf '%s\n' "pfcontext: WARNING: preserving ${_busy_file} owned by live pkg pid=${_pcb_ep}." >&2
+                return 0
+            fi
+            ;;
+    esac
+    rm -f "$_busy_file" 2>/dev/null || true
+    return 0
+}
+
+_ppi_clear_busy
+
+# Verify that live PID $1 actually belongs to expected daemon $2 (and optional custom binary $3)
+# so stale pidfiles after PID reuse never cause signals to be sent to unrelated processes.
+# Args: $1 - numeric PID, $2 - daemon name (devd|cron), $3 - configured binary path. Returns: 0 if verified, 1 otherwise.
+_ppi_pid_is_daemon() {
+    _pid_p="$1"
+    _pid_name="$2"
+    _pid_bin="$3"
+    _pid_comm=$(ps -o comm= -p "$_pid_p" 2>/dev/null | tr -d '[:space:]' || true)
+    case "$_pid_comm" in
+        "$_pid_name"|"[${_pid_name}]") return 0 ;;
+    esac
+    # In non-production test harness (custom mock binary), also verify argv contains mock_<name> or binary path.
+    if [ "$_pid_bin" != "/sbin/devd" ] && [ "$_pid_bin" != "/usr/sbin/cron" ]; then
+        _pid_bname=$(basename -- "$_pid_bin" 2>/dev/null || true)
+        [ -n "$_pid_bname" ] && [ "$_pid_comm" = "$_pid_bname" ] && return 0
+        _pid_args=$(ps -o args= -p "$_pid_p" 2>/dev/null || true)
+        case "$_pid_args" in
+            *"mock_${_pid_name}"*|*"$_pid_bin"*) return 0 ;;
+        esac
+    fi
+    return 1
+}
+
+# Read a live, identity-verified PID (> 1) from a regular non-symlink pidfile.
+# Args: $1 - pidfile path, $2 - daemon name (devd|cron), $3 - binary path.
+# Output: numeric PID on stdout if alive and verified. Returns: 0 if verified, 1 otherwise.
+_ppi_alive_pid() {
+    _pap_f="$1"
+    _pap_name="${2:-}"
+    _pap_bin="${3:-}"
+    [ -f "$_pap_f" ] && [ ! -L "$_pap_f" ] || return 1
+    _pap_pid=$(tr -d '[:space:]' < "$_pap_f" 2>/dev/null || true)
+    case "$_pap_pid" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "$_pap_pid" -gt 1 ] 2>/dev/null || return 1
+    kill -0 "$_pap_pid" 2>/dev/null || return 1
+    if [ -n "$_pap_name" ] && ! _ppi_pid_is_daemon "$_pap_pid" "$_pap_name" "$_pap_bin"; then
+        printf '%s\n' "pfcontext: WARNING: pidfile ${_pap_f} points to unrelated process pid=${_pap_pid}; refusing to signal." >&2
+        return 1
+    fi
+    printf '%s' "$_pap_pid"
+    return 0
+}
+
+# Detect whether this hook is executing under FreeBSD pkg(8)'s PROC_REAP_KILL process reaper (D-21).
+# Under pkg(8), any daemon spawned directly by a post-install hook is killed on hook exit.
+# Args: none. Returns: 0 if reaper-safe deferred devd reload should be used, 1 otherwise.
+_ppi_under_pkg_reaper() {
+    [ "${PFCTX_PKG_REAPER_SAFE:-0}" = "1" ] && return 0
+    [ "${PFCTX_PKG_TEST_DAEMONS:-0}" = "1" ] && return 1
+    [ -z "$_root" ] || return 1
+    _pr_pcomm=$(ps -o comm= -p "${PPID:-0}" 2>/dev/null | tr -d '[:space:]' || true)
+    case "$_pr_pcomm" in
+        pkg|pkg-static) return 0 ;;
+    esac
+    return 1
+}
+
+# Brief sleep helper supporting sub-second GNU/BSD sleep with 1s POSIX fallback.
+# Args: none. Returns: 0.
+_ppi_sleep() {
+    sleep 0.1 2>/dev/null || sleep 1
+}
+
+# Schedule a reaper-safe devd reload via /var/run/pfcontext.devd.reload for queue-runner.sh
+# (which runs under PID-1-parented cron outside pkg(8)'s process reaper, D-21).
+# Args: $1 - current live devd PID (optional). Returns: 0 on success, 1 on symlink/write error.
+_ppi_schedule_devd_reload() {
+    _sdr_old="${1:-}"
+    _sdr_varrun="${_root}/var/run"
+    _sdr_file="${PFCTX_DEVD_RELOAD_FILE:-${_sdr_varrun}/pfcontext.devd.reload}"
+    _sdr_dir=$(dirname -- "$_sdr_file")
+    if [ -L "$_sdr_dir" ] || { [ -e "$_sdr_dir" ] && [ ! -d "$_sdr_dir" ]; }; then
+        printf '%s\n' "pfcontext: ERROR: refusing invalid directory ${_sdr_dir} for devd reload marker." >&2
+        return 1
+    fi
+    [ -d "$_sdr_dir" ] || mkdir -p "$_sdr_dir" 2>/dev/null || return 1
+    if [ -L "$_sdr_file" ] || [ -d "$_sdr_file" ]; then
+        printf '%s\n' "pfcontext: ERROR: refusing symlink or directory ${_sdr_file}." >&2
+        return 1
+    fi
+    _sdr_bid=$(_ppi_boot_id)
+    _sdr_now=$(date +%s 2>/dev/null || echo 0)
+    _sdr_tmp=$(umask 077 && mktemp "${_sdr_dir}/.pfctx_devd_reload.XXXXXX" 2>/dev/null) || return 1
+    if ! printf 'boot_id=%s\nreason=pkg_post_install\nold_pid=%s\ncreated_at=%s\nattempts=0\n' \
+        "$_sdr_bid" "$_sdr_old" "$_sdr_now" > "$_sdr_tmp" 2>/dev/null; then
+        rm -f "$_sdr_tmp" 2>/dev/null || true
+        return 1
+    fi
+    if [ -L "$_sdr_file" ] || ! mv -f "$_sdr_tmp" "$_sdr_file" 2>/dev/null; then
+        rm -f "$_sdr_tmp" 2>/dev/null || true
+        return 1
+    fi
+    printf '%s\n' "pfcontext: NOTICE: devd reload scheduled via cron/queue-runner (${_sdr_file}) to avoid pkg(8) process reaper." >&2
+    return 0
+}
+
+# Restart devd using pfSense's `-q -f <conf>` command (without SIGHUP) and verify it stays alive.
+# Under pkg(8) process reaper, schedules reaper-safe reload via queue-runner.sh without killing devd.
+# Args: none. Returns: 0 if healthy or scheduled, 1 if restart or verification failed.
+_ppi_restart_devd() {
+    _devd_bin="${PFCTX_DEVD_BIN:-/sbin/devd}"
+    _devd_pid="${PFCTX_DEVD_PID:-/var/run/devd.pid}"
+    if [ -n "${PFCTX_DEVD_CONF:-}" ]; then
+        _devd_conf="$PFCTX_DEVD_CONF"
+    elif [ -r "/etc/pfSense-devd.conf" ]; then
+        _devd_conf="/etc/pfSense-devd.conf"
+    else
+        _devd_conf="/etc/devd.conf"
+    fi
+
+    if [ ! -x "$_devd_bin" ] || [ ! -r "$_devd_conf" ]; then
+        printf '%s\n' "pfcontext: ERROR: devd binary (${_devd_bin}) or config (${_devd_conf}) missing; cannot restart devd." >&2
+        return 1
+    fi
+
+    _old_dpid=$(_ppi_alive_pid "$_devd_pid" "devd" "$_devd_bin" || true)
+    if _ppi_under_pkg_reaper; then
+        _ppi_schedule_devd_reload "$_old_dpid"
+        return $?
+    fi
+
+    if [ -n "$_old_dpid" ]; then
+        kill -TERM "$_old_dpid" 2>/dev/null || true
+        _dw=0
+        while kill -0 "$_old_dpid" 2>/dev/null && [ "$_dw" -lt 40 ]; do
+            _ppi_sleep
+            _dw=$((_dw + 1))
+        done
+        if kill -0 "$_old_dpid" 2>/dev/null; then
+            printf '%s\n' "pfcontext: ERROR: existing devd (pid=${_old_dpid}) did not stop before restart." >&2
+            return 1
+        fi
+    elif [ -z "$_root" ] && [ "$_devd_bin" = "/sbin/devd" ] && command -v pgrep >/dev/null 2>&1; then
+        if pgrep -x devd >/dev/null 2>&1; then
+            pkill -TERM -x devd >/dev/null 2>&1 || true
+            _dw=0
+            while pgrep -x devd >/dev/null 2>&1 && [ "$_dw" -lt 40 ]; do
+                _ppi_sleep
+                _dw=$((_dw + 1))
+            done
+            if pgrep -x devd >/dev/null 2>&1; then
+                printf '%s\n' "pfcontext: ERROR: existing devd process did not stop before restart." >&2
+                return 1
+            fi
+        fi
+    fi
+
+    _attempt=0
+    while [ "$_attempt" -lt 2 ]; do
+        "$_devd_bin" -q -f "$_devd_conf" </dev/null >/dev/null 2>&1 || true
+        _pw=0
+        while [ "$_pw" -lt 25 ]; do
+            _new_dpid=$(_ppi_alive_pid "$_devd_pid" "devd" "$_devd_bin" || true)
+            if [ -n "$_new_dpid" ] && [ "$_new_dpid" != "$_old_dpid" ]; then
+                return 0
+            fi
+            _ppi_sleep
+            _pw=$((_pw + 1))
+        done
+        _attempt=$((_attempt + 1))
+    done
+
+    printf '%s\n' "pfcontext: ERROR: devd failed health verification after restart (pidfile=${_devd_pid})." >&2
+    return 1
+}
+
+# Reload running cron via SIGHUP (or start `cron -s` if stopped and outside pkg reaper) and verify alive.
+# Args: none. Returns: 0 if healthy, 1 if cron is not running after reload/start.
+_ppi_reload_cron() {
+    _cron_bin="${PFCTX_CRON_BIN:-/usr/sbin/cron}"
+    _cron_pid="${PFCTX_CRON_PID:-/var/run/cron.pid}"
+    _cron_dir="${PFCTX_CRON_DIR:-/etc/cron.d}"
+
+    if [ -d "$_cron_dir" ] && [ ! -L "$_cron_dir" ]; then
+        touch "$_cron_dir" >/dev/null 2>&1 || true
+    fi
+
+    _cpid=$(_ppi_alive_pid "$_cron_pid" "cron" "$_cron_bin" || true)
+    if [ -n "$_cpid" ]; then
+        kill -HUP "$_cpid" >/dev/null 2>&1 || true
+        _ppi_sleep
+        if _ppi_alive_pid "$_cron_pid" "cron" "$_cron_bin" >/dev/null; then
+            return 0
+        fi
+    elif [ -z "$_root" ] && [ "$_cron_bin" = "/usr/sbin/cron" ] && command -v pgrep >/dev/null 2>&1; then
+        if pgrep -x cron >/dev/null 2>&1; then
+            pkill -HUP -x cron >/dev/null 2>&1 || true
+            _ppi_sleep
+            if pgrep -x cron >/dev/null 2>&1; then
+                return 0
+            fi
+        fi
+    fi
+
+    if _ppi_under_pkg_reaper; then
+        printf '%s\n' "pfcontext: ERROR: cron is not running and cannot be started persistently inside pkg(8) process reaper; start /usr/sbin/cron -s manually." >&2
+        return 1
+    fi
+
+    if [ ! -x "$_cron_bin" ]; then
+        printf '%s\n' "pfcontext: ERROR: cron binary (${_cron_bin}) not executable and cron is not running." >&2
+        return 1
+    fi
+
+    ( cd /tmp && "$_cron_bin" -s </dev/null >/dev/null 2>&1 ) || true
+    _cw=0
+    while [ "$_cw" -lt 25 ]; do
+        if _ppi_alive_pid "$_cron_pid" "cron" "$_cron_bin" >/dev/null; then
+            return 0
+        fi
+        _ppi_sleep
+        _cw=$((_cw + 1))
+    done
+
+    printf '%s\n' "pfcontext: ERROR: cron failed health verification after reload/start (pidfile=${_cron_pid})." >&2
+    return 1
+}
+
+# Recognize complete legacy commands, never arbitrary user commands merely
+# containing a context path. Args: one cron line; returns 0 if recognized.
+_ppi_legacy_cron_line() {
+    printf '%s\n' "$1" | awk '
+        /^[[:space:]]*(#|$)/ { exit 1 }
+        {
+            if ($1 ~ /^@/) start=3; else start=7
+            if (NF < start) exit 1
+            cmd=$start
+            for (i=start+1; i<=NF; i++) cmd=cmd " " $i
+            if ($1 == "*" && $2 == "*" && $3 == "*" && $4 == "*" && $5 == "*" && $6 == "root" \
+                && cmd ~ /^\/etc\/context[.]d\/modules\/(pfctl_off|queue-runner[.]sh)$/) exit 0
+            if ($1 == "@reboot" && $2 == "root" && cmd ~ /^\/bin\/sleep 180 && \/usr\/bin\/touch \/etc\/context[.]d\/firstboot$/) exit 0
+            exit 1
+        }
+    '
+}
+
+# Safely migrate legacy /etc/cron.d/context.pkgsave (which FreeBSD cron(8) executes because it only
+# skips dotfiles). Classifies entries by content: archives purely legacy pfcontext jobs outside cron
+# dirs (/var/backups/pfcontext/), and comments only recognized legacy jobs in
+# mixed files after saving an exact backup; user-defined jobs remain untouched.
+# Args: none. Returns: 0 on success/no-op, 1 on unsafe symlink or archive failure.
+_ppi_migrate_cron_pkgsave() {
+    _mcp_cdir="${_root}/etc/cron.d"
+    _mcp_file="${_mcp_cdir}/context.pkgsave"
+    if [ ! -e "$_mcp_file" ] && [ ! -L "$_mcp_file" ]; then
+        return 0
+    fi
+    if [ -L "$_mcp_cdir" ] || [ -L "$_mcp_file" ] || [ ! -f "$_mcp_file" ]; then
+        printf '%s\n' "pfcontext: ERROR: refusing symlink or non-regular path ${_mcp_file} during cron.d migration." >&2
+        return 1
+    fi
+
+    _mcp_legacy=0
+    _mcp_user=0
+    while IFS= read -r _mcp_line || [ -n "$_mcp_line" ]; do
+        _mcp_trim=$(printf '%s' "$_mcp_line" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+        [ -n "$_mcp_trim" ] || continue
+        case "$_mcp_trim" in
+            \#*) continue ;;
+            SHELL=*|PATH=*|MAILTO=*|HOME=*|LOGNAME=*) continue ;;
+        esac
+        if _ppi_legacy_cron_line "$_mcp_line"; then
+            _mcp_legacy=$((_mcp_legacy + 1))
+        else
+            _mcp_user=$((_mcp_user + 1))
+        fi
+    done < "$_mcp_file" 2>/dev/null
+
+    if [ "$_mcp_legacy" -eq 0 ]; then
+        if [ "$_mcp_user" -gt 0 ]; then
+            printf '%s\n' "pfcontext: NOTICE: ${_mcp_file} contains only non-pfcontext cron jobs (${_mcp_user}); preserved untouched." >&2
+        fi
+        return 0
+    fi
+
+    _mcp_var="${_root}/var"
+    _mcp_bdir="${_mcp_var}/backups"
+    _mcp_adir="${_mcp_bdir}/pfcontext"
+    for _mcp_chk in "$_mcp_var" "$_mcp_bdir" "$_mcp_adir"; do
+        if [ -L "$_mcp_chk" ] || { [ -e "$_mcp_chk" ] && [ ! -d "$_mcp_chk" ]; }; then
+            printf '%s\n' "pfcontext: ERROR: refusing unsafe archive directory path ${_mcp_chk}." >&2
+            return 1
+        fi
+    done
+    if [ ! -d "$_mcp_adir" ]; then
+        ( umask 077 && mkdir -p "$_mcp_adir" ) 2>/dev/null || {
+            printf '%s\n' "pfcontext: ERROR: unable to create archive directory ${_mcp_adir}." >&2
+            return 1
+        }
+        chmod 0700 "$_mcp_adir" 2>/dev/null || true
+    fi
+
+    _mcp_ts=$(date '+%Y%m%d-%H%M%S' 2>/dev/null || echo "0")
+    _mcp_dst="${_mcp_adir}/context.pkgsave.${_mcp_ts}.$$"
+    _mcp_seq=0
+    while [ -e "$_mcp_dst" ] || [ -L "$_mcp_dst" ]; do
+        _mcp_seq=$((_mcp_seq + 1))
+        _mcp_dst="${_mcp_adir}/context.pkgsave.${_mcp_ts}.$$.${_mcp_seq}"
+    done
+
+    if [ "$_mcp_user" -gt 0 ]; then
+        # Stage outside the cron namespace and retain the original byte-for-byte.
+        if ! cp "$_mcp_file" "$_mcp_dst" 2>/dev/null || ! cmp -s "$_mcp_file" "$_mcp_dst" || ! chmod 0600 "$_mcp_dst" 2>/dev/null; then
+            rm -f "$_mcp_dst" 2>/dev/null || true
+            printf '%s\n' "pfcontext: ERROR: failed backing up mixed ${_mcp_file} to ${_mcp_dst}." >&2
+            return 1
+        fi
+        _mcp_tmp=$(umask 077 && mktemp "${_mcp_cdir}/.context.pkgsave.XXXXXX" 2>/dev/null) || return 1
+        if ! cp -p "$_mcp_file" "$_mcp_tmp" 2>/dev/null; then
+            rm -f "$_mcp_tmp" 2>/dev/null || true; return 1
+        fi
+        if ! { while IFS= read -r _mcp_line || [ -n "$_mcp_line" ]; do
+            if _ppi_legacy_cron_line "$_mcp_line"; then
+                printf '# pfcontext disabled legacy: %s\n' "$_mcp_line"
+            else
+                printf '%s\n' "$_mcp_line"
+            fi
+        done < "$_mcp_file" > "$_mcp_tmp"; } || ! cmp -s "$_mcp_file" "$_mcp_dst" \
+            || [ -L "$_mcp_file" ] || ! mv -f "$_mcp_tmp" "$_mcp_file" 2>/dev/null; then
+            rm -f "$_mcp_tmp" 2>/dev/null || true
+            printf '%s\n' "pfcontext: ERROR: could not safely update mixed ${_mcp_file}; backup ${_mcp_dst}." >&2
+            return 1
+        fi
+        touch "$_mcp_cdir" >/dev/null 2>&1 || true
+        printf '%s\n' "pfcontext: WARNING: ${_mcp_file} contains both legacy pfcontext jobs (${_mcp_legacy}) and custom user jobs (${_mcp_user}); legacy jobs disabled, original saved to ${_mcp_dst}." >&2
+        return 0
+    fi
+
+    # Purely legacy pfcontext pkgsave: archive outside /etc/cron.d so cron(8) stops executing it.
+    if mv "$_mcp_file" "$_mcp_dst" 2>/dev/null; then
+        chmod 0600 "$_mcp_dst" 2>/dev/null || true
+    else
+        if cp "$_mcp_file" "$_mcp_dst" 2>/dev/null && [ -s "$_mcp_dst" ] && chmod 0600 "$_mcp_dst" 2>/dev/null; then
+            rm -f "$_mcp_file" 2>/dev/null || {
+                printf '%s\n' "pfcontext: ERROR: archived ${_mcp_file} to ${_mcp_dst} but could not remove source." >&2
+                return 1
+            }
+        else
+            rm -f "$_mcp_dst" 2>/dev/null || true
+            printf '%s\n' "pfcontext: ERROR: failed archiving legacy ${_mcp_file} to ${_mcp_dst}." >&2
+            return 1
+        fi
+    fi
+    touch "$_mcp_cdir" >/dev/null 2>&1 || true
+    printf '%s\n' "pfcontext: NOTICE: archived legacy ${_mcp_file} (${_mcp_legacy} pfcontext job(s)) outside cron.d to ${_mcp_dst}." >&2
+    return 0
+}
+
+# Sync packaged newsyslog template into /var/etc/newsyslog.conf.d/pfcontext.conf when /var/etc
+# exists (pfSense CE 2.8.x and 2.9.x regenerate /etc/newsyslog.conf to include only /var/etc/newsyslog.conf.d/*).
+# Args: none. Returns: 0 on success or when /var/etc is absent, 1 on symlink/write error.
+_ppi_sync_newsyslog() {
+    _psn_var_etc="${_root}/var/etc"
+    _psn_src="${_root}/usr/local/etc/newsyslog.conf.d/pfcontext.conf"
+    if [ -L "$_psn_var_etc" ]; then
+        printf '%s\n' "pfcontext: ERROR: refusing symlink ${_psn_var_etc} during newsyslog sync." >&2
+        return 1
+    fi
+    [ -d "$_psn_var_etc" ] || return 0
+    [ -f "$_psn_src" ] && [ ! -L "$_psn_src" ] && [ -r "$_psn_src" ] || return 0
+
+    _psn_dir="${_psn_var_etc}/newsyslog.conf.d"
+    if [ -L "$_psn_dir" ] || { [ -e "$_psn_dir" ] && [ ! -d "$_psn_dir" ]; }; then
+        printf '%s\n' "pfcontext: ERROR: invalid newsyslog include path ${_psn_dir}." >&2
+        return 1
+    fi
+    if [ ! -d "$_psn_dir" ]; then
+        mkdir -p "$_psn_dir" 2>/dev/null && chmod 0755 "$_psn_dir" 2>/dev/null || {
+            printf '%s\n' "pfcontext: ERROR: unable to create ${_psn_dir}." >&2
+            return 1
+        }
+    fi
+    _psn_dst="${_psn_dir}/pfcontext.conf"
+    if [ -L "$_psn_dst" ] || [ -d "$_psn_dst" ]; then
+        printf '%s\n' "pfcontext: ERROR: refusing symlink or directory ${_psn_dst}." >&2
+        return 1
+    fi
+    _psn_tmp=$(umask 022 && mktemp "${_psn_dir}/.pfcontext.conf.XXXXXX" 2>/dev/null || printf '%s' "${_psn_dst}.tmp.$$")
+    if [ -L "$_psn_tmp" ] || ! cp "$_psn_src" "$_psn_tmp" 2>/dev/null || ! chmod 0644 "$_psn_tmp" 2>/dev/null || ! mv -f "$_psn_tmp" "$_psn_dst" 2>/dev/null; then
+        [ -L "$_psn_tmp" ] || rm -f "$_psn_tmp" 2>/dev/null || true
+        printf '%s\n' "pfcontext: ERROR: failed syncing ${_psn_dst}." >&2
+        return 1
+    fi
+    return 0
+}
+
+_daemon_err=0
+_ppi_sync_newsyslog || _daemon_err=1
+_ppi_migrate_cron_pkgsave || _daemon_err=1
+if { [ -z "$_root" ] || [ "${PFCTX_PKG_TEST_DAEMONS:-0}" = "1" ]; } && [ "${PFCTX_PKG_NO_SERVICE_RELOAD:-0}" != "1" ]; then
+    _ppi_restart_devd || _daemon_err=1
+    _ppi_reload_cron || _daemon_err=1
+fi
+
+if [ "$_daemon_err" -ne 0 ]; then
+    exit 1
+fi
+
+if [ "${PKG_UPGRADE:-}" = "true" ]; then
+    echo "pfcontext: upgrade complete. config.xml, locks, logs, backups, SSH keys, and /etc/rc.initial were left untouched."
+else
+    echo "pfcontext: installation complete via /usr/local/etc/rc.d/pfcontext.sh. config.xml, locks, logs, backups, SSH keys, and /etc/rc.initial were left untouched."
+fi
+
+exit 0

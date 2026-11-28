@@ -1,0 +1,10 @@
+#
+# shellcheck shell=sh disable=SC2148,SC2211,SC2035
+SHELL=/bin/sh
+PATH=/etc:/bin:/sbin:/usr/bin:/usr/sbin
+
+# See crontab(5) for field format.
+# Boot initialization is handled by /usr/local/etc/rc.d/pfcontext.sh and
+# firstboot persistence is handled atomically inside ContextOnly.
+*	*	*	*	*	root	/etc/context.d/modules/pfctl_off
+*	*	*	*	*	root	/etc/context.d/modules/queue-runner.sh

@@ -1,0 +1,160 @@
+/*
+ * changepassword
+ *
+ * part of pfSense (https://www.pfsense.org)
+ * Copyright (c) 2016 Electric Sheep Fencing
+ * Copyright (c) 2016-2025 Rubicon Communications, LLC (Netgate)
+ * All rights reserved.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+require_once("config.inc");
+require_once("auth.inc");
+require_once("functions.inc");
+
+global $g, $argv, $userindex;
+$userindex = index_users();
+
+$args = array_slice($argv, 3);
+
+if (empty($args[0]) || trim($args[0]) === '') {
+	echo gettext("Username argument is required.") . "\n";
+	exit(1);
+}
+if (count($args) > 1) {
+	echo gettext("Passing password via command-line arguments is not supported; use stdin.") . "\n";
+	exit(1);
+}
+$username = trim($args[0]);
+
+$fp = fopen('php://stdin', 'r');
+if ($fp === false) {
+	echo gettext("Failed to open stdin.") . "\n";
+	exit(1);
+}
+if (function_exists('stream_isatty') && @stream_isatty($fp)) {
+	echo gettext("Interactive stdin is not supported; pipe password via stdin.") . "\n";
+	fclose($fp);
+	exit(1);
+}
+
+$timeout_env = getenv('PFCTX_STDIN_TIMEOUT');
+$timeout_sec = ($timeout_env !== false && is_numeric($timeout_env) && (float)$timeout_env >= 0) ? (float)$timeout_env : 5.0;
+stream_set_blocking($fp, false);
+
+$deadline = microtime(true) + $timeout_sec;
+$max_len = 72;
+$password = '';
+$eof_reached = false;
+
+while (true) {
+	$remaining = $deadline - microtime(true);
+	if ($remaining <= 0) {
+		break;
+	}
+	$read = [$fp];
+	$write = null;
+	$except = null;
+	$sec = (int)floor($remaining);
+	$usec = (int)(($remaining - $sec) * 1000000);
+	$ready = @stream_select($read, $write, $except, $sec, $usec);
+	if ($ready === false) {
+		echo gettext("Failed waiting for password on stdin.") . "\n";
+		fclose($fp);
+		exit(1);
+	}
+	if ($ready === 0) {
+		break;
+	}
+	$chunk = fread($fp, $max_len + 1 - strlen($password));
+	if ($chunk === false) {
+		echo gettext("Failed reading password from stdin.") . "\n";
+		fclose($fp);
+		exit(1);
+	}
+	if ($chunk === '') {
+		if (feof($fp)) {
+			$eof_reached = true;
+			break;
+		}
+		continue;
+	}
+	$password .= $chunk;
+	if (strlen($password) > $max_len) {
+		echo gettext("Password exceeds maximum bcrypt length of 72 bytes.") . "\n";
+		fclose($fp);
+		exit(1);
+	}
+	if (feof($fp)) {
+		$eof_reached = true;
+		break;
+	}
+}
+
+fclose($fp);
+if (!$eof_reached) {
+	echo gettext("Timed out waiting for complete password on stdin.") . "\n";
+	exit(1);
+}
+if ($password === '') {
+	echo gettext("Password must not be empty.") . "\n";
+	exit(1);
+}
+$confpassword = $password;
+
+// If the user does not exist, bail
+$user_item_config = getUserEntry($username);
+$user = &$user_item_config['item'];
+if ($user == NULL) {
+	printf(gettext("User '%s' does not exist.\n"), $username);
+	exit(1);
+} else {
+	printf(gettext("Changing password for '%s'.\n"), $username);
+}
+
+// Do not automatically re-enable disabled accounts or clear expiration in non-interactive mode
+if (is_account_disabled($username)) {
+	echo gettext("Warning: account is disabled; leaving disabled status unchanged.") . "\n";
+}
+if (is_account_expired($username)) {
+	echo gettext("Warning: account is expired; leaving expiration date unchanged.") . "\n";
+}
+
+// Compare password and confirm
+if ($password === $confpassword) {
+	// Reset password
+	$set_pw_res = local_user_set_password($user_item_config, $password);
+	if ($set_pw_res === false) {
+		echo gettext("Failed to hash user password.") . "\n";
+		exit(1);
+	}
+	if (isset($user['bcrypt-hash']) && $user['bcrypt-hash'] !== '' && !password_verify($password, $user['bcrypt-hash'])) {
+		echo gettext("Updated password hash failed verification.") . "\n";
+		exit(1);
+	}
+	$set_user_res = local_user_set($user);
+	if ($set_user_res === false) {
+		echo gettext("Failed to apply user account changes.") . "\n";
+		exit(1);
+	}
+	$write_res = write_config(sprintf(gettext("password changed for user '%s' from console."), $username));
+	if ($write_res === false || (is_int($write_res) && $write_res < 0)) {
+		echo gettext("Failed to write configuration.") . "\n";
+		exit(1);
+	}
+	exit(0);
+} else {
+	echo gettext("New and Confirm passwords did not match.") . "\n";
+	exit(1);
+}
