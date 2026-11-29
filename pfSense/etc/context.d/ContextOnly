@@ -38,7 +38,7 @@
 #   /mnt/context; modifies live interfaces, default route, hostname, DNS,
 #   admin password, firewall state, and restarts pfSense services on valid updates.
 # FreeBSD / pfSense specifics:
-#   Uses FreeBSD /bin/sh, cd9660 mount, sed -i '', lockf -k -t via lock.sh,
+#   Uses FreeBSD /bin/sh, cd9660 mount, lockf -k -t via lock.sh,
 #   and pfSense pfSsh.php playback ChangePassTool / restartallwan.
 # =============================================================================
 #set -eu
@@ -908,7 +908,7 @@ fi
 _ctx_alloc_opt() {
     _cao_cand="opt${next_opt}"
     while :; do
-        case " $used_networks " in
+        case " $used_networks $_ctx_reserved_opts " in
             *" $_cao_cand "*)
                 next_opt=$((next_opt + 1))
                 _cao_cand="opt${next_opt}"
@@ -924,8 +924,18 @@ _ctx_alloc_opt() {
     next_opt=$((next_opt + 1))
 }
 
+# Accept only opt1..opt9999: the value becomes an XML element name, an XPath step and
+# an arithmetic operand (leading zeros are octal there).
+# Args: $1 - lowercased TYPE value. Returns: 0 if it is a valid OPT role, 1 otherwise.
+_ctx_is_opt_role() {
+    case "$1" in
+        opt[1-9]|opt[1-9][0-9]|opt[1-9][0-9][0-9]|opt[1-9][0-9][0-9][0-9]) return 0 ;;
+    esac
+    return 1
+}
+
 # Ensure child element <$3> under parent XPath <$2> in XML file $1 equals value $4.
-# Sets _cxs_changed=1 when XML is modified; skips xml ed when already matching.
+# Skips xml ed when already matching.
 # Args: $1 - XML file path, $2 - parent XPath, $3 - child tag name, $4 - desired value.
 # Returns: 0 on success, 1 on XML error.
 _ctx_xml_set_child() {
@@ -939,15 +949,12 @@ _ctx_xml_set_child() {
         _cxs_cur=$(xml sel -t -v "$_cxs_xpath" "$_cxs_file" 2>/dev/null) || return 1
         [ "$_cxs_cur" = "$_cxs_val" ] && return 0
         xml ed -L -u "$_cxs_xpath" -v "$_cxs_val" "$_cxs_file" >/dev/null 2>&1 || return 1
-        _cxs_changed=1
         return 0
     elif [ "$_cxs_cnt" -eq 0 ]; then
         xml ed -L -s "$_cxs_parent" -t elem -n "$_cxs_tag" -v "$_cxs_val" "$_cxs_file" >/dev/null 2>&1 || return 1
-        _cxs_changed=1
         return 0
     else
         xml ed -L -d "$_cxs_xpath" -s "$_cxs_parent" -t elem -n "$_cxs_tag" -v "$_cxs_val" "$_cxs_file" >/dev/null 2>&1 || return 1
-        _cxs_changed=1
         return 0
     fi
 }
@@ -1047,6 +1054,14 @@ if [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ];
                     pfctx_log "ERROR" "ContextOnly" "ERROR" "$_ctx_xr_rc" "Failed reading interface roles from $backup_xml_file"
                 else
                     _xml_roles=$(printf '%s\n' "$_xml_roles_raw" | awk 'NF && !seen[$0]++')
+                    # pfSense cannot parse a repeated role element, and picking the copy to keep
+                    # would be guesswork: refuse before any runtime or XML change.
+                    _ctx_dup_role=$(printf '%s\n' "$_xml_roles_raw" | awk 'NF && seen[$0]++ {print; exit}')
+                    if [ -n "$_ctx_dup_role" ]; then
+                        XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
+                        pfctx_set_error_class "PERMANENT" "duplicate_interface_role"
+                        pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Duplicate interface role '$_ctx_dup_role' in $backup_xml_file; refusing to modify network assignments"
+                    fi
                 fi
             fi
         fi
@@ -1060,7 +1075,8 @@ if [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ];
             _xr_if=$(xml sel -t -v "//interfaces/${_xr}/if" "$backup_xml_file" 2>/dev/null | head -n 1 || true)
             _xr_mac=$(xml sel -t -v "//interfaces/${_xr}/spoofmac" "$backup_xml_file" 2>/dev/null | head -n 1 | tr -d "\"'[:space:]" | tr '[:upper:]' '[:lower:]' || true)
             _xr_managed=0
-            if [ -n "$_xr_mac" ]; then
+            # A VLAN or bridge may carry the parent's MAC: a spoofmac match never claims it.
+            if [ -n "$_xr_mac" ] && ! pfctx_net_is_virtual_iface "$_xr_if"; then
                 case " $_ctx_all_macs " in
                     *" $_xr_mac "*) _xr_managed=1 ;;
                 esac
@@ -1123,15 +1139,22 @@ if [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ];
             esac
         done
 
-        # Pre-scan explicit wan/lan TYPE requests so omitted-TYPE preservation never shadows an explicit assignment.
+        # Pre-scan explicit TYPE requests so neither omitted-TYPE preservation (wan/lan) nor
+        # automatic OPT allocation (optN) shadows an explicit assignment.
         _ctx_explicit_wan=0
         _ctx_explicit_lan=0
+        _ctx_reserved_opts=""
         while IFS='|' read -r _ps_if _ps_mac _ps_idx; do
             [ -n "${_ps_if:-}" ] || continue
             _ps_t=$(get_ctx_var "$_ps_idx" "TYPE" | tr -d "\"'[:space:]" | tr '[:upper:]' '[:lower:]')
             case "$_ps_t" in
                 wan) _ctx_explicit_wan=1 ;;
                 lan) _ctx_explicit_lan=1 ;;
+                *)
+                    if _ctx_is_opt_role "$_ps_t"; then
+                        _ctx_reserved_opts="${_ctx_reserved_opts}${_ctx_reserved_opts:+ }${_ps_t}"
+                    fi
+                    ;;
             esac
         done <<EOF
 $_matched_pairs
@@ -1170,26 +1193,19 @@ EOF
                             _ctx_alloc_opt
                         fi
                         ;;
-                    opt[0-9]*)
-                        candidate="$lower_type"
-                        if printf '%s\n' "$used_networks" | tr ' ' '\n' | grep -qx "$candidate"; then
+                    *)
+                        if ! _ctx_is_opt_role "$lower_type"; then
+                            pfctx_log "WARN" "ContextOnly" "OK" 0 "Unrecognized TYPE '$iface_type' for $iface (MAC=$sys_mac) — assigning OPT"
+                            _ctx_alloc_opt
+                        elif printf '%s\n' "$used_networks" | tr ' ' '\n' | grep -qx "$lower_type"; then
                             _ctx_alloc_opt
                         else
-                            network="$candidate"
+                            network="$lower_type"
                             desc=$(printf '%s' "$network" | tr '[:lower:]' '[:upper:]')
                             used_networks="${used_networks}${used_networks:+ }${network}"
-                            opt_index=$(printf '%s' "$candidate" | sed 's/^opt//')
-                            case "$opt_index" in
-                                ''|*[!0-9]*) ;;
-                                *)
-                                    opt_index=$((opt_index + 1))
-                                    [ "$opt_index" -gt "$next_opt" ] && next_opt="$opt_index"
-                                    ;;
-                            esac
+                            opt_index=$((${network#opt} + 1))
+                            [ "$opt_index" -gt "$next_opt" ] && next_opt="$opt_index"
                         fi
-                        ;;
-                    *)
-                        _ctx_alloc_opt
                         ;;
                 esac
             else
@@ -1284,19 +1300,12 @@ EOF
                         pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Failed removing stale managed interface $_mr from $backup_xml_file"
                         break
                     fi
-                else
-                    _mr_cnt=$(pfctx_xml_count "//interfaces/${_mr}" "$backup_xml_file" || echo "0")
-                    if [ "$_mr_cnt" -gt 1 ]; then
-                        if ! xml ed -L -d "//interfaces/${_mr}" "$backup_xml_file" >/dev/null 2>&1; then
-                            XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
-                            pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Failed deduplicating interface $_mr in $backup_xml_file"
-                            break
-                        fi
-                    fi
                 fi
             done
         fi
 
+        # <enable> is a presence flag and is written empty on the target node only: config.xml
+        # holds unrelated <enable>/<descr> values that must never be rewritten document-wide.
         if [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ]; then
             while IFS='|' read -r _pl_net _pl_if _pl_mac _pl_ip _pl_mask _pl_prefix _pl_desc _pl_gw; do
                 [ -n "${_pl_net:-}" ] || continue
@@ -1338,7 +1347,6 @@ EOF
                         && [ "$_cur_en_cnt" -eq 1 ]; then
                         continue
                     fi
-                    _cxs_changed=0
                     if ! _ctx_xml_set_child "$backup_xml_file" "//interfaces/${_pl_net}" "descr" "$_pl_desc" \
                         || ! _ctx_xml_set_child "$backup_xml_file" "//interfaces/${_pl_net}" "ipaddr" "$_pl_ip" \
                         || ! _ctx_xml_set_child "$backup_xml_file" "//interfaces/${_pl_net}" "if" "$_pl_if" \
@@ -1349,31 +1357,23 @@ EOF
                         break
                     fi
                     if [ "$_cur_en_cnt" -eq 0 ]; then
-                        if ! xml ed -L -s "//interfaces/${_pl_net}" -t elem -n "enable" -v "YES" "$backup_xml_file" >/dev/null 2>&1; then
+                        if ! xml ed -L -s "//interfaces/${_pl_net}" -t elem -n "enable" -v "" "$backup_xml_file" >/dev/null 2>&1; then
                             XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
                             pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Failed adding <enable> to $_pl_net in $backup_xml_file"
                             break
                         fi
-                        _cxs_changed=1
                     elif [ "$_cur_en_cnt" -gt 1 ]; then
-                        if ! xml ed -L -d "//interfaces/${_pl_net}/enable" -s "//interfaces/${_pl_net}" -t elem -n "enable" -v "YES" "$backup_xml_file" >/dev/null 2>&1; then
+                        if ! xml ed -L -d "//interfaces/${_pl_net}/enable" -s "//interfaces/${_pl_net}" -t elem -n "enable" -v "" "$backup_xml_file" >/dev/null 2>&1; then
                             XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
                             pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Failed deduplicating <enable> in $_pl_net"
                             break
                         fi
-                        _cxs_changed=1
-                    fi
-                    if [ "$_cxs_changed" -eq 1 ]; then
-                        sed -i '' \
-                            -e "s|<descr>${_pl_desc}</descr>|<descr><![CDATA[${_pl_desc}]]></descr>|g" \
-                            -e 's|<enable>YES</enable>|<enable></enable>|g' \
-                            "$backup_xml_file" 2>/dev/null || true
                     fi
                 elif [ "$_ex_cnt" = "0" ]; then
                     if ! xml ed -L \
                         -s "//interfaces" -t elem -n "$_pl_net" -v "" \
                         -s "//interfaces/$_pl_net" -t elem -n "descr" -v "$_pl_desc" \
-                        -s "//interfaces/$_pl_net" -t elem -n "enable" -v "YES" \
+                        -s "//interfaces/$_pl_net" -t elem -n "enable" -v "" \
                         -s "//interfaces/$_pl_net" -t elem -n "ipaddr" -v "$_pl_ip" \
                         -s "//interfaces/$_pl_net" -t elem -n "if" -v "$_pl_if" \
                         -s "//interfaces/$_pl_net" -t elem -n "spoofmac" -v "$_pl_mac" \
@@ -1383,10 +1383,6 @@ EOF
                         pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Failed writing interface $_pl_net ($_pl_if) into $backup_xml_file"
                         break
                     fi
-                    sed -i '' \
-                        -e "s|<descr>${_pl_desc}</descr>|<descr><![CDATA[${_pl_desc}]]></descr>|g" \
-                        -e 's|<enable>YES</enable>|<enable></enable>|g' \
-                        "$backup_xml_file" 2>/dev/null || true
                 else
                     XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
                     pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Unexpected XML interface count ($_ex_cnt) for $_pl_net"

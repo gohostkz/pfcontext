@@ -1535,6 +1535,244 @@ t28() {
         && [ "$(count_lines "$CHANGEPASS_COUNT_FILE")" -ge 1 ]
 }
 
+# ---------------------------------------------------------------- 29
+# CODE-1/A1: interface sync (create, add and deduplicate <enable>) edits only managed
+# interfaces; foreign <enable>YES</enable> and equal <descr> values stay as they were.
+t29() {
+    setup_sandbox t29
+    add_iface vtnet0 "02:00:00:00:00:11" UP "" "10.0.0.10" "255.255.255.0"
+    add_iface vtnet1 "02:00:00:00:00:22" UP "" "10.0.1.10" "255.255.255.0"
+    add_iface vtnet2 "02:00:00:00:00:33" UP "" "10.0.2.10" "255.255.255.0"
+    cat > "$xml_file" <<'EOF'
+<?xml version="1.0"?>
+<pfsense>
+  <system>
+    <hostname>pfsense-test</hostname>
+    <domain>localdomain</domain>
+  </system>
+  <interfaces>
+    <lan>
+      <descr><![CDATA[LAN]]></descr>
+      <if>vtnet1</if>
+      <spoofmac>02:00:00:00:00:22</spoofmac>
+      <ipaddr>10.0.1.10</ipaddr>
+      <subnet>24</subnet>
+    </lan>
+    <opt1>
+      <descr><![CDATA[OPT1]]></descr>
+      <enable></enable>
+      <enable></enable>
+      <if>vtnet2</if>
+      <spoofmac>02:00:00:00:00:33</spoofmac>
+      <ipaddr>10.0.2.10</ipaddr>
+      <subnet>24</subnet>
+    </opt1>
+  </interfaces>
+  <nat>
+    <rule><enable>YES</enable><descr>WAN</descr></rule>
+    <rule><enable>YES</enable><descr>LAN</descr></rule>
+    <rule><enable>YES</enable><descr>OPT1</descr></rule>
+  </nat>
+</pfsense>
+EOF
+    cat > "$d/mnt/context.sh" <<'EOF'
+ETH0_MAC="02:00:00:00:00:11"
+ETH0_IP="198.51.100.5"
+ETH0_MASK="255.255.255.0"
+ETH0_TYPE="wan"
+ETH1_MAC="02:00:00:00:00:22"
+ETH1_IP="192.168.99.5"
+ETH1_MASK="255.255.255.0"
+ETH1_TYPE="lan"
+ETH2_MAC="02:00:00:00:00:33"
+ETH2_IP="172.16.5.5"
+ETH2_MASK="255.255.255.0"
+ETH2_TYPE="opt1"
+EOF
+    run_sandbox || return 1
+    for _t29_n in WAN LAN OPT1; do
+        [ "$(xcount "//nat/rule[enable='YES' and descr='${_t29_n}']" "$xml_file")" -eq 1 ] || return 1
+    done
+    # XPath cannot see a CDATA wrapper, so the foreign section is also checked as text.
+    ! sed -n '/<nat>/,/<\/nat>/p' "$xml_file" | grep -q 'CDATA' || return 1
+    for _t29_r in wan:WAN lan:LAN opt1:OPT1; do
+        _t29_x="//interfaces/${_t29_r%%:*}"
+        [ "$(xcount "$_t29_x/enable" "$xml_file")" -eq 1 ] || return 1
+        [ "$(xcount "$_t29_x/enable[. = '']" "$xml_file")" -eq 1 ] || return 1
+        [ "$(xsel "$_t29_x/descr" "$xml_file")" = "${_t29_r#*:}" ] || return 1
+    done
+    xml_md5=$(file_md5 "$xml_file")
+    reset_counters
+    run_sandbox || return 1
+    [ "$(count_lines "$MV_COUNT_FILE")" -eq 0 ] \
+        && [ "$(file_md5 "$xml_file")" = "$xml_md5" ]
+}
+
+# ---------------------------------------------------------------- 30
+# CODE-3/A3: an explicit optN request is reserved; an earlier NIC without TYPE cannot take it.
+t30() {
+    setup_sandbox t30
+    add_iface vtnet0 "02:00:00:00:00:11" UP "" "10.0.0.10" "255.255.255.0"
+    add_iface vtnet1 "02:00:00:00:00:22" UP "" "10.0.1.10" "255.255.255.0"
+    cat > "$d/mnt/context.sh" <<'EOF'
+ETH0_MAC="02:00:00:00:00:11"
+ETH0_IP="198.51.100.5"
+ETH0_MASK="255.255.255.0"
+ETH1_MAC="02:00:00:00:00:22"
+ETH1_IP="192.168.99.5"
+ETH1_MASK="255.255.255.0"
+ETH1_TYPE="opt1"
+EOF
+    run_sandbox || return 1
+    [ "$(xcount '//interfaces/*' "$xml_file")" -eq 2 ] \
+        && [ "$(xsel '//interfaces/opt1/if' "$xml_file")" = "vtnet1" ] \
+        && [ "$(xsel '//interfaces/opt2/if' "$xml_file")" = "vtnet0" ]
+}
+
+# ---------------------------------------------------------------- 31
+# CODE-2/A2: unrecognized TYPE (leading zero, suffix, opt0) is warned about and gets a free
+# OPT role; it never reaches XPath, an element name or shell arithmetic.
+t31() {
+    setup_sandbox t31
+    add_iface vtnet0 "02:00:00:00:00:11" UP "" "10.0.0.10" "255.255.255.0"
+    add_iface vtnet1 "02:00:00:00:00:22" UP "" "10.0.1.10" "255.255.255.0"
+    add_iface vtnet2 "02:00:00:00:00:33" UP "" "10.0.2.10" "255.255.255.0"
+    add_iface vtnet3 "02:00:00:00:00:44" UP "" "10.0.3.10" "255.255.255.0"
+    add_iface vtnet4 "02:00:00:00:00:55" UP "" "10.0.4.10" "255.255.255.0"
+    cat > "$d/mnt/context.sh" <<'EOF'
+ETH0_MAC="02:00:00:00:00:11"
+ETH0_IP="198.51.100.5"
+ETH0_MASK="255.255.255.0"
+ETH0_TYPE="opt08"
+ETH1_MAC="02:00:00:00:00:22"
+ETH1_IP="192.168.99.5"
+ETH1_MASK="255.255.255.0"
+ETH1_TYPE="opt1x/y"
+ETH2_MAC="02:00:00:00:00:33"
+ETH2_IP="172.16.5.5"
+ETH2_MASK="255.255.255.0"
+ETH2_TYPE="opt0"
+ETH3_MAC="02:00:00:00:00:44"
+ETH3_IP="172.16.6.5"
+ETH3_MASK="255.255.255.0"
+ETH3_TYPE="OPT2"
+ETH4_MAC="02:00:00:00:00:55"
+ETH4_IP="172.16.7.5"
+ETH4_MASK="255.255.255.0"
+ETH4_TYPE="opt99999999999999999999"
+EOF
+    run_sandbox || return 1
+    [ "$(xcount '//interfaces/*' "$xml_file")" -eq 5 ] || return 1
+    for _t31_p in opt1:vtnet0 opt2:vtnet3 opt3:vtnet1 opt4:vtnet2 opt5:vtnet4; do
+        [ "$(xsel "//interfaces/${_t31_p%%:*}/if" "$xml_file")" = "${_t31_p#*:}" ] || return 1
+    done
+    [ "$(grep -c 'Unrecognized TYPE' "$LOG")" -eq 4 ] || return 1
+    xml_md5=$(file_md5 "$xml_file")
+    reset_counters
+    run_sandbox || return 1
+    [ "$(count_lines "$MV_COUNT_FILE")" -eq 0 ] \
+        && [ "$(file_md5 "$xml_file")" = "$xml_md5" ]
+}
+
+# ---------------------------------------------------------------- 32
+# CODE-4/A4: assignments on virtual interfaces are third-party even when their spoofmac
+# equals a context MAC.
+t32() {
+    setup_sandbox t32
+    add_iface vtnet0 "02:00:00:00:00:11" UP "" "10.0.0.10" "255.255.255.0"
+    add_iface "vtnet0.100" "02:00:00:00:00:11" UP "VLAN100" "172.16.100.1" "255.255.255.0"
+    add_iface bridge0 "02:00:00:00:00:11" UP "BR0" "172.16.200.1" "255.255.255.0"
+    cat > "$xml_file" <<'EOF'
+<?xml version="1.0"?>
+<pfsense>
+  <system>
+    <hostname>pfsense-test</hostname>
+    <domain>localdomain</domain>
+  </system>
+  <interfaces>
+    <opt1>
+      <descr>VLAN100</descr>
+      <enable></enable>
+      <if>vtnet0.100</if>
+      <spoofmac>02:00:00:00:00:11</spoofmac>
+      <ipaddr>172.16.100.1</ipaddr>
+      <subnet>24</subnet>
+    </opt1>
+    <opt2>
+      <descr>BR0</descr>
+      <enable></enable>
+      <if>bridge0</if>
+      <spoofmac>02:00:00:00:00:11</spoofmac>
+      <ipaddr>172.16.200.1</ipaddr>
+      <subnet>24</subnet>
+    </opt2>
+  </interfaces>
+</pfsense>
+EOF
+    cat > "$d/mnt/context.sh" <<'EOF'
+ETH0_MAC="02:00:00:00:00:11"
+ETH0_IP="198.51.100.5"
+ETH0_MASK="255.255.255.0"
+ETH0_TYPE="wan"
+EOF
+    run_sandbox || return 1
+    [ "$(xcount '//interfaces/*' "$xml_file")" -eq 3 ] \
+        && [ "$(xsel '//interfaces/wan/if' "$xml_file")" = "vtnet0" ] \
+        && [ "$(xsel '//interfaces/opt1/if' "$xml_file")" = "vtnet0.100" ] \
+        && [ "$(xsel '//interfaces/opt1/ipaddr' "$xml_file")" = "172.16.100.1" ] \
+        && [ "$(xsel '//interfaces/opt2/if' "$xml_file")" = "bridge0" ] \
+        && [ "$(xsel '//interfaces/opt2/ipaddr' "$xml_file")" = "172.16.200.1" ]
+}
+
+# ---------------------------------------------------------------- 33
+# CODE-5/A5: a duplicated role element rejects the run before any change; no copy is deleted.
+t33() {
+    setup_sandbox t33
+    add_iface vtnet0 "02:00:00:00:00:11" UP "" "10.0.0.10" "255.255.255.0"
+    add_iface vtnet1 "02:00:00:00:00:22" UP "" "10.0.1.10" "255.255.255.0"
+    cat > "$xml_file" <<'EOF'
+<?xml version="1.0"?>
+<pfsense>
+  <system>
+    <hostname>pfsense-test</hostname>
+    <domain>localdomain</domain>
+  </system>
+  <interfaces>
+    <lan>
+      <descr>LAN</descr>
+      <enable></enable>
+      <if>vtnet1</if>
+      <spoofmac>02:00:00:00:00:22</spoofmac>
+      <ipaddr>10.0.1.10</ipaddr>
+      <subnet>24</subnet>
+    </lan>
+    <lan>
+      <descr>LAN</descr>
+      <enable></enable>
+      <if>vtnet1</if>
+      <spoofmac>02:00:00:00:00:22</spoofmac>
+      <ipaddr>10.0.1.10</ipaddr>
+      <subnet>24</subnet>
+    </lan>
+  </interfaces>
+</pfsense>
+EOF
+    cat > "$d/mnt/context.sh" <<'EOF'
+ETH0_MAC="02:00:00:00:00:11"
+ETH0_IP="198.51.100.5"
+ETH0_MASK="255.255.255.0"
+ETH0_TYPE="wan"
+ETH1_MAC="02:00:00:00:00:22"
+ETH1_TYPE="lan"
+EOF
+    xml_md5=$(file_md5 "$xml_file")
+    if run_sandbox; then return 1; fi
+    [ "$(file_md5 "$xml_file")" = "$xml_md5" ] \
+        && [ "$(count_lines "$IFACE_LOG")" -eq 0 ] \
+        && [ "$(count_lines "$MV_COUNT_FILE")" -eq 0 ] \
+        && grep -q "Duplicate interface role 'lan'" "$LOG"
+}
+
 run_case() {
     num="$1"; title="$2"; fn="$3"
     if ( "$fn" ) > "$TMPDIR_ROOT/case_$num.out" 2>&1; then
@@ -1573,6 +1811,11 @@ run_case 25 "D-07: SIGKILL после SSH XML commit сохраняет cache in
 run_case 26 "D-07: cron completes an interrupted SSH authorized_keys write" t26
 run_case 27 "D-07: восстановление SSH сохраняет более новое удаление ключа" t27
 run_case 28 "ND-02: два ключа переживают смену пароля и повторный запуск после перезагрузки" t28
+run_case 29 "A1: синхронизация интерфейсов не меняет чужие <enable>/<descr>" t29
+run_case 30 "A3: явный optN зарезервирован от интерфейса без TYPE" t30
+run_case 31 "A2: нераспознанный TYPE даёт предупреждение и свободный optN" t31
+run_case 32 "A4: назначения на виртуальных интерфейсах не удаляются по spoofmac" t32
+run_case 33 "A5: дубль роли отклоняет запуск до изменений" t33
 
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]

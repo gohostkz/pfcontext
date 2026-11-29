@@ -2,6 +2,20 @@
 
 Short history of pfcontext. Versions 0.4.02–0.4.26 were experimental development builds without customer installations; upgrade compatibility is guaranteed only starting from the first published stable release. "Not tested" means no run on a real pfSense system.
 
+## [0.4.32] - 2026-11-30
+- Fixed: assignments on virtual interfaces (VLAN, bridge and others) are no longer removed when they use the same MAC as a NIC in the context. Such an assignment now keeps its role, so the context NIC may get an OPT role instead.
+- Behaviour change: a `config.xml` with a duplicated interface role now rejects the update before any change; previously all copies were deleted and the role could be lost.
+- 459 automated test cases passed in a full run. Not tested on a real system.
+
+## [0.4.31] - 2026-11-29
+- Fixed: an explicitly requested `TYPE=optN` is reserved, so a NIC without `TYPE` can no longer take it. Automatically assigned OPT numbers can differ from earlier versions.
+- Only `wan`, `lan` and `opt1`–`opt9999` are recognized. Other values (`opt0`, `opt08`, `opt1x` …) now log a warning and get a free OPT role; some of them previously broke processing.
+- 457 automated test cases passed in a full run. Not tested on a real system.
+
+## [0.4.30] - 2026-11-29
+- Fixed: saving an interface no longer rewrites unrelated settings in `config.xml`. Previously every `<enable>YES</enable>` in the file was emptied and every `<descr>` equal to the interface name was wrapped in CDATA; now only the managed interface is edited.
+- 455 automated test cases passed in a full run. Not tested on a real system.
+
 ## [0.4.29] - 2026-11-29
 - **Behaviour change:** without `PFCTL` (or with an empty value) the state of `pf` is no longer changed; previously such a run disabled the firewall. `NO`/`0` disables, `YES`/`1` enables.
 - Corrected comments and documentation of `BLOCK_PRIVATE_NETWORKS`/`BLOCK_BOGON_NETWORKS` (`YES` enables blocking).
