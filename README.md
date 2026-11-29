@@ -39,30 +39,19 @@ CONTEXT = [
 
 ### Network interfaces
 
-`x` is the interface index in the context (`0`, `1`, …). Variables with the same index describe the same NIC. Every variable may be written as `ETHx_*` or `ETHERNETx_*`; if both are set and non-empty, `ETHx_*` wins.
+`x` is the NIC index in `context.sh` (`0`, `1`, …). Use the same index for all settings for one NIC. For each setting, a non-empty `ETHx_*` value takes precedence over `ETHERNETx_*`. `TYPE` values are case-insensitive.
 
-| Variable | Values | Behaviour |
+| Variable | Values | Description |
 | --- | --- | --- |
-| `ETHx_MAC` / `ETHERNETx_MAC` | MAC address | **Required.** Finds the physical NIC. Without a matching MAC the other variables of this index are not applied. |
-| `ETHx_TYPE` / `ETHERNETx_TYPE` | `wan`, `lan`, `opt1`, `opt2`, … (case-insensitive) | pfSense role of the NIC, see below. |
-| `ETHx_IP` / `ETHERNETx_IP` | IPv4 address | Static address. Set together with `MASK`. DHCP cannot be requested through the context. |
-| `ETHx_MASK` / `ETHERNETx_MASK` | dotted netmask, e.g. `255.255.255.0` | Prefix length (`24`) is not accepted. |
-| `ETHx_GATEWAY` / `ETHERNETx_GATEWAY` | IPv4 address | Default gateway; applied only for the WAN interface. |
-| `ETHx_DNS` / `ETHERNETx_DNS` | space-separated IPv4/IPv6 addresses | DNS servers of all interfaces are merged, WAN first, duplicates removed, at most 4 used. One invalid address refuses the update. |
-
-`TYPE` values:
-
-| Value | Result |
-| --- | --- |
-| `wan` | The NIC becomes WAN. |
-| `lan` | The NIC becomes LAN. |
-| `optN` (`opt1`, `opt2`, …) | The NIC becomes `OPTN`; if that name is taken, the next free one. |
-| not set | A NIC that is already WAN or LAN keeps its role, unless another NIC explicitly requests it; otherwise the next free `OPTN`. |
-| second `wan` or `lan`, or any other value | The next free `OPTN`. |
-
-- With several requests for the same role, the first NIC in system order gets it.
-- If neither `IP` nor `MASK` is set, the settings of an existing interface are kept; a new interface is not created.
-- An interface previously managed by the context whose NIC or role is no longer present is removed from the configuration. Unrelated and virtual interfaces (VLAN, bridge, VPN, …) are not touched.
+| `ETHx_MAC` / `ETHERNETx_MAC` | MAC address, e.g. `02:00:00:00:00:01` | Identifies the physical NIC. A MAC match is required for role and IP configuration. Virtual interfaces, such as VLANs and bridges, are skipped during matching. |
+| `ETHx_TYPE` / `ETHERNETx_TYPE` | `wan`, `lan` | The first matching NIC to request a free role in `ifconfig -l` order gets it. If the role is already taken, pfcontext assigns an OPT role automatically. Existing WAN or LAN assignments outside the context keep their roles. |
+| `ETHx_TYPE` / `ETHERNETx_TYPE` | `opt1`, `opt2`, … | Uses the requested role if it is free when the NIC is processed. Otherwise, pfcontext allocates an OPT role from its current counter. For example, two requests for `opt5` can give `opt5` and `opt6` even if `opt1` is free. |
+| `ETHx_TYPE` / `ETHERNETx_TYPE` | Empty or omitted | Keeps the NIC’s existing WAN or LAN role if no matched NIC explicitly requests it. In all other cases, pfcontext assigns an OPT role automatically. |
+| `ETHx_TYPE` / `ETHERNETx_TYPE` | Unrecognized value, e.g. `other` | Assigns an OPT role automatically. |
+| `ETHx_IP` / `ETHERNETx_IP` | Static IPv4 address, e.g. `192.0.2.10` | Set `IP` and `MASK` together to add a NIC assignment or move a role to another NIC. If both are omitted, pfcontext keeps the existing configuration for the selected role, if present. **Changing `TYPE` alone can remove the old managed assignment without creating a new one.** |
+| `ETHx_MASK` / `ETHERNETx_MASK` | Dotted IPv4 netmask, e.g. `255.255.255.0` | Set together with `IP`. For a `/24` network, enter `255.255.255.0`. |
+| `ETHx_GATEWAY` / `ETHERNETx_GATEWAY` | IPv4 address, e.g. `192.0.2.1` | Sets the default gateway for WAN. See `WAN_GATEWAY` under **System** for the fallback. |
+| `ETHx_DNS` / `ETHERNETx_DNS` | Space-separated IPv4 or IPv6 addresses | Adds servers to the system DNS list regardless of whether the MAC matches a NIC. Entries with `TYPE=wan` go first. pfcontext removes duplicates and uses up to four servers by default. An invalid address rejects the update. |
 
 ### System
 
@@ -98,3 +87,7 @@ cd pfSense && ./build-package.sh
 # Run full isolated regression suite
 cd pfSense && FAIL_ON_SKIP=1 REQUIRE_REAL_XMLSTARLET=1 sh tests/run.sh
 ```
+
+## Contributors
+
+- OpenAI Codex — reviewed interface role selection and updated the network interface documentation.
