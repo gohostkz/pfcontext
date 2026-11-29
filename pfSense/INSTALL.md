@@ -1,167 +1,148 @@
-# Installing, upgrading and maintaining the pfcontext package on pfSense (CE 2.8.x / FreeBSD 15 and CE 2.9.x / FreeBSD 16)
+# pfcontext — Build, Install, Upgrade & Diagnostics
 
-Since version `0.4.15` the project is distributed as a native FreeBSD `pkg(8)` package (`pfcontext-<VERSION>.pkg`) and a local `pkg repo`, built **separately** for each target ABI:
-- **pfSense CE 2.8.x** (`FreeBSD:15:amd64`) → `dist/pfsense-2.8-freebsd15/`;
-- **pfSense CE 2.9.x** (`FreeBSD:16:amd64`) → `dist/pfsense-2.9-freebsd16/`.
+Native FreeBSD `pkg(8)` package and local `pkg repo` for OpenNebula contextualization on pfSense.
 
-Packaging and lifecycle guarantees:
-- `/etc/rc.initial` is **not modified** and is not part of the package;
-- start-up at OS boot is handled by the native service `/usr/local/etc/rc.d/pfcontext.sh` (once per boot, without blocking `rc.bootup` and without a permanent daemon);
-- rotation of `/var/log/context.log` is configured natively through `/usr/local/etc/newsyslog.conf.d/pfcontext.conf`;
-- installing, upgrading and removing through `pkg` **do not change** `/cf/conf/config.xml`, the backups `/cf/conf/backup/*`, the log `/var/log/context.log` and its rotated archives `/var/log/context.log.*`, lock files (`/var/run/pfcontext*.lock`), network settings, SSH keys (`/root/.ssh/authorized_keys`) or the `/etc/context.d/firstboot` marker;
-- `pkg-pre-install` / `pkg-pre-deinstall` coordinate with `ContextOnly`, `ResizeZfs`, `queue-runner.sh` and `pfctl_off` through `/var/run/pfcontext.pkg.busy` (checking the boot, name and start time of the `pkg` process) and wait for active locks (`pfcontext.lock`, `pfcontext.resize.lock`, `pfcontext.boot.lock`, `pfcontext.boot.lock.worker`) to be released without deleting lock files;
-- `pkg-post-install` archives a purely legacy `/etc/cron.d/context.pkgsave` to `/var/backups/pfcontext/`. For a mixed file it stores a byte-for-byte backup there and comments out the recognized legacy commands while keeping user lines; ambiguous commands are left for manual review. Do not edit `context.pkgsave` while installing: external editors do not share the hook's lock;
-- `pkg-post-install` / `pkg-post-deinstall` verify process ownership before sending signals (protection against PID reuse), refresh `cron` (`touch /etc/cron.d` + `SIGHUP`) and account for the FreeBSD `pkg(8)` process reaper (`PROC_REAP_KILL`): inside `pkg install`/`pkg upgrade` the `devd` restart (`/sbin/devd -q -f /etc/pfSense-devd.conf`, without `SIGHUP`) is safely scheduled through `/var/run/pfcontext.devd.reload` and performed by `queue-runner.sh` from `cron` (outside the `pkg` reaper); during `pkg delete` the running `devd` is not terminated inside the hook (after `pkg delete` finishes, run `pkill -TERM -x devd; /sbin/devd -q -f /etc/pfSense-devd.conf`).
+## Targets
+
+| pfSense | ABI | Build directory | Status |
+| --- | --- | --- | --- |
+| CE 2.9.x | `FreeBSD:16:amd64` | `dist/pfsense-2.9-freebsd16/` | 0.4.27–0.4.28 tested on CE 2.9.2; 0.4.29 tests only |
+| CE 2.8.x | `FreeBSD:15:amd64` | `dist/pfsense-2.8-freebsd15/` | Built; not tested on a real system |
+
+## Lifecycle & Safety Model
+
+```mermaid
+flowchart LR
+    A["pkg install / upgrade"] --> B["pkg-pre-install\nSet pfcontext.pkg.busy\nWait for active locks"]
+    B --> C["Install 16 files\n(root:wheel)"]
+    C --> D["pkg-post-install\nSync newsyslog, migrate legacy cron.pkgsave\nRefresh cron, schedule devd reload"]
+    D --> E["queue-runner.sh (via cron)\nRestart devd outside pkg reaper"]
+```
+
+| Area | Guarantee |
+| --- | --- |
+| `/etc/rc.initial` | Never modified or packaged; boot runs once via `/usr/local/etc/rc.d/pfcontext.sh` (non-blocking, no daemon). |
+| Preserved on install / upgrade / delete | `/cf/conf/config.xml`, `/cf/conf/backup/*`, `/var/log/context.log*`, `/var/run/pfcontext*.lock`, network config, `/root/.ssh/authorized_keys`, `/etc/context.d/firstboot`. |
+| Concurrency | `pkg-pre-install` / `pkg-pre-deinstall` set `/var/run/pfcontext.pkg.busy` (boot + PID + start time) and wait for `pfcontext.lock`, `pfcontext.resize.lock`, `pfcontext.boot.lock`, `pfcontext.boot.lock.worker`. |
+| `devd` & `cron` | Hooks verify PID ownership (PID-reuse safe), refresh `cron` (`touch /etc/cron.d` + `SIGHUP`), and avoid `PROC_REAP_KILL`: `install`/`upgrade` schedules `/sbin/devd -q -f /etc/pfSense-devd.conf` via `/var/run/pfcontext.devd.reload`; after `pkg delete`, restart `devd` manually (`pkill -TERM -x devd; /sbin/devd -q -f /etc/pfSense-devd.conf`). |
+| Legacy `context.pkgsave` | Purely legacy `/etc/cron.d/context.pkgsave` is archived to `/var/backups/pfcontext/`; mixed files are backed up there and legacy lines commented out (do not edit concurrently with `pkg`). |
+| Safe delete with `PFCTL=NO` | Removes `/var/run/pfctlcontext.pid` **without** calling `pfctl -e`, keeping admin access intact. Check rules before re-enabling `pf` or rebooting. |
 
 ---
 
-## 1. Building packages and local repositories
+## 1. Build Packages & Local Repositories
 
-A compatible FreeBSD `pkg(8)` binary is required (`pkg` / `pkg-static` supporting `pkg create` and `pkg repo`, or a path in `PFCTX_PKG_BIN`). Simulated builds are not supported.
+Requires a real FreeBSD `pkg(8)` binary (`pkg` / `pkg-static` with `create` and `repo`). Simulated builds are rejected.
 
 ```sh
 ./build-package.sh
 ```
 
-Options:
-- `--target <all|ce28|ce29|custom>` — build target (`all` by default: both `ce28` and `ce29`);
-- `--src-dir <DIR>` — source directory (default: the script's directory);
-- `--out-dir <DIR>` — artifact directory (default: `./dist`);
-- `--no-repo` — build only `.pkg` and `.sha256`, without the `repo/` directory;
-- `PFCTX_PKG_BIN=/path/to/pkg` — explicit path to the `pkg` binary;
-- `PFCTX_REPO_KEEP_OLD=1` — keep previous `.pkg` files in `repo/` for rollback.
+| Option / Variable | Default | Description |
+| --- | --- | --- |
+| `--target <all\|ce28\|ce29\|custom>` | `all` | Target ABI(s) to build. |
+| `--src-dir <DIR>` | script dir | Source directory (`etc/`, `usr/`, `pkg/`). |
+| `--out-dir <DIR>` | `./dist` | Artifact output directory. |
+| `--no-repo` | off | Build only `.pkg` and `.sha256` without `repo/`. |
+| `PFCTX_PKG_BIN=/path/to/pkg` | auto | Explicit path to FreeBSD `pkg` binary. |
+| `PFCTX_REPO_KEEP_OLD=1` | `0` | Keep older `.pkg` archives in `repo/` for rollback. |
 
-Build artifacts in `dist/`:
-- `dist/SHA256SUMS` — combined checksum file for both builds;
-- `dist/pfsense-2.8-freebsd15/`: `pfcontext-<VERSION>.pkg`, `pfcontext-<VERSION>.pkg.sha256`, `repo/` (`FreeBSD:15:amd64`);
-- `dist/pfsense-2.9-freebsd16/`: `pfcontext-<VERSION>.pkg`, `pfcontext-<VERSION>.pkg.sha256`, `repo/` (`FreeBSD:16:amd64`).
+### Package Contents (16 files, `root:wheel`)
 
-The package contains exactly **16 files** (owner `root:wheel`):
-- executables (`0755`): `/usr/local/etc/rc.d/pfcontext.sh`, `/etc/context.d/ContextOnly`, `/etc/context.d/modules/ResizeZfs`, `/etc/context.d/modules/pfctl_off`, `/etc/context.d/modules/queue-runner.sh`, `/etc/phpshellsessions/ChangePassTool`;
-- modules, version and configuration (`0644`): `/etc/context.d/VERSION`, `/etc/context.d/modules/{lock,net-state,pfctl,sync-conf,reload-iface,addsshkey}.sh`, `/etc/cron.d/context`, `/etc/devd/context.conf`, `/usr/local/etc/newsyslog.conf.d/pfcontext.conf`.
+| Mode | Files |
+| --- | --- |
+| `0755` (6) | `/usr/local/etc/rc.d/pfcontext.sh`, `/etc/context.d/ContextOnly`, `/etc/context.d/modules/ResizeZfs`, `/etc/context.d/modules/pfctl_off`, `/etc/context.d/modules/queue-runner.sh`, `/etc/phpshellsessions/ChangePassTool` |
+| `0644` (10) | `/etc/context.d/VERSION`, `/etc/context.d/modules/{lock,net-state,pfctl,sync-conf,reload-iface,addsshkey}.sh`, `/etc/cron.d/context`, `/etc/devd/context.conf`, `/usr/local/etc/newsyslog.conf.d/pfcontext.conf` |
 
-Check before publishing:
+Verify before publishing:
+
 ```sh
 (cd dist && sha256sum -c SHA256SUMS)
-pkg info -F dist/pfsense-2.8-freebsd15/pfcontext-<VERSION>.pkg
 pkg info -F dist/pfsense-2.9-freebsd16/pfcontext-<VERSION>.pkg
 pkg info -l -F dist/pfsense-2.8-freebsd15/pfcontext-<VERSION>.pkg
 ```
 
 ---
 
-## 2. First installation from a local `pkg` repository
+## 2. Install, Upgrade, Reinstall, Remove & Rollback
 
-Choose the build directory for your pfSense version (`TARGET_DIR=dist/pfsense-2.8-freebsd15` for **CE 2.8.x** or `TARGET_DIR=dist/pfsense-2.9-freebsd16` for **CE 2.9.x**):
+### Operations Summary
 
-1. Enable SSH on the target pfSense (`System -> Advanced -> Enable Secure Shell`) and make sure a repository providing the `xmlstarlet` dependency is reachable (or install it with `pkg install -y xmlstarlet`).
-2. Copy the chosen repository to `/root/pfcontext-repo` on pfSense and verify the checksum:
-   ```sh
-   TARGET_DIR="dist/pfsense-2.8-freebsd15"   # or dist/pfsense-2.9-freebsd16 for CE 2.9.x
-   ssh root@host "rm -rf /root/pfcontext-repo && mkdir -p /root/pfcontext-repo"
-   scp -r "${TARGET_DIR}/repo/." root@host:/root/pfcontext-repo/
-   scp "${TARGET_DIR}/pfcontext-<VERSION>.pkg.sha256" root@host:/root/pfcontext-repo/
-   ssh root@host "cd /root/pfcontext-repo && sha256sum -c pfcontext-<VERSION>.pkg.sha256"
-   ```
-   *(On FreeBSD without `sha256sum`: `sha256 -c "$(awk '{print $1}' pfcontext-<VERSION>.pkg.sha256)" pfcontext-<VERSION>.pkg`.)*
-3. Register the local repository in a separate file under `/usr/local/etc/pkg/repos/` (**without editing** the stock `pfSense.conf`):
-   ```sh
-   ssh root@host 'cat > /usr/local/etc/pkg/repos/pfcontext-local.conf << "EOF"
+| Action | Command on pfSense (`root`) |
+| --- | --- |
+| Install (local repo) | `pkg update -f -r pfcontext-local && pkg install -y pfcontext` |
+| Install (direct `.pkg`, `xmlstarlet` present) | `pkg add /root/pfcontext-repo/pfcontext-<VERSION>.pkg` |
+| Upgrade (`0.4.28` → `0.4.29`) | `pkg update -f -r pfcontext-local && pkg upgrade -y pfcontext` |
+| Reinstall (restore 16 files) | `pkg install -f -y pfcontext` |
+| Remove | `pkg delete -y pfcontext` |
+| Rollback (archive, same ABI) | `pkg add -f /path/to/pfcontext-<OLD_VERSION>.pkg` |
+| Rollback (local repo) | `pkg update -f -r pfcontext-local && pkg install -f -y -r pfcontext-local pfcontext-<OLD_VERSION>` |
+
+> [!IMPORTANT]
+> **Behaviour change in `0.4.29`:** unset or empty `PFCTL` in `context.sh` no longer disables `pf`. Set `PFCTL="NO"` explicitly to disable it. An existing `PFCTL=NO` marker (`/var/run/pfctlcontext.pid`) stays active until `PFCTL="YES"` or reboot.
+
+### Local Repository Setup
+
+Enable SSH on pfSense (`System -> Advanced -> Enable Secure Shell`) and ensure `xmlstarlet` is available (or run `pkg install -y xmlstarlet`).
+
+```sh
+TARGET_DIR="dist/pfsense-2.9-freebsd16"   # or dist/pfsense-2.8-freebsd15 for CE 2.8.x
+
+# 1. Copy repo and verify checksum
+ssh root@host "rm -rf /root/pfcontext-repo && mkdir -p /root/pfcontext-repo"
+scp -r "${TARGET_DIR}/repo/." root@host:/root/pfcontext-repo/
+scp "${TARGET_DIR}/pfcontext-<VERSION>.pkg.sha256" root@host:/root/pfcontext-repo/
+ssh root@host "cd /root/pfcontext-repo && sha256sum -c pfcontext-<VERSION>.pkg.sha256"
+# FreeBSD without sha256sum:
+# sha256 -c "$(awk '{print $1}' pfcontext-<VERSION>.pkg.sha256)" pfcontext-<VERSION>.pkg
+
+# 2. Register repo (do not edit stock pfSense.conf)
+ssh root@host 'cat > /usr/local/etc/pkg/repos/pfcontext-local.conf << "EOF"
 pfcontext-local: {
   url: "file:///root/pfcontext-repo",
   enabled: yes,
   mirror_type: "none"
 }
 EOF'
-   ```
-4. Force-refresh the local repository catalogue (`-f`) and install the package (`xmlstarlet` is pulled in if missing; the hook refreshes `cron` and, inside `pkg`, schedules the `devd` restart through the once-a-minute handler):
-   ```sh
-   ssh root@host "pkg update -f -r pfcontext-local && pkg install -y pfcontext"
-   ```
-   *(Alternative when `xmlstarlet` is already installed: `pkg add /root/pfcontext-repo/pfcontext-<VERSION>.pkg`.)*
-5. When **initially** preparing a new VM template (golden image) whose next start must run the `FIRST_BOOT` operations:
-   - **Never** mass-delete system logs (`/var/log/*`) or configuration backups (`/cf/conf/backup/*`).
-   - If needed, rotate only the contextualization log with the native `newsyslog` (or delete only `/etc/context.d/firstboot` on the template before shutting it down):
-     ```sh
-     ssh root@host "newsyslog -F /var/log/context.log && rm -f /etc/context.d/firstboot"
-     ssh root@host "shutdown -p now"
-     ```
+
+# 3. Install or upgrade
+ssh root@host "pkg update -f -r pfcontext-local && pkg install -y pfcontext"
+```
+
+- **Disable local repo:** `rm -f /usr/local/etc/pkg/repos/pfcontext-local.conf`.
+- **Verify after rollback/upgrade:** `pkg info pfcontext && cat /etc/context.d/VERSION`.
+- **Golden image (VM template):** never mass-delete `/var/log/*` or `/cf/conf/backup/*`. Rotate only `context.log` and remove `firstboot` before shutdown:
+  ```sh
+  ssh root@host "newsyslog -F /var/log/context.log && rm -f /etc/context.d/firstboot && shutdown -p now"
+  ```
 
 ---
 
-## 3. Upgrade, reinstall, removal and rollback
+## 3. Migrate Legacy Manual Installations (`/etc/rc.initial`)
 
-### Upgrade (`0.4.28` → `0.4.29`)
-> **Behaviour change:** since 0.4.29, if `context.sh` has no `PFCTL` (or it is empty), the state of `pf` is not changed. Previously such a run **disabled** `pf`. If you need `pf` disabled, set `PFCTL="NO"` explicitly. An earlier `PFCTL=NO` (marker `/var/run/pfctlcontext.pid`) stays in effect until `PFCTL="YES"` or a reboot.
-1. Copy the current `repo/` for your pfSense version (`pfsense-2.8-freebsd15` or `pfsense-2.9-freebsd16`):
-   ```sh
-   TARGET_DIR="dist/pfsense-2.8-freebsd15"   # or dist/pfsense-2.9-freebsd16 for CE 2.9.x
-   ssh root@host "rm -rf /root/pfcontext-repo && mkdir -p /root/pfcontext-repo"
-   scp -r "${TARGET_DIR}/repo/." root@host:/root/pfcontext-repo/
-   ```
-2. Upgrade only the `pfcontext` package:
-   ```sh
-   ssh root@host "pkg update -f -r pfcontext-local && pkg upgrade -y pfcontext"
-   ```
-   `pkg upgrade` updates the `pfcontext` files without running `ContextOnly`/`ResizeZfs` and without changing `config.xml`, the backups `/cf/conf/backup/*`, the logs `/var/log/context.log*`, lock files, the network, SSH keys, `pfctlcontext.pid` or `/etc/context.d/firstboot`. A purely legacy `context.pkgsave` is archived; in a mixed file the recognized old commands are commented out after the original is saved to `/var/backups/pfcontext/`. When running inside `pkg(8)`, the `devd` restart is scheduled through `/var/run/pfcontext.devd.reload` and performed by `queue-runner.sh` on the next one-minute `cron` tick.
+Old manual installs modified `/etc/rc.initial` and added `@reboot ... sleep 180` to `/etc/cron.d/context`. `pkg-pre-install` warns about old insertions without editing `/etc/rc.initial`.
 
-### Reinstall (restore package files)
-```sh
-ssh root@host "pkg install -f -y pfcontext"
-```
-
-### Removing the package (including safe removal with `PFCTL=NO`)
-```sh
-ssh root@host "pkg delete -y pfcontext"
-```
-- The 16 package files and service markers are removed, including `pfcontext.boot.state`, `contextallrun_started`, the transaction's own `pfcontext.pkg.busy` and `pfcontext.devd.reload`, and the synchronized newsyslog template in `/var/etc`. The lock files `pfcontext*.lock`, `/cf/conf/config.xml`, `/cf/conf/backup/*`, `/var/log/context.log*`, `/etc/context.d/firstboot`, `/root/.ssh/authorized_keys` and `/etc/rc.initial` are **kept**.
-- If `PFCTL=NO` mode was active (`/var/run/pfctlcontext.pid`), removal **does not call** `pfctl -e` (administrative access is not cut off), prints a warning and removes the regular file `/var/run/pfctlcontext.pid`. Check the filter rules before enabling `pf` manually or rebooting.
-- To disable the local repository completely, delete `/usr/local/etc/pkg/repos/pfcontext-local.conf`.
-
-### Rolling back to a previous version
-- From a saved archive of the previous version (same ABI):
-  ```sh
-  ssh root@host "pkg add -f /path/to/pfcontext-<OLD_VERSION>.pkg"
-  ```
-- Or from a local repository containing the previous version (rebuilt with `PFCTX_REPO_KEEP_OLD=1`, or a separate directory):
-  ```sh
-  ssh root@host "pkg update -f -r pfcontext-local && pkg install -f -y -r pfcontext-local pfcontext-<OLD_VERSION>"
-  ```
-  Verify the version: `ssh root@host "pkg info pfcontext && cat /etc/context.d/VERSION"`.
-
----
-
-## 4. Migrating old manual installations (safely restoring the stock `/etc/rc.initial`)
-
-Earlier manual installations of `pfcontext` modified `/etc/rc.initial` and added an `@reboot ... sleep 180` job to `/etc/cron.d/context`. When `pfcontext` is installed over such a VM, `pkg-pre-install` warns about the old insertions in `/etc/rc.initial` **without changing** it.
-
-Restore the stock `/etc/rc.initial` **strictly for the installed pfSense version**:
-
-1. Check whether `/etc/rc.initial` contains old `pfcontext` insertions and back it up:
+1. **Check and back up `/etc/rc.initial`:**
    ```sh
    grep -E 'contextallrun_started|/etc/context\.d/(ContextOnly|(modules/)?ResizeZfs)' /etc/rc.initial
    cp -p /etc/rc.initial /root/rc.initial.pfcontext.bak
    ```
-2. Restore the original `/etc/rc.initial` from the stock pfSense package that owns the file (`pfSense-rc` on pfSense CE 2.8.x / 2.9.x; older builds may use `pfSense-base`; run the commands in POSIX `/bin/sh`, because the default interactive shell may be `tcsh`):
+2. **Restore stock `/etc/rc.initial`** from the exact owning package (`pfSense-rc` on CE 2.8.x/2.9.x, or `pfSense-base` on older builds; run in POSIX `/bin/sh`):
    ```sh
    /bin/sh
    PKG_NV=$(pkg which -q /etc/rc.initial)
    test -n "$PKG_NV" || { echo "ERROR: owner package for /etc/rc.initial not found"; exit 1; }
    PKG_NAME=$(pkg query '%n' "$PKG_NV")
-   echo "Installed package: $PKG_NV (name=$PKG_NAME, pfSense version: $(cat /etc/version))"
 
-   # Download the package archive into the pkg cache (without reinstalling the whole system)
    pkg fetch -y "$PKG_NV" && \
    PKG_TXZ=$(find /var/cache/pkg -maxdepth 1 \( -name "${PKG_NV}.pkg" -o -name "${PKG_NV}~*.pkg" -o -name "${PKG_NV}.txz" -o -name "${PKG_NV}~*.txz" \) | head -n 1) && \
    test -n "$PKG_TXZ" || { echo "ERROR: package archive not found"; exit 1; }
 
-   # Find the exact path of rc.initial in the archive (including the leading '/' in FreeBSD pkg(8) archives) and extract it to a temporary file
    RC_MEMBER=$(tar -tf "$PKG_TXZ" | grep -E '^(\.?/)?etc/rc\.initial$' | head -n 1) && \
    test -n "$RC_MEMBER" || { echo "ERROR: etc/rc.initial not found in $PKG_TXZ"; exit 1; }
    STOCK_TMP=$(mktemp /tmp/rc.initial.stock.XXXXXX) && \
    test -n "$STOCK_TMP" || { echo "ERROR: mktemp failed"; exit 1; }
 
-   # Check non-emptiness, syntax and absence of old pfcontext insertions BEFORE replacing /etc/rc.initial
    tar -xOf "$PKG_TXZ" "$RC_MEMBER" > "$STOCK_TMP" && \
    test -s "$STOCK_TMP" && \
    sh -n "$STOCK_TMP" && \
@@ -170,40 +151,47 @@ Restore the stock `/etc/rc.initial` **strictly for the installed pfSense version
    rm -f "$STOCK_TMP" && \
    pkg check -s "$PKG_NAME" || { echo "ERROR: failed restoring stock /etc/rc.initial"; rm -f "$STOCK_TMP"; exit 1; }
    ```
-   - If the VM cannot reach a `pkg` repository, take the stock `/etc/rc.initial` from an image/archive of **exactly the same pfSense version** as shown in `/etc/version` (`cat /etc/version`). **Never** copy `/etc/rc.initial` from another pfSense version.
-3. Install the `pfcontext` package (section 2): the new `/etc/cron.d/context`, `/etc/devd/context.conf`, `/usr/local/etc/newsyslog.conf.d/pfcontext.conf` and `/usr/local/etc/rc.d/pfcontext.sh` replace the outdated files. When run from `pkg`, the `devd` restart is deferred until the next `queue-runner.sh` run from `cron`; the hook refreshes `cron` (on pfSense do not send `SIGHUP` to `devd`).
-4. On an already initialized VM make sure `/etc/context.d/firstboot` exists (`touch /etc/context.d/firstboot`), so that the next reboot is not treated as first initialization.
+   *(Offline VM: copy `/etc/rc.initial` only from an archive matching `cat /etc/version`.)*
+3. **Install `pfcontext`** (section 2). On an already initialized VM, ensure `/etc/context.d/firstboot` exists (`touch /etc/context.d/firstboot`).
 
 ---
 
-## 5. Diagnostics, unified log format and rotation (`newsyslog`)
+## 4. Diagnostics, Logging & `newsyslog`
 
-If `ResizeZfs` sees GPT `[MODIFIED]`, it runs neither `gpart commit` nor `gpart undo`: an unfinished transaction may contain someone else's changes, and expansion does not continue until it is reviewed manually. On pfSense CE 2.9.2 (28–29 November 2026), during online disk growth the kernel reported that the table had been resized automatically, but `ResizeZfs` saw `modified=false` and performed the expansion. The scenario with a visible `[MODIFIED]` on a target system is `NOT_TESTED`.
+### Fail-Closed Recovery States
 
-If a `resize.failed.*` entry remains with an unfinished GPT or file system change phase, new expansion events are kept and not executed until an administrator reviews it. Before resuming, establish the actual state of the named device and the cause of the error; do not delete the marker merely to retry.
+| Condition | Behaviour | Operator action |
+| --- | --- | --- |
+| GPT `[MODIFIED]` (`ResizeZfs`) | Neither `gpart commit` nor `gpart undo` is executed; expansion stops. *(On CE 2.9.2 online growth showed `modified=false` and expanded; visible `[MODIFIED]` is `NOT_TESTED`.)* | Inspect pending `gpart` transaction manually before committing/undoing. |
+| `resize.failed.*` with unfinished phase | New resize events are queued and not executed. | Verify actual disk/FS state and root cause; do not delete the marker blindly. |
+| Default route changed without confirmed owner | Route is not auto-restored; log prints saved network snapshot path (`NOT_TESTED` natively). | Check live routing table and interface config manually. |
 
-If, while an interface address is being changed, the default route changes without a confirmed owner or the routing table cannot be read, the log names the path of the saved network snapshot. Such a route is not restored automatically: check the current network configuration and route manually. This limitation also applies when the route is removed as a side effect of a regular WAN change; the native scenario is `NOT_TESTED`.
+### Unified Log Format (`/var/log/context.log`)
 
-### Unified `/var/log/context.log` record format
-All components (`rc.d/pfcontext.sh`, `ContextOnly`, `ResizeZfs`, `queue-runner.sh`, `pfctl_off`, `net-state.sh`, `pfctl.sh`, `sync-conf.sh`, `reload-iface.sh`, `addsshkey.sh`) log through the shared `pfctx_log` function in `modules/lock.sh`, which automatically filters multi-line input and masks confidential data (passwords, bcrypt hashes, private and public SSH keys):
+All modules log via `pfctx_log` (`modules/lock.sh`) with multi-line filtering and secret redaction (passwords, bcrypt hashes, SSH keys):
 
 ```text
 YYYY-MM-DD HH:MM:SS [LEVEL] [pfcontext:VERSION] [PID:...] [RUN:RUN_ID] [SRC:EVENT_SOURCE] [MODULE] [RES:RESULT] [RC:CODE] message
 ```
 
-- `LEVEL`: `INFO` | `WARN` | `ERROR` | `DEBUG` (`DEBUG` is enabled only with `PFCTX_LOG_DEBUG=1`).
-- `SRC`: trigger source (`boot`, `cdrom`, `ifattach`, `ifdetach`, `devd_geom`, `cron`, `queue_runner`, `rc.d`, `net_change`, `deferred`, `manual`).
-- `RES`: `OK`, `CHANGED`, `UNCHANGED`, `SKIPPED`, `ERROR`, `PARTIAL`, `RECOVERED`, `DEFERRED`.
+| Field | Values |
+| --- | --- |
+| `LEVEL` | `INFO`, `WARN`, `ERROR`, `DEBUG` (`PFCTX_LOG_DEBUG=1`) |
+| `SRC` | `boot`, `cdrom`, `ifattach`, `ifdetach`, `devd_geom`, `cron`, `queue_runner`, `rc.d`, `net_change`, `deferred`, `manual` |
+| `RES` | `OK`, `CHANGED`, `UNCHANGED`, `SKIPPED`, `ERROR`, `PARTIAL`, `RECOVERED`, `DEFERRED` |
 
-### Native rotation with `newsyslog`
-The package installs the template `/usr/local/etc/newsyslog.conf.d/pfcontext.conf`; the `pkg-post-install` hook and the boot service `/usr/local/etc/rc.d/pfcontext.sh` synchronize it to `/var/etc/newsyslog.conf.d/pfcontext.conf` (on pfSense CE 2.8.x and CE 2.9.x `system_log_rotation_setup()` generates `/etc/newsyslog.conf` with `<include> /var/etc/newsyslog.conf.d/*`, including installations with `/var` on a RAM disk):
+### Log Rotation (`newsyslog`)
+
+Template `/usr/local/etc/newsyslog.conf.d/pfcontext.conf` is synced to `/var/etc/newsyslog.conf.d/pfcontext.conf` by `pkg-post-install` and `rc.d/pfcontext.sh` (works with `/var` on RAM disk):
+
 ```text
 /var/log/context.log   root:wheel     640   7      1024  *     JBCN
 ```
-- `640` (`root:wheel`) keeps unprivileged users from reading the log;
-- `count=7`, `size=1024` KiB (1 MiB), `J` — compress archives (`bzip2` in `legacy` mode on CE 2.8.x and CE 2.9.x), `B` — no unstructured `logfile turned over` line inside `/var/log/context.log`, `C` — create the file on `newsyslog -C`, `N` — do not signal `syslogd`.
 
-### Diagnostic commands on pfSense
+- `640` (`root:wheel`), `7` archives × `1024 KiB`, `J` (`bzip2`), `B` (no rollover banner), `C` (create on `-C`), `N` (no `syslogd` signal).
+
+### Diagnostic Commands
+
 ```sh
 pkg info -l pfcontext
 /usr/local/etc/rc.d/pfcontext.sh status
