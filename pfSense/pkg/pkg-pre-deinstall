@@ -221,6 +221,23 @@ if [ "${PKG_UPGRADE:-}" != "true" ]; then
         fi
     done
 
+    # Remove only our early boot line; delete the file if nothing but the shebang is left.
+    _hook="${_root}/etc/rc.custom_boot_early"
+    if [ -f "$_hook" ] && [ ! -L "$_hook" ] && grep -q 'pfcontext-iface-remap' "$_hook" 2>/dev/null; then
+        _hook_tmp="${_hook}.pfctx.$$"
+        if cp -p "$_hook" "$_hook_tmp" 2>/dev/null \
+            && awk '!/pfcontext-iface-remap/' "$_hook" > "$_hook_tmp"; then
+            if [ "$(cat "$_hook_tmp")" = "#!/bin/sh" ]; then
+                rm -f "$_hook" "$_hook_tmp"
+            else
+                mv -f "$_hook_tmp" "$_hook"
+            fi
+        else
+            rm -f "$_hook_tmp" 2>/dev/null || true
+            printf '%s\n' "pfcontext: WARNING: unable to remove the pfcontext line from ${_hook}." >&2
+        fi
+    fi
+
     _pf_pid="${_varrun}/pfctlcontext.pid"
     if [ -f "$_pf_pid" ] && [ ! -L "$_pf_pid" ]; then
         printf '%s\n' "pfcontext: WARNING: PFCTL=NO marker (${_pf_pid}) was active during package removal." >&2

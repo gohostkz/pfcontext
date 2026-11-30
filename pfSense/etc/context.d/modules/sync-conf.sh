@@ -400,6 +400,12 @@ _sync_prune_old_backups() {
     return 0
 }
 
+# iface-remap.sh reuses only the commit helpers above (checked by script name so that
+# context variables cannot disable the synchronization below).
+case "${0##*/}" in
+    iface-remap.sh) return 0 ;;
+esac
+
 if [ "${PASSWORD_SYNC_FAILED:-NO}" = "YES" ]; then
     XML_COMMIT_STATE="NOT_SAVED"
     RC_RELOAD_IFACE="NO"

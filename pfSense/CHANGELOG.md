@@ -2,6 +2,12 @@
 
 Short history of pfcontext. Versions 0.4.02–0.4.26 were experimental development builds without customer installations; upgrade compatibility is guaranteed only starting from the first published stable release. "Not tested" means no run on a real pfSense system.
 
+## [0.4.35] - 2026-11-30
+- Fixed: after a NIC is removed, device names in `config.xml` are corrected by hardware MAC early at boot (via `/etc/rc.custom_boot_early`), so pfSense should not stop at the interface assignment prompt.
+- Limitation: nothing is changed when the match is ambiguous (stale assignment on a reused name, VLAN/QinQ/LAGG/PPP references).
+- Known issue: if a NIC is removed while the VM is off, the boot still stops at the console assignment prompt, because its saved assignment is removed too late.
+- 466 automated test cases passed in a full run. On pfSense CE 2.9.2: names were corrected at boot after a hot NIC removal and after a change of NIC model (Realtek to VirtIO). CE 2.8.x not tested.
+
 ## [0.4.34] - 2026-11-30
 - Fixed: an OPT role is now bound to the NIC MAC address. Removing a NIC no longer shifts the following ones (previously `opt2` became `opt1` and took over its interface settings).
 - Behaviour change: a new NIC gets the lowest free OPT number, including a gap left by a removed NIC. An explicit `TYPE=optN` still takes priority.

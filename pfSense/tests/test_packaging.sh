@@ -297,7 +297,7 @@ t04() {
     printf '%s\n' "$_info" | grep -qE "^Architecture[[:space:]]*:[[:space:]]*${PKG_ABI}$" || return 1
     "$PKG_REAL" info -d -F "$SHARED_PKG" | grep -q 'xmlstarlet' || return 1
     _cnt=$("$PKG_REAL" info -l -F "$SHARED_PKG" | grep -cE '^[[:space:]]*/' || true)
-    [ "$_cnt" -eq 16 ] || return 1
+    [ "$_cnt" -eq 17 ] || return 1
 
     # Also verify --target custom --no-repo builds flat .pkg + .sha256 without creating repo/
     _nr="$TMPDIR_ROOT/t04_norepo"
@@ -306,7 +306,7 @@ t04() {
 }
 
 # ---------------------------------------------------------------- 5
-# Archive & manifest inspection: root:wheel ownership, all 16 file modes, only 2 owned dirs
+# Archive & manifest inspection: root:wheel ownership, all 17 file modes, only 2 owned dirs
 t05() {
     [ -s "$SHARED_PKG" ] || return 1
     _tv=$("$BSDTAR_BIN" -tvf "$SHARED_PKG") || return 1
@@ -314,6 +314,7 @@ t05() {
         /usr/local/etc/rc\.d/pfcontext\.sh \
         /etc/context\.d/ContextOnly \
         /etc/context\.d/modules/ResizeZfs \
+        /etc/context\.d/modules/iface-remap\.sh \
         /etc/context\.d/modules/pfctl_off \
         /etc/context\.d/modules/queue-runner\.sh \
         /etc/phpshellsessions/ChangePassTool; do
@@ -392,6 +393,7 @@ t08() {
     [ "$(file_mode "$_d/root/usr/local/etc/rc.d/pfcontext.sh")" = "755" ] \
         && [ "$(file_mode "$_d/root/etc/context.d/ContextOnly")" = "755" ] \
         && [ "$(file_mode "$_d/root/etc/context.d/modules/ResizeZfs")" = "755" ] \
+        && [ "$(file_mode "$_d/root/etc/context.d/modules/iface-remap.sh")" = "755" ] \
         && [ "$(file_mode "$_d/root/etc/context.d/modules/pfctl_off")" = "755" ] \
         && [ "$(file_mode "$_d/root/etc/context.d/modules/queue-runner.sh")" = "755" ] \
         && [ "$(file_mode "$_d/root/etc/phpshellsessions/ChangePassTool")" = "755" ] \
@@ -1510,11 +1512,39 @@ run_case() {
     fi
 }
 
+# ---------------------------------------------------------------- 27
+# 1.6: the early boot hook is added to /etc/rc.custom_boot_early without touching user
+# content and removed again on pkg delete (not on upgrade).
+t27() {
+    _d="$TMPDIR_ROOT/t27"
+    _h="$_d/root/etc/rc.custom_boot_early"
+    mkdir -p "$_d/root/etc" "$_d/root/var/run"
+    _t27_post() { PKG_ROOTDIR="$_d/root" PKG_UPGRADE="$1" PFCTX_PKG_NO_SERVICE_RELOAD=1 sh "$SRC_DIR/pkg/pkg-post-install" >/dev/null 2>&1; }
+    _t27_pre() { PKG_ROOTDIR="$_d/root" PKG_UPGRADE="$1" sh "$SRC_DIR/pkg/pkg-pre-deinstall" >/dev/null 2>&1; }
+    # Absent file: created executable, once; kept on upgrade; removed on delete.
+    _t27_post "" && [ "$(file_mode "$_h")" = "755" ] && head -n 1 "$_h" | grep -qx '#!/bin/sh' || return 1
+    _t27_post true && [ "$(grep -c 'iface-remap' "$_h")" -eq 1 ] || return 1
+    _t27_pre true && [ -f "$_h" ] || return 1
+    _t27_pre "" && [ ! -e "$_h" ] || return 1
+    # User script: our line goes right after the shebang so a trailing exit cannot skip it.
+    printf '#!/bin/sh\necho user\nexit 0\n' > "$_h"; chmod 700 "$_h"; cp "$_h" "$_d/user"
+    _t27_post "" && [ "$(file_mode "$_h")" = "700" ] \
+        && sed -n 2p "$_h" | grep -q 'iface-remap' && sh -n "$_h" || return 1
+    _t27_pre "" && cmp -s "$_d/user" "$_h" && [ "$(file_mode "$_h")" = "700" ] || return 1
+    # Disabled, non-shell or symlinked hook files are left alone.
+    chmod 600 "$_h"; _t27_post "" && cmp -s "$_d/user" "$_h" || return 1
+    printf '#!/usr/local/bin/php\n<?php\n' > "$_h"; chmod 755 "$_h"; cp "$_h" "$_d/user"
+    _t27_post "" && cmp -s "$_d/user" "$_h" || return 1
+    rm -f "$_h"; ln -s "$_d/user" "$_h"
+    _t27_post "" && [ -L "$_h" ] && _t27_pre "" && [ -L "$_h" ] && grep -q php "$_d/user"
+}
+
+
 run_case 1  "Контракт сборки: build-package.sh, pkg/*, отсутствие rc.initial, актуальный INSTALL" t01
 run_case 2  "Отказ сборки при отсутствии совместимого pkg (без имитации)" t02
 run_case 3  "Отказ сборки при невалидной VERSION, наличии etc/rc.initial и инъекции ABI" t03
-run_case 4  "Реальная сборка pkg create (--target all и custom --no-repo): ABI, xmlstarlet, 16 файлов, SHA256SUMS" t04
-run_case 5  "Проверка архива и +MANIFEST: root:wheel, права 0755/0644 на все 16 файлов, без захвата системных каталогов" t05
+run_case 4  "Реальная сборка pkg create (--target all и custom --no-repo): ABI, xmlstarlet, 17 файлов, SHA256SUMS" t04
+run_case 5  "Проверка архива и +MANIFEST: root:wheel, права 0755/0644 на все 17 файлов, без захвата системных каталогов" t05
 run_case 6  "Создание локальных репозиториев pkg repo для CE 2.8 (FreeBSD 15) и CE 2.9 (FreeBSD 16)" t06
 run_case 7  "RED: pkg install без зависимости xmlstarlet в репозитории завершается отказом" t07
 run_case 8  "GREEN: установка из локального репозитория (xmlstarlet 1.6.1_1) сохраняет config.xml, SSH и rc.initial" t08
@@ -1536,6 +1566,7 @@ run_case 23 "Безопасная миграция legacy /etc/cron.d/context.pk
 run_case 24 "D-22: атомарная сборка repo (сохранность рабочего repo при сбое) и CE 2.9 OSVERSION=1600018" t24
 run_case 25 "D-20: проверка процесса и времени старта владельца pkg.busy" t25
 run_case 26 "ND-03: devd после отложенного перезапуска не наследует идентификатор запуска queue-runner" t26
+run_case 27 "1.6: загрузочный хук rc.custom_boot_early устанавливается и удаляется без потери пользовательского содержимого" t27
 
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]

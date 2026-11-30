@@ -265,6 +265,7 @@ if [ "$#" -eq 1 ]; then
     fi
     [ -n "$_descr" ] && printf '\tdescription: %s\n' "$_descr"
     [ -n "$_mac" ] && printf '\tether %s\n' "$_mac"
+    sed -n 's/^HW=//p' "$_f" | while IFS= read -r _hw; do printf '\thwaddr %s\n' "$_hw"; done
     grep '^IP=' "$_f" | while IFS='=' read -r _k _val; do
         _ip="${_val%%|*}"
         _mask="${_val#*|}"
@@ -1940,6 +1941,101 @@ t37() {
     t36_role opt2 dd && t36_role opt1 bb && t36_role opt3 cc
 }
 
+# ---------------------------------------------------------------- 38
+# 1.6: before pfSense reads config.xml, <if> follows the NIC hardware MAC after the OS
+# renumbered devices; roles, other settings and the rest of the file stay as they were.
+t38_xml() {
+    # Args: if of opt1, if of opt3, extra top-level XML.
+    cat > "$xml_file" <<EOF
+<?xml version="1.0"?>
+<pfsense>
+  <system>
+    <hostname>pfsense-test</hostname>
+    <domain>localdomain</domain>
+  </system>
+  <interfaces>
+    <wan><descr>WAN</descr><enable/><if>vtnet0</if><spoofmac>02:00:00:00:00:11</spoofmac></wan>
+    <lan><descr>LAN</descr><enable/><if>vtnet1</if></lan>
+    <opt1><descr>OPT1</descr><enable/><if>$1</if><spoofmac>02:00:00:00:00:BB</spoofmac><mtu>1400</mtu></opt1>
+    <opt3><descr>OPT3</descr><enable/><if>$2</if><spoofmac>02:00:00:00:00:cc</spoofmac></opt3>
+  </interfaces>
+  ${3:-}
+</pfsense>
+EOF
+}
+t38_setup() {
+    setup_sandbox "$1"
+    add_iface vtnet0 "02:00:00:00:00:11" UP "" "" ""
+    add_iface vtnet1 "02:00:00:00:00:22" UP "" "" ""
+    add_iface re0 "02:00:00:00:00:bb" UP "" "" ""
+    add_iface re1 "02:00:00:00:00:cc" UP "" "" ""
+    return 0
+}
+t38_run() {
+    PFCTX_CONFIG_XML="$xml_file" PFCTX_BACKUP_DIR="$d/backup" sh "$d/modules/iface-remap.sh"
+}
+t38() {
+    t38_setup t38 || return 1
+    t38_xml re1 re2
+    cp "$xml_file" "$d/orig.xml"
+    : > "$d/config.cache"
+    t38_run || return 1
+    [ "$(xsel '//interfaces/opt1/if' "$xml_file")" = "re0" ] \
+        && [ "$(xsel '//interfaces/opt3/if' "$xml_file")" = "re1" ] \
+        && [ "$(xsel '//interfaces/wan/if' "$xml_file")" = "vtnet0" ] \
+        && [ "$(xsel '//interfaces/lan/if' "$xml_file")" = "vtnet1" ] \
+        && [ "$(xsel '//interfaces/opt1/mtu' "$xml_file")" = "1400" ] \
+        && [ ! -e "$d/config.cache" ] || return 1
+    # Only the two <if> values differ from the original, which is kept as a backup.
+    "$REAL_XMLSTARLET" ed -u '//interfaces/opt1/if' -v re0 -u '//interfaces/opt3/if' -v re1 \
+        "$d/orig.xml" > "$d/want.xml" || return 1
+    cmp -s "$d/want.xml" "$xml_file" || return 1
+    cmp -s "$d/orig.xml" "$d/backup/"config.xml.* || return 1
+    xml_md5=$(file_md5 "$xml_file")
+    reset_counters
+    t38_run || return 1
+    [ "$(count_lines "$MV_COUNT_FILE")" -eq 0 ] && [ "$(file_md5 "$xml_file")" = "$xml_md5" ] || return 1
+    # A spoofed current MAC must not mislead the match: the hardware address wins.
+    printf 'MAC=02:00:00:00:00:cc\nHW=02:00:00:00:00:bb\nFLAGS=UP\n' > "$d/net/ifaces/re0"
+    printf 'MAC=02:00:00:00:00:bb\nHW=02:00:00:00:00:cc\nFLAGS=UP\n' > "$d/net/ifaces/re1"
+    t38_run || return 1
+    [ "$(file_md5 "$xml_file")" = "$xml_md5" ]
+}
+
+# ---------------------------------------------------------------- 39
+# 1.6 fail-safe: anything ambiguous leaves config.xml untouched and never fails the boot.
+t39_unchanged() {
+    xml_md5=$(file_md5 "$xml_file")
+    t38_run || return 1
+    [ "$(file_md5 "$xml_file")" = "$xml_md5" ]
+}
+t39() {
+    t38_setup t39 || return 1
+    # A role of a vanished NIC already uses the target name.
+    t38_xml re0 re2
+    sed -i 's/02:00:00:00:00:BB/02:00:00:00:00:99/' "$xml_file"
+    "$REAL_XMLSTARLET" ed -L -u '//interfaces/opt3/spoofmac' -v '02:00:00:00:00:bb' "$xml_file"
+    t39_unchanged || return 1
+    # A VLAN, QinQ or LAGG refers to a name that would move.
+    for _t39_x in '<vlans><vlan><if>re1</if><tag>5</tag></vlan></vlans>' \
+        '<qinqs><qinqentry><if>re2</if><tag>6</tag></qinqentry></qinqs>' \
+        '<laggs><lagg><members>vtnet9,re1</members></lagg></laggs>'; do
+        t38_xml re1 re2 "$_t39_x"
+        t39_unchanged || return 1
+    done
+    # Two NICs with the same hardware MAC.
+    t38_xml re1 re2
+    add_iface re2 "02:00:00:00:00:cc" UP "" "" ""
+    add_iface re3 "02:00:00:00:00:bb" UP "" "" ""
+    t39_unchanged || return 1
+    # Broken XML and a missing file.
+    printf '<pfsense><interfaces>' > "$xml_file"
+    t39_unchanged || return 1
+    rm -f "$xml_file"
+    t38_run && [ ! -e "$xml_file" ]
+}
+
+
 
 
 run_case 1  "Полная идемпотентность повторного неизменённого контекста" t01
@@ -1979,6 +2075,8 @@ run_case 34 "Сторонняя роль opt08 не ломает нумерац�
 run_case 35 "A7: аварийный лог без lock.sh показывает установленную версию" t35
 run_case 36 "OPT закреплён за MAC: удаление оставляет пропуск, новая карта занимает его" t36
 run_case 37 "OPT не сдвигается новой картой и переименованием устройства" t37
+run_case 38 "1.6: имена устройств в config.xml исправляются по аппаратному MAC до загрузки" t38
+run_case 39 "1.6: при неоднозначности config.xml не меняется и загрузка не прерывается" t39
 
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]

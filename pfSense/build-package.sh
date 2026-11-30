@@ -230,6 +230,7 @@ _bp_stage_tree() {
         usr/local/etc/rc.d/pfcontext.sh \
         etc/context.d/ContextOnly \
         etc/context.d/modules/ResizeZfs \
+        etc/context.d/modules/iface-remap.sh \
         etc/context.d/modules/pfctl_off \
         etc/context.d/modules/queue-runner.sh \
         etc/phpshellsessions/ChangePassTool; do
@@ -312,7 +313,7 @@ EOF
     done
 }
 
-# Verify built .pkg archive metadata, dependencies, and exact 16 packaged files via pkg info -F.
+# Verify built .pkg archive metadata, dependencies, and exact 17 packaged files via pkg info -F.
 # Args: $1 - pkg binary, $2 - .pkg path, $3 - expected version, $4 - expected ABI.
 # Returns: 0 or exits 1.
 _bp_verify_pkg() {
@@ -335,7 +336,7 @@ _bp_verify_pkg() {
 
     _bvp_files=$("$_bvp_bin" info -l -F "$_bvp_pkg" 2>/dev/null | sed -n 's/^[[:space:]]*\(\/.*\)$/\1/p')
     _bvp_cnt=$(printf '%s\n' "$_bvp_files" | grep -c '^/' || true)
-    [ "$_bvp_cnt" -eq 16 ] || _bp_die "Expected 16 packaged files, got $_bvp_cnt"
+    [ "$_bvp_cnt" -eq 17 ] || _bp_die "Expected 17 packaged files, got $_bvp_cnt"
     if printf '%s\n' "$_bvp_files" | grep -qE '^/etc/rc\.initial$'; then
         _bp_die "Forbidden /etc/rc.initial found inside package"
     fi

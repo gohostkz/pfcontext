@@ -1,0 +1,108 @@
+#!/bin/sh
+# =============================================================================
+# Script: modules/iface-remap.sh
+# Purpose: Early-boot repair of device names in config.xml (roadmap 1.6). After a
+#   NIC is removed, FreeBSD renumbers the remaining devices and pfSense stops at the
+#   console interface assignment. This rewrites only //interfaces/<role>/if to the
+#   device whose hardware MAC equals the role's <spoofmac>, before pfSense reads
+#   config.xml. Roles and all other settings are not changed.
+# Inputs: /etc/rc.custom_boot_early (no arguments); env overrides PFCTX_CONFIG_XML,
+#   PFCTX_BACKUP_DIR, PFCTX_CONFIG_LOCK, PFCTX_CONFIG_CACHE, PFCTX_LOG.
+# Outputs / Exit codes: always 0 - a failure or an ambiguous case leaves config.xml
+#   unchanged (logged) and must never interrupt the boot.
+# Dependencies: lock.sh, net-state.sh, sync-conf.sh, xml (xmlstarlet), ifconfig.
+# Modified system files: /cf/conf/config.xml (atomic, under /tmp/config.lock),
+#   /cf/conf/backup/config.xml.*, /tmp/config.cache (removed), /var/log/context.log.
+# Side effects: no network or service changes.
+# =============================================================================
+
+PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin:/root/bin
+# LOG, PFCTX_EVENT_TYPE and PFCTX_VERSION are read by the sourced modules.
+# shellcheck disable=SC2034
+LOG="${PFCTX_LOG:-/var/log/context.log}"
+xml_file="${PFCTX_CONFIG_XML:-/cf/conf/config.xml}"
+_ir_backup_dir="${PFCTX_BACKUP_DIR:-/cf/conf/backup}"
+# shellcheck disable=SC2034
+PFCTX_EVENT_TYPE="early-boot"
+
+for _ir_mod in lock.sh net-state.sh sync-conf.sh; do
+    [ -r "$(dirname -- "$0")/${_ir_mod}" ] || exit 0
+    # sync-conf.sh only defines its commit helpers when sourced by this script.
+    # shellcheck source=/dev/null
+    . "$(dirname -- "$0")/${_ir_mod}"
+done
+# shellcheck disable=SC2034
+PFCTX_VERSION=$(pfctx_read_version "$(dirname -- "$0")/..")
+
+# Log why config.xml is left as it is and finish successfully.
+# Args: $1 - reason. Never returns.
+_ir_skip() {
+    pfctx_log "WARN" "iface-remap" "SKIPPED" 0 "config.xml left unchanged: $1"
+    exit 0
+}
+
+[ -f "$xml_file" ] || exit 0
+command -v xml >/dev/null 2>&1 || _ir_skip "xmlstarlet is not available"
+_ir_hash=$(pfctx_file_hash "$xml_file") || _ir_skip "cannot read $xml_file"
+pfctx_validate_xml "$xml_file" || _ir_skip "$xml_file is not a valid pfSense configuration"
+
+# Inventory "mac device" of physical NICs. "hwaddr" is printed when the current address
+# differs from the hardware one, so it takes precedence over "ether".
+_ir_nics=""
+for _ir_if in $(ifconfig -l 2>/dev/null); do
+    pfctx_net_is_virtual_iface "$_ir_if" && continue
+    _ir_out=$(ifconfig "$_ir_if" 2>/dev/null) || _ir_skip "cannot query $_ir_if"
+    _ir_mac=$(printf '%s\n' "$_ir_out" | awk '$1=="ether"{e=$2} $1=="hwaddr"{h=$2} END{print tolower(h!="" ? h : e)}')
+    [ -n "$_ir_mac" ] && _ir_nics="${_ir_nics}${_ir_mac} ${_ir_if}
+"
+done
+[ -n "$_ir_nics" ] || _ir_skip "no physical network interfaces found"
+
+_ir_roles=$(xml sel -t -m '/pfsense/interfaces/*' -v 'local-name()' -n "$xml_file" 2>/dev/null) || _ir_skip "cannot list interface roles"
+[ -z "$(printf '%s\n' "$_ir_roles" | awk 'NF && seen[$0]++')" ] || _ir_skip "duplicate interface role"
+# Names used outside role assignments: moving them would leave these references behind.
+_ir_refs=$(xml sel -t -m '/pfsense/vlans/vlan/if|/pfsense/qinqs/qinqentry/if|/pfsense/laggs/lagg/members|/pfsense/ppps/ppp/ports' \
+    -v . -n "$xml_file" 2>/dev/null | tr ',' '\n') || true
+
+set --
+_ir_targets=""
+_ir_msg=""
+for _ir_role in $_ir_roles; do
+    _ir_old=$(xml sel -t -v "/pfsense/interfaces/${_ir_role}/if" "$xml_file" 2>/dev/null) || continue
+    [ -n "$_ir_old" ] || continue
+    pfctx_net_is_virtual_iface "$_ir_old" && continue
+    _ir_mac=$(xml sel -t -v "/pfsense/interfaces/${_ir_role}/spoofmac" "$xml_file" 2>/dev/null | tr '[:upper:]' '[:lower:]') || _ir_mac=""
+    _ir_new=""
+    if [ -n "$_ir_mac" ]; then
+        _ir_new=$(printf '%s' "$_ir_nics" | awk -v m="$_ir_mac" '$1==m {n++; d=$2} END {if (n>1) print "?"; else if (n==1) print d}')
+        [ "$_ir_new" != "?" ] || _ir_skip "several NICs have the hardware MAC of $_ir_role"
+    fi
+    _ir_targets="${_ir_targets}${_ir_new:-$_ir_old}
+"
+    if [ -n "$_ir_new" ] && [ "$_ir_new" != "$_ir_old" ]; then
+        if printf '%s\n' "$_ir_refs" | grep -qx "$_ir_old"; then
+            _ir_skip "$_ir_old of $_ir_role is also used by a VLAN, QinQ, LAGG or PPP entry"
+        fi
+        set -- "$@" -u "/pfsense/interfaces/${_ir_role}/if" -v "$_ir_new"
+        _ir_msg="${_ir_msg} ${_ir_role}:${_ir_old}->${_ir_new}"
+    fi
+done
+[ "$#" -gt 0 ] || exit 0
+[ -z "$(printf '%s' "$_ir_targets" | awk 'seen[$0]++')" ] || _ir_skip "two roles would share one device (${_ir_msg# })"
+
+# Keep the previous configuration, then commit an edited copy with the shared atomic writer.
+mkdir -p "$_ir_backup_dir" 2>/dev/null || _ir_skip "cannot create $_ir_backup_dir"
+_ir_stamp=$(date '+%Y-%m-%d_%H-%M-%S')
+cp -p "$xml_file" "${_ir_backup_dir}/config.xml.${_ir_stamp}.$$" 2>/dev/null || _ir_skip "cannot back up $xml_file"
+_ir_work=$(mktemp "${_ir_backup_dir}/.iface-remap.XXXXXX") || _ir_skip "cannot create a working copy"
+trap 'rm -f "$_ir_work"' EXIT
+if ! cp -p "$xml_file" "$_ir_work" || ! xml ed -L "$@" "$_ir_work" >/dev/null 2>&1; then
+    _ir_skip "cannot edit the working copy"
+fi
+if _cfg_commit_file "$_ir_work" "$_ir_hash"; then
+    pfctx_log "INFO" "iface-remap" "CHANGED" 0 "Device names updated by hardware MAC:${_ir_msg}"
+else
+    pfctx_log "ERROR" "iface-remap" "ERROR" 1 "Failed writing device names:${_ir_msg}"
+fi
+rm -f "$_ir_work"
+exit 0

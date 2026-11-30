@@ -14,7 +14,7 @@ Native FreeBSD `pkg(8)` package and local `pkg repo` for OpenNebula contextualiz
 ```mermaid
 flowchart LR
     A["pkg install / upgrade"] --> B["pkg-pre-install\nSet pfcontext.pkg.busy\nWait for active locks"]
-    B --> C["Install 16 files\n(root:wheel)"]
+    B --> C["Install 17 files\n(root:wheel)"]
     C --> D["pkg-post-install\nSync newsyslog, migrate legacy cron.pkgsave\nRefresh cron, schedule devd reload"]
     D --> E["queue-runner.sh (via cron)\nRestart devd outside pkg reaper"]
 ```
@@ -26,6 +26,7 @@ flowchart LR
 | Concurrency | `pkg-pre-install` / `pkg-pre-deinstall` set `/var/run/pfcontext.pkg.busy` (boot + PID + start time) and wait for `pfcontext.lock`, `pfcontext.resize.lock`, `pfcontext.boot.lock`, `pfcontext.boot.lock.worker`. |
 | `devd` & `cron` | Hooks verify PID ownership (PID-reuse safe), refresh `cron` (`touch /etc/cron.d` + `SIGHUP`), and avoid `PROC_REAP_KILL`: `install`/`upgrade` schedules `/sbin/devd -q -f /etc/pfSense-devd.conf` via `/var/run/pfcontext.devd.reload`; after `pkg delete`, restart `devd` manually (`pkill -TERM -x devd; /sbin/devd -q -f /etc/pfSense-devd.conf`). |
 | Legacy `context.pkgsave` | Purely legacy `/etc/cron.d/context.pkgsave` is archived to `/var/backups/pfcontext/`; mixed files are backed up there and legacy lines commented out (do not edit concurrently with `pkg`). |
+| Early boot hook | `install`/`upgrade` adds one marked line to `/etc/rc.custom_boot_early` that runs `iface-remap.sh` before pfSense reads `config.xml`; existing content is kept, and `pkg delete` removes only that line. A disabled, non-`/bin/sh` or symlinked file is left unchanged with a warning. Persistence across pfSense upgrades is not tested. |
 | Safe delete with `PFCTL=NO` | Removes `/var/run/pfctlcontext.pid` **without** calling `pfctl -e`, keeping admin access intact. Check rules before re-enabling `pf` or rebooting. |
 
 ---
@@ -47,11 +48,11 @@ Requires a real FreeBSD `pkg(8)` binary (`pkg` / `pkg-static` with `create` and 
 | `PFCTX_PKG_BIN=/path/to/pkg` | auto | Explicit path to FreeBSD `pkg` binary. |
 | `PFCTX_REPO_KEEP_OLD=1` | `0` | Keep older `.pkg` archives in `repo/` for rollback. |
 
-### Package Contents (16 files, `root:wheel`)
+### Package Contents (17 files, `root:wheel`)
 
 | Mode | Files |
 | --- | --- |
-| `0755` (6) | `/usr/local/etc/rc.d/pfcontext.sh`, `/etc/context.d/ContextOnly`, `/etc/context.d/modules/ResizeZfs`, `/etc/context.d/modules/pfctl_off`, `/etc/context.d/modules/queue-runner.sh`, `/etc/phpshellsessions/ChangePassTool` |
+| `0755` (7) | `/usr/local/etc/rc.d/pfcontext.sh`, `/etc/context.d/ContextOnly`, `/etc/context.d/modules/ResizeZfs`, `/etc/context.d/modules/iface-remap.sh`, `/etc/context.d/modules/pfctl_off`, `/etc/context.d/modules/queue-runner.sh`, `/etc/phpshellsessions/ChangePassTool` |
 | `0644` (10) | `/etc/context.d/VERSION`, `/etc/context.d/modules/{lock,net-state,pfctl,sync-conf,reload-iface,addsshkey}.sh`, `/etc/cron.d/context`, `/etc/devd/context.conf`, `/usr/local/etc/newsyslog.conf.d/pfcontext.conf` |
 
 Verify before publishing:
@@ -73,7 +74,7 @@ pkg info -l -F dist/pfsense-2.8-freebsd15/pfcontext-<VERSION>.pkg
 | Install (local repo) | `pkg update -f -r pfcontext-local && pkg install -y pfcontext` |
 | Install (direct `.pkg`, `xmlstarlet` present) | `pkg add /root/pfcontext-repo/pfcontext-<VERSION>.pkg` |
 | Upgrade (`0.4.28` → `0.4.29`) | `pkg update -f -r pfcontext-local && pkg upgrade -y pfcontext` |
-| Reinstall (restore 16 files) | `pkg install -f -y pfcontext` |
+| Reinstall (restore 17 files) | `pkg install -f -y pfcontext` |
 | Remove | `pkg delete -y pfcontext` |
 | Rollback (archive, same ABI) | `pkg add -f /path/to/pfcontext-<OLD_VERSION>.pkg` |
 | Rollback (local repo) | `pkg update -f -r pfcontext-local && pkg install -f -y -r pfcontext-local pfcontext-<OLD_VERSION>` |

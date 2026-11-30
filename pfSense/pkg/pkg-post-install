@@ -521,7 +521,37 @@ _ppi_sync_newsyslog() {
     return 0
 }
 
+# Add the early boot call of iface-remap.sh to /etc/rc.custom_boot_early (roadmap 1.6).
+# User content is preserved: the line goes right after a /bin/sh shebang. A disabled,
+# non-shell or symlinked file is left alone with a warning (never fails the install).
+# Args: none. Returns: 0.
+_ppi_install_boot_hook() {
+    _pbh_file="${_root}/etc/rc.custom_boot_early"
+    _pbh_cmd="/etc/context.d/modules/iface-remap.sh"
+    _pbh_line="if [ -x $_pbh_cmd ]; then $_pbh_cmd; fi # pfcontext-iface-remap"
+    [ -d "${_root}/etc" ] || return 0
+    if [ ! -e "$_pbh_file" ] && [ ! -L "$_pbh_file" ]; then
+        if printf '#!/bin/sh\n%s\n' "$_pbh_line" > "$_pbh_file" 2>/dev/null && chmod 0755 "$_pbh_file" 2>/dev/null; then
+            return 0
+        fi
+    elif [ -f "$_pbh_file" ] && [ ! -L "$_pbh_file" ]; then
+        grep -q 'pfcontext-iface-remap' "$_pbh_file" 2>/dev/null && return 0
+        if [ -x "$_pbh_file" ] && head -n 1 "$_pbh_file" | grep -Eq '^#![[:space:]]*/bin/sh([[:space:]]|$)'; then
+            _pbh_tmp="${_pbh_file}.pfctx.$$"
+            if cp -p "$_pbh_file" "$_pbh_tmp" 2>/dev/null \
+                && awk -v l="$_pbh_line" '{print} NR==1{print l}' "$_pbh_file" > "$_pbh_tmp" \
+                && mv -f "$_pbh_tmp" "$_pbh_file" 2>/dev/null; then
+                return 0
+            fi
+            rm -f "$_pbh_tmp" 2>/dev/null || true
+        fi
+    fi
+    printf '%s\n' "pfcontext: WARNING: ${_pbh_file} was not changed; add '${_pbh_cmd}' to it to keep interface names correct after NIC removal." >&2
+    return 0
+}
+
 _daemon_err=0
+_ppi_install_boot_hook
 _ppi_sync_newsyslog || _daemon_err=1
 _ppi_migrate_cron_pkgsave || _daemon_err=1
 if { [ -z "$_root" ] || [ "${PFCTX_PKG_TEST_DAEMONS:-0}" = "1" ]; } && [ "${PFCTX_PKG_NO_SERVICE_RELOAD:-0}" != "1" ]; then
