@@ -2185,6 +2185,133 @@ t43() {
     done
 }
 
+# ---------------------------------------------------------------- 44
+# pfSense stubs for the pfcontext playback scripts: config functions act on the sandbox XML.
+pfsense_stubs() {
+    mkdir -p "$d/inc" "$d/bin"
+    cat > "$d/inc/config.inc" <<'EOF'
+<?php
+function mock_xml($args) { $x = getenv('REAL_XML'); $f = getenv('MOCK_XML_FILE');
+    return array((string)shell_exec(escapeshellarg($x) . " $args " . escapeshellarg($f) . " 2>/dev/null"), $x, $f); }
+function mock_log($m) { file_put_contents(getenv('PHP_CALLS'), "$m\n", FILE_APPEND); }
+function config_read_file($a = false) {}
+function config_get_path($p, $default = null) {
+    list($n) = mock_xml("sel -t -v " . escapeshellarg("count(/pfsense/$p)"));
+    if (trim($n) === '0') { return $default; }
+    list($v) = mock_xml("sel -t -v " . escapeshellarg("/pfsense/$p")); return trim($v); }
+function config_del_path($p) { list(, $x, $f) = mock_xml("sel -t -v 1");
+    exec(escapeshellarg($x) . " ed -L -d " . escapeshellarg("/pfsense/$p") . " " . escapeshellarg($f)); }
+function config_set_path($p, $v) { config_del_path($p); list(, $x, $f) = mock_xml("sel -t -v 1");
+    $parts = explode('/', $p); $leaf = array_pop($parts); $cur = '/pfsense';
+    foreach ($parts as $part) {
+        list($n) = mock_xml("sel -t -v " . escapeshellarg("count($cur/$part)"));
+        if (trim($n) === '0') { exec(escapeshellarg($x) . " ed -L -s " . escapeshellarg($cur) . " -t elem -n $part " . escapeshellarg($f)); }
+        $cur .= "/$part"; }
+    exec(escapeshellarg($x) . " ed -L -s " . escapeshellarg($cur) . " -t elem -n $leaf -v " . escapeshellarg($v) . " " . escapeshellarg($f)); }
+function write_config($m) { mock_log("write_config $m"); }
+function filter_configure() { mock_log('filter_configure'); }
+function services_dhcpd_configure($f = 'all') { mock_log("services_dhcpd_configure $f"); }
+function send_event($e) { mock_log("send_event $e");
+    $pid = getenv('PFCTX_SSHD_PID');
+    if (config_get_path('system/ssh/enable') !== null) { file_put_contents($pid, getenv('MOCK_SSHD_LIVE_PID')); }
+    else { @unlink($pid); } }
+EOF
+    for _ps_f in functions.inc filter.inc services.inc; do : > "$d/inc/$_ps_f"; done
+    cat > "$d/bin/pfSsh.php" <<EOF
+#!/bin/sh
+case "\${2:-}" in
+    pfctxSshd|pfctxDhcpCleanup)
+        [ -n "\${MOCK_PLAYBACK_FAIL:-}" ] && exit 0
+        { printf '<?php\n'; cat "$SRC_DIR/etc/phpshellsessions/\$2"; } > "$d/inc/play.php"
+        exec "$PHP_REAL" -d "include_path=$d/inc" "$d/inc/play.php" ;;
+    *) exec "$MOCK_BIN/pfSsh.php" "\$@" ;;
+esac
+EOF
+    chmod +x "$d/bin/pfSsh.php"
+    export REAL_XML="$REAL_XMLSTARLET" PHP_CALLS="$d/php.calls" PFCTX_SSHD_PID="$d/sshd.pid"
+    : > "$PHP_CALLS"
+}
+t44() {
+    setup_sandbox t44
+    pfsense_stubs
+    unset MOCK_PLAYBACK_FAIL
+    sed -i "s|^PATH=.*|PATH=$d/bin:$MOCK_BIN:/usr/bin:/bin|" "$d/ContextOnly"
+    sleep 60 & export MOCK_SSHD_LIVE_PID=$!
+    t44_case() { if [ -n "$1" ]; then printf 'SSH_ENABLE="%s"\n' "$1" > "$d/mnt/context.sh"; else : > "$d/mnt/context.sh"; fi; : > "$PHP_CALLS"; }
+    t44_xml() { xcount '//system/ssh/enable' "$xml_file"; }
+    t44_ok=1
+    # Unset and unrecognized values never touch SSH.
+    t44_case ""; run_sandbox && [ "$(t44_xml)" -eq 0 ] && [ ! -s "$PHP_CALLS" ] || t44_ok=0
+    t44_case "maybe"; run_sandbox && [ ! -s "$PHP_CALLS" ] && grep -q "Unrecognized SSH_ENABLE" "$LOG" || t44_ok=0
+    # Enable once, then unchanged.
+    t44_case "yes"; run_sandbox && [ "$(t44_xml)" -eq 1 ] && grep -q '^send_event service reload sshd' "$PHP_CALLS" \
+        && grep -q '^filter_configure' "$PHP_CALLS" || t44_ok=0
+    t44_case "YES"; run_sandbox && [ ! -s "$PHP_CALLS" ] || t44_ok=0
+    # A failing pfSense call is an error, not success.
+    t44_case "NO"; export MOCK_PLAYBACK_FAIL=1; rc=0; run_sandbox || rc=$?
+    [ "$rc" -ne 0 ] && [ "$(t44_xml)" -eq 1 ] && grep -q 'Failed to disable SSH' "$LOG" || t44_ok=0
+    unset MOCK_PLAYBACK_FAIL
+    # Disable (the mock sshd listener receives SIGTERM), then unchanged.
+    t44_case "0"; run_sandbox && [ "$(t44_xml)" -eq 0 ] && [ ! -e "$PFCTX_SSHD_PID" ] || t44_ok=0
+    t44_case "NO"; run_sandbox && [ ! -s "$PHP_CALLS" ] || t44_ok=0
+    kill "$MOCK_SSHD_LIVE_PID" 2>/dev/null || true
+    [ "$t44_ok" -eq 1 ]
+}
+
+# ---------------------------------------------------------------- 45
+# One-time cleanup of the installer default LAN DHCP server by queue-runner.
+t45_xml() {
+    "$REAL_XMLSTARLET" ed -L -d '//dhcpd' -s /pfsense -t elem -n dhcpd -s //dhcpd -t elem -n lan \
+        -s //dhcpd/lan -t elem -n enable -s //dhcpd/lan -t elem -n range \
+        -s //dhcpd/lan/range -t elem -n from -v "$1" -s //dhcpd/lan/range -t elem -n to -v "$2" "$xml_file"
+    # Args $3/$4: DHCPv6 range start and router advertisement mode.
+    "$REAL_XMLSTARLET" ed -L -d '//dhcpdv6' -s /pfsense -t elem -n dhcpdv6 -s //dhcpdv6 -t elem -n lan \
+        -s //dhcpdv6/lan -t elem -n enable -s //dhcpdv6/lan -t elem -n range \
+        -s //dhcpdv6/lan/range -t elem -n from -v "${3:-::1000}" -s //dhcpdv6/lan/range -t elem -n to -v ::2000 \
+        -s //dhcpdv6/lan -t elem -n ramode -v "${4:-assist}" "$xml_file"
+}
+t45_run() {
+    PFCTX_DHCP_PENDING="$d/dhcp.pending" PFCTX_DHCP_DONE="$d/dhcp.done" PFCTX_BOOTING_FILE="$d/booting" \
+        PFCTX_DEVD_RELOAD_FILE="$d/devd.reload" PFCTX_RESIZE_LOCK="$d/resize.lock" sh "$d/modules/queue-runner.sh"
+}
+t45() {
+    setup_sandbox t45
+    pfsense_stubs
+    unset MOCK_PLAYBACK_FAIL
+    sed -i "s|^PATH=.*|PATH=$d/bin:$MOCK_BIN:/usr/bin:/bin|" "$d/modules/queue-runner.sh"
+    t45_xml 192.168.1.100 192.168.1.199
+    # Without a request nothing happens; during boot or on failure the request stays.
+    t45_run && [ ! -s "$PHP_CALLS" ] || return 1
+    : > "$d/dhcp.pending"; : > "$d/booting"
+    t45_run && [ -f "$d/dhcp.pending" ] && [ ! -s "$PHP_CALLS" ] || return 1
+    rm -f "$d/booting"
+    export MOCK_PLAYBACK_FAIL=1
+    t45_run; [ -f "$d/dhcp.pending" ] && [ ! -e "$d/dhcp.done" ] || return 1
+    unset MOCK_PLAYBACK_FAIL
+    t45_run && [ ! -e "$d/dhcp.pending" ] && [ -f "$d/dhcp.done" ] \
+        && [ "$(xcount '//dhcpd/lan/enable' "$xml_file")" -eq 0 ] \
+        && [ "$(xcount '//dhcpd/lan/range' "$xml_file")" -eq 0 ] \
+        && [ "$(xcount '//dhcpdv6/lan/enable' "$xml_file")" -eq 0 ] \
+        && [ "$(xcount '//dhcpdv6/lan/range' "$xml_file")" -eq 0 ] \
+        && [ "$(xsel '//dhcpdv6/lan/ramode' "$xml_file")" = "disabled" ] \
+        && [ "$(grep -c '^write_config' "$PHP_CALLS")" -eq 1 ] \
+        && grep -q '^services_dhcpd_configure all' "$PHP_CALLS" || return 1
+    # User-defined settings are left alone.
+    t45_again() { rm -f "$d/dhcp.done"; : > "$d/dhcp.pending"; : > "$PHP_CALLS"; t45_run && [ ! -e "$d/dhcp.pending" ] && [ -f "$d/dhcp.done" ]; }
+    t45_xml 10.0.0.10 10.0.0.20 ::5000; t45_again && [ ! -s "$PHP_CALLS" ] \
+        && [ "$(xcount '//dhcpd/lan/enable' "$xml_file")" -eq 1 ] \
+        && [ "$(xcount '//dhcpdv6/lan/enable' "$xml_file")" -eq 1 ] || return 1
+    # Each protocol is judged on its own; a changed advertisement mode is user configuration.
+    t45_xml 10.0.0.10 10.0.0.20; t45_again && [ "$(xcount '//dhcpd/lan/enable' "$xml_file")" -eq 1 ] \
+        && [ "$(xcount '//dhcpdv6/lan/enable' "$xml_file")" -eq 0 ] || return 1
+    t45_xml 192.168.1.100 192.168.1.199 ::1000 managed; t45_again \
+        && [ "$(xcount '//dhcpd/lan/enable' "$xml_file")" -eq 0 ] \
+        && [ "$(xcount '//dhcpdv6/lan/enable' "$xml_file")" -eq 1 ] \
+        && [ "$(xsel '//dhcpdv6/lan/ramode' "$xml_file")" = "managed" ] \
+        && grep -q '^services_dhcpd_configure inet' "$PHP_CALLS"
+}
+
+
 
 
 
@@ -2233,6 +2360,8 @@ run_case 40 "1.6: роли карт, удалённых при выключен�
 run_case 41 "1.6: без подтверждения удаления карты и для чужих ролей ничего не удаляется" t41
 run_case 42 "Во время загрузки pfSense запуски по событиям только ставятся в очередь" t42
 run_case 43 "Пересекающиеся подсети интерфейсов отмечаются предупреждением" t43
+run_case 44 "SSH_ENABLE включает и выключает SSH штатными средствами pfSense" t44
+run_case 45 "Одноразовое отключение стандартного DHCP LAN после установки" t45
 
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]

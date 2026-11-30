@@ -1,15 +1,15 @@
 # pfcontext roadmap
 
-Plan for developing and stabilizing `pfcontext` for pfSense CE 2.8.x (FreeBSD 15 amd64) and CE 2.9.x (FreeBSD 16 amd64). Work follows [AGENTS.md](AGENTS.md): small verifiable stages, with defect fixes and refactoring kept apart. Released changes are listed in [CHANGELOG.md](CHANGELOG.md).
+Plan for developing and stabilizing `pfcontext` for pfSense CE 2.9.x (FreeBSD 16 amd64). CE 2.8.x support ended on 2026-11-30. Work follows [AGENTS.md](AGENTS.md): small verifiable stages, with defect fixes and refactoring kept apart. Released changes are listed in [CHANGELOG.md](CHANGELOG.md).
 
 ## 1. Current state (2026-11-30)
 
 | Item | State |
 | --- | --- |
-| Version | `0.4.37`, pre-release, branch `builds` (`main` has `0.4.36`) |
+| Version | `0.4.39`, pre-release, branch `builds` (`main` has `0.4.36`) |
 | Automated tests | `FAIL_ON_SKIP=1 REQUIRE_REAL_XMLSTARLET=1 sh tests/run.sh`: 468 passed, 0 failed, 0 skipped (Linux, mocked FreeBSD tools) |
 | Checked on pfSense CE 2.9.2 (0.4.33–0.4.36) | upgrade, repeated runs, interface write without touching other XML nodes, NIC hot add and removal, filling a freed `optN`, reboot, device renaming at boot, boot after removing a NIC while powered off |
-| Not checked on a real system | CE 2.8.x, clean installation, DNS change, `TYPE` validation, shared-MAC virtual interfaces, duplicated roles, recovery after an interrupted operation |
+| Not checked on a real system | deployment from a saved image with new MACs, DNS change, `TYPE` validation, shared-MAC virtual interfaces, duplicated roles, recovery after an interrupted operation |
 | Static analysis (0.4.36) | ShellCheck: 29 findings in 17 shell files (see `CODE-9`) |
 
 ## 2. Principles
@@ -22,7 +22,7 @@ Plan for developing and stabilizing `pfcontext` for pfSense CE 2.8.x (FreeBSD 15
 6. Contracts C1–C3 and open decisions need approval before the corresponding stage.
 7. Commits, tags and publication happen only on explicit request.
 
-**Definition of done for every implementation stage:** a regression test that fails before the change and passes after it; `sh -n`, `dash -n`, ShellCheck, `php -l` (prepend `<?php` to playback scripts); code review; full test run with 0 failed and 0 skipped; `VERSION` raised by `0.0.01`; `CHANGELOG.md` and user documentation updated; packages and repositories built for both targets with verified `SHA256SUMS`.
+**Definition of done for every implementation stage:** a regression test that fails before the change and passes after it; `sh -n`, `dash -n`, ShellCheck, `php -l` (prepend `<?php` to playback scripts); code review; full test run with 0 failed and 0 skipped; `VERSION` raised by `0.0.01`; `CHANGELOG.md` and user documentation updated; the CE 2.9.x package and repository built with verified `SHA256SUMS`, and `packages/` updated.
 
 ## 3. Stages
 
@@ -57,14 +57,16 @@ Plan for developing and stabilizing `pfcontext` for pfSense CE 2.8.x (FreeBSD 15
 ### Open items of stage 1
 
 - [ ] **1.6 bridge references (P1, before stage 6):** removal does not check `bridges/bridged/members`, which refers to logical `optN` names; a removed role leaves a dangling member.
-- [ ] **1.6 follow-up verification:** persistence of the hook file across a pfSense upgrade; CE 2.8.x.
-- [ ] **Overlapping subnets (`0.4.37` passed on CE 2.9.2; first boot open):** on CE 2.9.2, replacing a NIC with one in the LAN subnet moved the connected route to the new OPT interface and cut LAN access while `pf` was enabled. Likely cause: an event run reconfigured NICs while `rc.bootup` was still setting them up from the previously read `config.xml`. `0.4.37` queues event runs while `/var/run/booting` exists and warns about overlapping subnets. The same replacement on the stand kept the route on LAN and access working. Still to check: first boot on a clean installation. Two interfaces in one subnet remain an invalid design.
+- [ ] **1.6 follow-up verification:** persistence of the hook file across a pfSense upgrade.
+- [ ] **Overlapping subnets (`0.4.37` passed on CE 2.9.2; first boot open):** on CE 2.9.2, replacing a NIC with one in the LAN subnet moved the connected route to the new OPT interface and cut LAN access while `pf` was enabled. Likely cause: an event run reconfigured NICs while `rc.bootup` was still setting them up from the previously read `config.xml`. `0.4.37` queues event runs while `/var/run/booting` exists and warns about overlapping subnets. The same replacement on the stand kept the route on LAN and access working. First reboot after a clean installation with unchanged addresses also passed. Two interfaces in one subnet remain an invalid design.
 - [ ] **1.6 known limits (decide whether to keep):** the prompt can still appear if WAN or LAN lost its NIC, the context is unreadable, a removed NIC's role was renamed, or a VLAN, QinQ, LAGG or PPP entry uses an affected device. Firewall rules and other references to a removed `optN` stay and apply to the NIC that takes the number later.
-- [ ] **MAC matching (to verify):** `ContextOnly` matches on the current `ether` address, while the early script prefers `hwaddr`. Check the effect when pfSense applies a saved `spoofmac` to a renamed device.
+- [ ] **MAC matching (reproduced in a sandbox, not on a VM; native test postponed on 2026-11-30):** `ContextOnly` matches on the current `ether` address, while pfSense applies the saved `spoofmac` at boot. If a VM is deployed from a saved image and gets other MACs, including new WAN/LAN MACs, the context is not applied and the run ends with exit code 0 without a warning. The early script already prefers `hwaddr`. Since `0.4.37` event runs no longer happen before pfSense sets up the interfaces, which may make this more likely. Earlier native tests replaced only OPT NICs.
 - [ ] **Virtual interface list (to verify):** `pfctx_net_is_virtual_iface` does not include `pppoe`, `ppp`, `l2tp`, `pptp`, `vxlan`, `epair` or `*_wlan`.
 - [ ] **CODE-8:** `pkg-post-install` recognizes one legacy `@reboot` form; another one is reported but no sample is available. Not blocking: builds 0.4.02–0.4.26 have no customer installations.
 - [ ] **CODE-9:** triage 29 ShellCheck findings (`SC2317` 9, `SC2016` 8, `SC2329` 5, `SC2015` 3, `SC2012`, `SC2086`, `SC2129`, `SC2154` 1 each) and justify every suppression. `SC2154` on `_cc_src_hash` in `ContextOnly` is expected: `sync-conf.sh` sets it.
 - [ ] Native checks for 1.2, 1.3 and 1.4.
+
+- [ ] **LAN DHCP and `SSH_ENABLE` (`0.4.38`, native check):** a fresh installation removes the installer default LAN DHCP pool once; `SSH_ENABLE` controls Secure Shell. Since `0.4.39` the installer DHCPv6 pool and its router advertisements are removed too.
 
 ## 5. Stage 2: optimization and test maintenance
 
@@ -116,7 +118,7 @@ Acceptance: `ContextOnly` remains one file; no safety check weakened; tests pass
 - Syntax: `BRIDGE1="eth0,eth1"`, any number `n >= 1` without leading zeros. `ethX` is context index `X`, resolved by MAC to one physical NIC and its assignment; interface order is never an identifier.
 - Validate everything before any change: syntax, at least two members (D6), one MAC and one NIC per member, no duplicates or overlap, no membership in another bridge or LAGG, not a VLAN parent, no IP/gateway/DHCP/VIP/route/`blockpriv`/`blockbogons` conflicts, equal MTU, no loss of management access.
 - First profile: dedicated L2 bridge. No automatic move of IP settings; members enabled without L3; STP off; global `pfil_member`/`pfil_bridge` unchanged; no permissive rules.
-- The bridge gets an `optN` with description `PFCTX_BRIDGE<n>` (letters, digits and `_`, at most 22 characters; CE 2.8.0 strips other characters), allocated after all physical, explicit and user roles. The marker format in `bridges/bridged` is confirmed in stage 5. Bridges without the marker are never changed.
+- The bridge gets an `optN` with description `PFCTX_BRIDGE<n>` (letters, digits and `_`, at most 22 characters; CE 2.8.0 sources show that other characters are stripped, confirm on 2.9.x), allocated after all physical, explicit and user roles. The marker format in `bridges/bridged` is confirmed in stage 5. Bridges without the marker are never changed.
 - Save members, assignment and `bridges/bridged` through the existing atomic path with the generation check. Apply with `interface_bridge_configure()` only when the target differs (it recreates the bridge and silently skips unassigned members), then verify membership with `ifconfig`.
 - An absent or empty `BRIDGEn` does not delete a bridge. Recovery (stage 6) extends the snapshot and write-ahead journal with bridge membership.
 
@@ -138,7 +140,7 @@ Acceptance: no entry point can bypass `Disable`; management access is never lost
 
 ### 5. Bridge design and validation
 
-- [ ] Confirm the pfSense contract on CE 2.8.x and 2.9.x: `bridges/bridged`, `interface_bridge_configure()`, WebGUI validation, `pfil` sysctls (Q9).
+- [ ] Confirm the pfSense contract on CE 2.9.x: `bridges/bridged`, `interface_bridge_configure()`, WebGUI validation, `pfil` sysctls (Q9).
 - [ ] Check on OpenNebula how L2 members are described with `NETWORK="YES"` (D7).
 - [ ] Parser and planner in `ContextOnly` without system changes; a valid `BRIDGEn` logs that creation is not implemented yet; add `BRIDGE*` to the rerun `unset` list.
 - [ ] New suite `test_bridge_plan.sh`.
@@ -160,17 +162,17 @@ Acceptance: bridges survive reboot, an unchanged context changes nothing, runtim
 - [ ] Agree on an explicit removal and move policy before implementing it.
 - [ ] New suite `test_bridge_recovery.sh` with fault injection; update documentation.
 
-### 8. Integration tests (CE 2.8.x and 2.9.x, isolated VMs with snapshots)
+### 8. Integration tests (CE 2.9.x, isolated VMs with snapshots)
 
 - [ ] Clean install, DNS change, recovery after interruption, hard reset, event bursts, missing ISO.
 - [ ] Early boot: on CE 2.9.2 `devd` runs `ContextOnly` and restarts services during boot, and the default gateway is briefly lost and then restored. Find the cause and decide whether to wait for boot completion (Q8).
-- [ ] All `PF_CONTEXT` modes and log levels; confirm on both versions that a reboot clears `/var/run`, including `pfcontext.policy.verified`.
+- [ ] All `PF_CONTEXT` modes and log levels; confirm that a reboot clears `/var/run`, including `pfcontext.policy.verified`.
 - [ ] Bridges in OpenNebula, including allowed and blocked transit traffic with VNet anti-spoofing and security groups recorded.
 
 ### 9. Release
 
 - [ ] Align `README.md`, `INSTALL.md`, `RELEASE_NOTES.md` and `tests/README.md` with the code.
-- [ ] Verify install, upgrade, rollback and removal for both packages, including preservation of the policy file, `config.xml`, SSH keys and `firstboot`.
+- [ ] Verify install, upgrade, rollback and removal of the package, including preservation of the policy file, `config.xml`, SSH keys and `firstboot`.
 
 ## 8. Open decisions
 
@@ -190,9 +192,10 @@ D5 is resolved (2026-11-29): an invalid `TYPE` logs a warning and gets a free OP
 
 ## 9. Next steps
 
-1. Investigate overlapping subnets and fix bridge references.
-2. Native checks for 1.2–1.4 and a clean installation.
-3. Start stage 2 with baseline measurements.
+1. Done on 2026-11-30: clean installation and first reboot on a new CE 2.9.x VM.
+2. Make the project CE 2.9.x only: remove the CE 2.8.x target from `build-package.sh`, its tests and `INSTALL.md`.
+3. Fix bridge references (1.6) and run the native checks for 1.2–1.4.
+4. Start stage 2 with baseline measurements.
 
 ## 10. Verification log
 
@@ -205,3 +208,5 @@ D5 is resolved (2026-11-29): an invalid `TYPE` logs a warning and gets a free OP
 | 2026-11-30 | 0.4.36, `471f4e7` | 468 passed. CE 2.9.2: boot after powered-off removal passed |
 | 2026-11-30 | 0.4.36, `9fed3c9` | CE 2.9.2: replacing a NIC (new MAC) within one power-off passed; with an overlapping subnet, LAN access was lost while `pf` was enabled |
 | 2026-11-30 | 0.4.37 | 470 passed. CE 2.9.2: event runs deferred during boot; NIC replacement in the LAN subnet kept the LAN route and access |
+| 2026-11-30 | 0.4.37, `9068e2a` | New CE 2.9.2 VM: installation from `packages/`, first contextualization (LAN, DNS, hostname, password, SSH key) and first reboot passed; `ResizeZfs` repaired the GPT backup header and grew the pool |
+| 2026-12-01 | 0.4.38–0.4.39 | 473 passed. CE 2.9.2 with 0.4.38: DHCP cleanup and unchanged `SSH_ENABLE=YES` passed. DHCPv6 cleanup (0.4.39) and SSH switching not checked on pfSense: the VM was unreachable |

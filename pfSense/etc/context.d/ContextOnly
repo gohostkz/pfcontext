@@ -21,14 +21,15 @@
 #   PFCTX_RESIZE_LOCK,
 #   PFCTX_RESOLV_CONF, PFCTX_VAR_ETC_DIR, PFCTX_MAX_DNS_SERVERS,
 #   PFCTX_PFSENSE_INC_DIR, PFCTX_DNS_RELOAD_CMD, PFCTX_DNS_PHP_BIN,
-#   PFCTX_DNS_PENDING_FILE, PFCTX_REQUIRE_DNS_RELOAD, PFCTX_LOG, PFCTX_LOG_DEBUG.
+#   PFCTX_DNS_PENDING_FILE, PFCTX_REQUIRE_DNS_RELOAD, PFCTX_SSHD_PID, PFCTX_LOG, PFCTX_LOG_DEBUG.
 # Outputs / Exit codes:
 #   0  - contextualization finished cleanly
 #   1  - snapshot/validation/lock/CD-ROM/missing context.sh/XML/sync/reload/recovery error
 #   75 - EX_TEMPFAIL: another ContextOnly holds the run lock, a package transaction runs, or
 #        pfSense is booting (event runs); the event was queued (unless PFCTX_NO_ENQUEUE_ON_BUSY=1)
 # Dependencies:
-#   etc/context.d/modules/{lock.sh,net-state.sh,pfctl.sh,sync-conf.sh,reload-iface.sh,addsshkey.sh},
+#   etc/context.d/modules/{lock.sh,net-state.sh,pfctl.sh,sync-conf.sh,reload-iface.sh,addsshkey.sh,sshd.sh},
+#   etc/phpshellsessions/pfctxSshd,
 #   etc/phpshellsessions/ChangePassTool, xml (xmlstarlet), php, ifconfig, route,
 #   netstat, mount/umount, pfSsh.php.
 # Modified system files:
@@ -310,7 +311,7 @@ _ctx_exec_rerun() {
     export PFCTX_RERUN_COUNT PFCTX_EVENT_TYPE PFCTX_LOCK_INHERITED _pfctx_rl_dir _pfctx_rl_pid PFCTX_RUN_ID PFCTX_CLAIMED_EVENTS PFCTX_CLAIM_GEN
     for _cer_v in WAN_GATEWAY PASSWORD PASSWORD_ROOT _pfctx_pw _pfctx_pw_root _ctx_target_pw \
                    BLOCK_PRIVATE_NETWORKS BLOCK_BOGON_NETWORKS \
-                   RC_RELOAD_ALL RC_RELOAD_IFACE RC_RELOAD_DNS SSH_PUBLIC_KEY PFCTL FIRST_BOOT SET_HOSTNAME \
+                   RC_RELOAD_ALL RC_RELOAD_IFACE RC_RELOAD_DNS SSH_PUBLIC_KEY SSH_ENABLE PFCTL FIRST_BOOT SET_HOSTNAME \
                    PASSWORD_SYNC_FAILED XML_SYNC_FAILED CONTEXT_ERROR XML_COMMIT_STATE \
                    XML_BASELINE_FILE XML_BASELINE_HASH XML_BASELINE_TRACKED \
                    PFCTX_DNS_LIST PFCTX_DNS_COUNT PFCTX_DNS_INVALID_TOKEN \
@@ -747,7 +748,7 @@ fi
 for _pfctx_pv in PATH TMPDIR CONTEXT_MOUNT CONTEXT_DEV CONTEXT_FILE xml_file backup_xml_file \
                  XML_BASELINE_FILE XML_BASELINE_HASH XML_BASELINE_TRACKED \
                  PASSWORD_SYNC_FAILED XML_SYNC_FAILED CONTEXT_ERROR XML_COMMIT_STATE LOG PFCTX_LOG PFCTX_LOG_DEBUG PID \
-                 PFCTX_CONFIG_LOCK PFCTX_LOCK_TIMEOUT PFCTX_CONFIG_CACHE PFCTX_FORCE_CHOWN AUTHORIZED_KEYS_FILE PFCTX_PF_PID_FILE \
+                 PFCTX_CONFIG_LOCK PFCTX_LOCK_TIMEOUT PFCTX_CONFIG_CACHE PFCTX_FORCE_CHOWN AUTHORIZED_KEYS_FILE PFCTX_PF_PID_FILE PFCTX_SSHD_PID \
                  PFCTX_FIRSTBOOT_FLAG FIRSTBOOT_FLAG PFCTX_BOOT_ID PFCTX_PKG_BUSY_FILE PFCTX_BOOTING_FILE PFCTX_RESIZE_LOCK \
                  PFCTX_RESOLV_CONF PFCTX_VAR_ETC_DIR PFCTX_MAX_DNS_SERVERS PFCTX_PFSENSE_INC_DIR PFCTX_DNS_RELOAD_CMD PFCTX_DNS_PHP_BIN PFCTX_DNS_PENDING_FILE PFCTX_APPLY_PENDING_FILE PFCTX_BACKUP_KEEP PFCTX_REQUIRE_DNS_RELOAD \
                  RC_RELOAD_DNS PFCTX_DNS_LIST PFCTX_DNS_COUNT \
@@ -771,7 +772,7 @@ if [ -f "$CONTEXT_FILE" ] && [ ! -L "$CONTEXT_FILE" ]; then
     for _pfctx_pv in PATH TMPDIR CONTEXT_MOUNT CONTEXT_DEV CONTEXT_FILE xml_file backup_xml_file \
                      XML_BASELINE_FILE XML_BASELINE_HASH XML_BASELINE_TRACKED \
                      PASSWORD_SYNC_FAILED XML_SYNC_FAILED CONTEXT_ERROR XML_COMMIT_STATE LOG PFCTX_LOG PFCTX_LOG_DEBUG PID \
-                     PFCTX_CONFIG_LOCK PFCTX_LOCK_TIMEOUT PFCTX_CONFIG_CACHE PFCTX_FORCE_CHOWN AUTHORIZED_KEYS_FILE PFCTX_PF_PID_FILE \
+                     PFCTX_CONFIG_LOCK PFCTX_LOCK_TIMEOUT PFCTX_CONFIG_CACHE PFCTX_FORCE_CHOWN AUTHORIZED_KEYS_FILE PFCTX_PF_PID_FILE PFCTX_SSHD_PID \
                      PFCTX_FIRSTBOOT_FLAG FIRSTBOOT_FLAG PFCTX_BOOT_ID PFCTX_PKG_BUSY_FILE PFCTX_BOOTING_FILE PFCTX_RESIZE_LOCK \
                      PFCTX_RESOLV_CONF PFCTX_VAR_ETC_DIR PFCTX_MAX_DNS_SERVERS PFCTX_PFSENSE_INC_DIR PFCTX_DNS_RELOAD_CMD PFCTX_DNS_PHP_BIN PFCTX_DNS_PENDING_FILE PFCTX_APPLY_PENDING_FILE PFCTX_BACKUP_KEEP PFCTX_REQUIRE_DNS_RELOAD \
                      RC_RELOAD_DNS PFCTX_DNS_LIST PFCTX_DNS_COUNT \
@@ -2424,6 +2425,10 @@ if [ -n "$_ctx_ssh_ready_hash" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ]; then
         pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Cannot safely clear SSH apply intent"
     fi
 fi
+
+# 5. Secure Shell on or off (SSH_ENABLE); runs after all pfcontext XML writes.
+# shellcheck disable=SC1091
+[ -n "${SSH_ENABLE:-}" ] && . /etc/context.d/modules/sshd.sh
 
 # FIRST RUN — EXECUTE ON FIRST INITIALIZATION OR WHEN FIRST_BOOT=YES
 # Persistent marker $FIRSTBOOT_FLAG is written atomically only after a clean run (no cron @reboot 180s hack).

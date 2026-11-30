@@ -47,6 +47,15 @@ if ! "$php_bin" -l "$PFCTX_TEST_TMPDIR/ChangePassTool.php"; then
     exit 1
 fi
 
+for playback in "$REPO_DIR"/etc/phpshellsessions/pfctx*; do
+    [ -e "$playback" ] || continue
+    { printf '%s\n' '<?php'; cat "$playback"; } > "$PFCTX_TEST_TMPDIR/playback.php"
+    if ! "$php_bin" -l "$PFCTX_TEST_TMPDIR/playback.php"; then
+        echo "ERROR: required PHP lint failed for $playback" >&2
+        exit 1
+    fi
+done
+
 found_suite=0
 for suite in "$SCRIPT_DIR"/test_*.sh; do
     [ -e "$suite" ] || continue

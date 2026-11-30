@@ -238,6 +238,12 @@ if [ "${PKG_UPGRADE:-}" != "true" ]; then
         fi
     fi
 
+    # A cleanup that never ran must not fire after a later reinstall check.
+    _dhcp_pending="${_root}/etc/context.d/dhcp.cleanup.pending"
+    if [ -f "$_dhcp_pending" ] && [ ! -L "$_dhcp_pending" ]; then
+        rm -f "$_dhcp_pending" 2>/dev/null || true
+    fi
+
     _pf_pid="${_varrun}/pfctlcontext.pid"
     if [ -f "$_pf_pid" ] && [ ! -L "$_pf_pid" ]; then
         printf '%s\n' "pfcontext: WARNING: PFCTL=NO marker (${_pf_pid}) was active during package removal." >&2

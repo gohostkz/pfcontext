@@ -1,0 +1,36 @@
+/*
+ * pfctxSshd
+ *
+ * pfcontext: enable or disable Secure Shell the same way the pfSense console menu does.
+ * The wanted state comes from the PFCTX_SSHD_WANT environment variable (enable|disable).
+ * Prints "PFCTX_SSHD:ok" only after the change was written and applied.
+ */
+
+require_once("config.inc");
+require_once("functions.inc");
+require_once("filter.inc");
+
+$want = getenv('PFCTX_SSHD_WANT');
+if ($want !== 'enable' && $want !== 'disable') {
+	echo "PFCTX_SSHD:bad_request\n";
+	return;
+}
+config_read_file(true);
+if ($want === 'enable') {
+	config_set_path('system/ssh/enable', 'enabled');
+} else {
+	config_del_path('system/ssh/enable');
+}
+write_config("pfcontext: SSH_ENABLE {$want}");
+send_event("service reload sshd");
+filter_configure();
+if ($want === 'disable') {
+	/* Stop only the listener; established sessions stay open. */
+	$pidfile = getenv('PFCTX_SSHD_PID') ?: '/var/run/sshd.pid';
+	$pid = file_exists($pidfile) ? (int)trim(file_get_contents($pidfile)) : 0;
+	if ($pid > 1 && function_exists('posix_kill')) {
+		posix_kill($pid, 15);
+		@unlink($pidfile);
+	}
+}
+echo "PFCTX_SSHD:ok\n";

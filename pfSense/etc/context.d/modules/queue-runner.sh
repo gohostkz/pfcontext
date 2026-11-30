@@ -14,7 +14,8 @@
 #   PFCTX_EVENT_DIR (default /var/run/pfcontext.events),
 #   PFCTX_CONTEXT_BIN (default /etc/context.d/ContextOnly),
 #   PFCTX_MODULES_DIR, PFCTX_LOG, PFCTX_NOW_EPOCH, PFCTX_VERSION,
-#   PFCTX_PKG_BUSY_FILE, PFCTX_DEVD_RELOAD_FILE (default /var/run/pfcontext.devd.reload).
+#   PFCTX_PKG_BUSY_FILE, PFCTX_DEVD_RELOAD_FILE (default /var/run/pfcontext.devd.reload),
+#   PFCTX_DHCP_PENDING, PFCTX_DHCP_DONE, PFCTX_BOOTING_FILE.
 # Outputs / Exit codes:
 #   0   - queues empty / only permanent failures or future retries / locks busy /
 #         or handlers completed (including rc=75 on concurrent race)
@@ -258,6 +259,36 @@ _qr_process_devd_reload() {
 
 _qr_devd_rc=0
 _qr_process_devd_reload || _qr_devd_rc=1
+
+# One-time removal of the installer default LAN DHCP and DHCPv6 settings, requested by a fresh package
+# installation. Runs outside the pkg(8) reaper, after boot and under the run lock; the
+# request is kept until pfSense confirms the result. Args: none. Returns: 0, or 1 on failure.
+_qr_dhcp_cleanup() {
+    _qdc_pending="${PFCTX_DHCP_PENDING:-/etc/context.d/dhcp.cleanup.pending}"
+    _qdc_done="${PFCTX_DHCP_DONE:-/etc/context.d/dhcp.cleanup.done}"
+    [ -f "$_qdc_pending" ] && [ ! -L "$_qdc_pending" ] || return 0
+    [ ! -e "${PFCTX_BOOTING_FILE:-/var/run/booting}" ] || return 0
+    _qdc_lrc=0
+    pfctx_flock_acquire "$PFCTX_RUN_LOCK" 0 9 _qr_rl 0644 || _qdc_lrc=$?
+    [ "$_qdc_lrc" -eq 0 ] || return 0
+    _qdc_rc=0
+    _qdc_out=$(pfSsh.php playback pfctxDhcpCleanup 9>&- 2>&1) || _qdc_rc=$?
+    case "$_qdc_out" in
+        *PFCTX_DHCP:cleaned*) _qdc_msg="removed the installer default LAN DHCP settings"; _qdc_res="CHANGED" ;;
+        *PFCTX_DHCP:kept*) _qdc_msg="LAN DHCP settings are not the installer default; kept"; _qdc_res="UNCHANGED" ;;
+        *) _qdc_msg="" ;;
+    esac
+    if [ -n "$_qdc_msg" ] && [ ! -L "$_qdc_done" ] && : > "$_qdc_done" && rm -f "$_qdc_pending"; then
+        pfctx_log "INFO" "queue-runner.sh" "$_qdc_res" 0 "One-time DHCP cleanup: $_qdc_msg"
+        pfctx_flock_release 9 _qr_rl
+        return 0
+    fi
+    pfctx_log "ERROR" "queue-runner.sh" "ERROR" "$_qdc_rc" "One-time DHCP cleanup failed; it will be retried"
+    pfctx_flock_release 9 _qr_rl
+    return 1
+}
+
+_qr_dhcp_cleanup || _qr_devd_rc=1
 
 if [ -L "$PFCTX_EVENT_DIR" ]; then
     pfctx_log "ERROR" "queue-runner.sh" "ERROR" 1 "Refusing symlink event queue dir $PFCTX_EVENT_DIR"

@@ -1,0 +1,37 @@
+/*
+ * pfctxDhcpCleanup
+ *
+ * pfcontext: one-time removal of the LAN address assignment services left by the pfSense
+ * installer: DHCP with pool 192.168.1.100-192.168.1.199, and DHCPv6 with pool ::1000-::2000
+ * together with "assist" router advertisements. Anything else is user configuration and is
+ * kept. Each protocol is checked separately.
+ * Prints "PFCTX_DHCP:cleaned" or "PFCTX_DHCP:kept".
+ */
+
+require_once("config.inc");
+require_once("functions.inc");
+require_once("services.inc");
+
+config_read_file(true);
+$v4 = config_get_path('dhcpd/lan/range/from') === '192.168.1.100'
+    && config_get_path('dhcpd/lan/range/to') === '192.168.1.199';
+$v6 = config_get_path('dhcpdv6/lan/range/from') === '::1000'
+    && config_get_path('dhcpdv6/lan/range/to') === '::2000'
+    && config_get_path('dhcpdv6/lan/ramode') === 'assist';
+if (!$v4 && !$v6) {
+	echo "PFCTX_DHCP:kept\n";
+	return;
+}
+if ($v4) {
+	config_del_path('dhcpd/lan/enable');
+	config_del_path('dhcpd/lan/range');
+}
+if ($v6) {
+	config_del_path('dhcpdv6/lan/enable');
+	config_del_path('dhcpdv6/lan/range');
+	config_set_path('dhcpdv6/lan/ramode', 'disabled');
+}
+write_config("pfcontext: removed the installer default LAN DHCP settings");
+/* "all" also reconfigures router advertisements. */
+services_dhcpd_configure($v6 ? 'all' : 'inet');
+echo "PFCTX_DHCP:cleaned\n";

@@ -550,7 +550,21 @@ _ppi_install_boot_hook() {
     return 0
 }
 
+# Ask queue-runner.sh for the one-time cleanup of the installer default LAN DHCP server
+# on a fresh installation only (never on upgrade, never twice). Args: none. Returns: 0.
+_ppi_request_dhcp_cleanup() {
+    [ "${PKG_UPGRADE:-}" != "true" ] || return 0
+    _prd_dir="${_root}/etc/context.d"
+    [ -d "$_prd_dir" ] && [ ! -L "$_prd_dir" ] || return 0
+    _prd_pending="${_prd_dir}/dhcp.cleanup.pending"
+    [ ! -e "${_prd_dir}/dhcp.cleanup.done" ] && [ ! -e "$_prd_pending" ] && [ ! -L "$_prd_pending" ] || return 0
+    : > "$_prd_pending" 2>/dev/null \
+        || printf '%s\n' "pfcontext: WARNING: unable to request the one-time DHCP cleanup (${_prd_pending})." >&2
+    return 0
+}
+
 _daemon_err=0
+_ppi_request_dhcp_cleanup
 _ppi_install_boot_hook
 _ppi_sync_newsyslog || _daemon_err=1
 _ppi_migrate_cron_pkgsave || _daemon_err=1

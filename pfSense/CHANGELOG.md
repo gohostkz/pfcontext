@@ -2,6 +2,17 @@
 
 Short history of pfcontext. Versions 0.4.02–0.4.26 were experimental development builds without customer installations; upgrade compatibility is guaranteed only starting from the first published stable release. "Not tested" means no run on a real pfSense system.
 
+## [0.4.39] - 2026-12-01
+- The one-time cleanup of a fresh installation also removes the installer default LAN DHCPv6 server (pool `::1000`–`::2000`) and disables its `assist` router advertisements. DHCP and DHCPv6 are checked separately; other settings are kept.
+- 473 automated test cases passed in a full run. The DHCPv6 cleanup is not tested on a real system.
+
+## [0.4.38] - 2026-12-01
+- New context variable `SSH_ENABLE` (`YES`/`NO`) turns Secure Shell on or off; unset leaves it unchanged.
+- A fresh installation once removes the installer default LAN DHCP server (pool `192.168.1.100`–`192.168.1.199`); upgrades and user-defined pools are not touched.
+- The package now contains 20 files.
+- On pfSense CE 2.9.2: DHCP cleanup and `SSH_ENABLE=YES` with SSH already on passed; switching SSH is not tested.
+- pfSense CE 2.8.x is no longer supported; its package was removed from `packages/`.
+
 ## [0.4.37] - 2026-11-30
 - Fixed: runs triggered by `devd` or the queue no longer reconfigure the network while pfSense is booting; they are queued and applied once by the boot service. Reconfiguring during boot could move the LAN route to another interface and cut access.
 - A warning is logged when two interfaces in the context have overlapping subnets.

@@ -233,14 +233,16 @@ _bp_stage_tree() {
         etc/context.d/modules/iface-remap.sh \
         etc/context.d/modules/pfctl_off \
         etc/context.d/modules/queue-runner.sh \
-        etc/phpshellsessions/ChangePassTool; do
+        etc/phpshellsessions/ChangePassTool \
+        etc/phpshellsessions/pfctxDhcpCleanup \
+        etc/phpshellsessions/pfctxSshd; do
         _bst_s="${_bst_src}/${_bst_rel}"
         _bst_d="${_bst_stage}/${_bst_rel}"
         [ -f "$_bst_s" ] && [ ! -L "$_bst_s" ] || _bp_die "Missing required executable file: $_bst_s"
         mkdir -p "$(dirname -- "$_bst_d")"
         install -m 0755 "$_bst_s" "$_bst_d"
         case "$_bst_rel" in
-            *ChangePassTool) ;;
+            etc/phpshellsessions/*) ;;
             *) sh -n "$_bst_d" || _bp_die "Syntax check failed (sh -n): $_bst_rel" ;;
         esac
         printf '@(root,wheel,0755) /%s\n' "$_bst_rel" >> "$_bst_plist"
@@ -254,6 +256,7 @@ _bp_stage_tree() {
         etc/context.d/modules/net-state.sh \
         etc/context.d/modules/pfctl.sh \
         etc/context.d/modules/reload-iface.sh \
+        etc/context.d/modules/sshd.sh \
         etc/context.d/modules/sync-conf.sh \
         etc/cron.d/context \
         etc/devd/context.conf \
@@ -313,7 +316,7 @@ EOF
     done
 }
 
-# Verify built .pkg archive metadata, dependencies, and exact 17 packaged files via pkg info -F.
+# Verify built .pkg archive metadata, dependencies, and exact 20 packaged files via pkg info -F.
 # Args: $1 - pkg binary, $2 - .pkg path, $3 - expected version, $4 - expected ABI.
 # Returns: 0 or exits 1.
 _bp_verify_pkg() {
@@ -336,7 +339,7 @@ _bp_verify_pkg() {
 
     _bvp_files=$("$_bvp_bin" info -l -F "$_bvp_pkg" 2>/dev/null | sed -n 's/^[[:space:]]*\(\/.*\)$/\1/p')
     _bvp_cnt=$(printf '%s\n' "$_bvp_files" | grep -c '^/' || true)
-    [ "$_bvp_cnt" -eq 17 ] || _bp_die "Expected 17 packaged files, got $_bvp_cnt"
+    [ "$_bvp_cnt" -eq 20 ] || _bp_die "Expected 20 packaged files, got $_bvp_cnt"
     if printf '%s\n' "$_bvp_files" | grep -qE '^/etc/rc\.initial$'; then
         _bp_die "Forbidden /etc/rc.initial found inside package"
     fi

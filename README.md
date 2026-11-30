@@ -1,6 +1,6 @@
 # pfcontext
 
-OpenNebula VM contextualization package for **pfSense CE 2.8.x (FreeBSD 15 amd64)** and **pfSense CE 2.9.x (FreeBSD 16 amd64)**.
+OpenNebula VM contextualization package for **pfSense CE 2.9.x (FreeBSD 16 amd64)**. CE 2.8.x is not supported.
 
 ## Installation
 
@@ -8,14 +8,14 @@ On pfSense CE 2.9.x, as `root`:
 
 ```sh
 pkg install -y xmlstarlet
-pkg add https://raw.githubusercontent.com/gohostkz/pfcontext/builds/packages/pfcontext-0.4.37-freebsd16.pkg
+pkg add https://raw.githubusercontent.com/gohostkz/pfcontext/builds/packages/pfcontext-0.4.39-freebsd16.pkg
 ```
 
-For CE 2.8.x (not tested on a real system) use `freebsd15` instead of `freebsd16`. Contextualization runs at the next boot; to run it now: `/etc/context.d/ContextOnly`.
+Contextualization runs at the next boot; to run it now: `/etc/context.d/ContextOnly`.
 
 [Packages](packages/) · [Checksums](packages/SHA256SUMS) · [What changed](RELEASE_NOTES.md) · [History](pfSense/CHANGELOG.md) · [Upgrade, removal, rollback](pfSense/INSTALL.md) · [Roadmap](pfSense/ROADMAP.md)
 
-> Status: 0.4.37 is a pre-release. Interface changes and reboots were checked on real pfSense CE 2.9.2 with versions 0.4.33–0.4.37. A clean installation, including the first boot of a new VM, and a DNS change have not been verified. CE 2.8.x has not been tested on a real system.
+> Status: 0.4.37 is a pre-release. Interface changes and reboots were checked on real pfSense CE 2.9.2 with versions 0.4.33–0.4.37. A clean installation and reboot were checked on 2.9.2 with 0.4.37; the DHCPv6 cleanup and switching SSH on and off have not been verified on pfSense, and deployment from a saved image with new MAC addresses has not been verified.
 
 ## Purpose
 
@@ -73,12 +73,15 @@ Before pfSense checks interfaces at boot, an early script updates device names i
 
 | Variable | Values | Default | Behaviour |
 | --- | --- | --- | --- |
+| `SSH_ENABLE` | `YES`/`1`, `NO`/`0` (case-insensitive) | not set | `YES` enables Secure Shell, `NO` disables it (established sessions stay open). Unset or empty: SSH is not touched. Other values only log a warning. |
 | `PFCTL` | `YES`/`1`, `NO`/`0` (case-insensitive) | not set | `NO` **disables** `pf` and keeps it disabled; `YES` enables it. **Unset or empty: `pf` is not touched** (since 0.4.29; earlier versions disabled it). Other values change nothing. An earlier `NO` stays in effect until `YES` or a reboot. |
 | `BLOCK_PRIVATE_NETWORKS` | `YES`, `NO` | `YES` | `YES` blocks private networks on WAN. |
 | `BLOCK_BOGON_NETWORKS` | `YES`, `NO` | `YES` | `YES` blocks bogon networks on WAN. |
 | `RC_RELOAD_IFACE` | `YES`, `NO` | `NO` | `YES` forces an interface restart (done automatically when interfaces change). |
 | `RC_RELOAD_ALL` | `YES`, `NO` | `NO` | `YES` forces a full service reload. |
 | `FIRST_BOOT` | `YES`, `NO` | `NO` | Reserved: forces the first-boot block, which currently performs no extra actions. |
+
+**LAN DHCP:** on a fresh installation pfcontext once removes the installer defaults: the DHCP server with pool `192.168.1.100`–`192.168.1.199`, and the DHCPv6 server with pool `::1000`–`::2000` together with its router advertisements. Other settings are kept. After that DHCP is yours to configure.
 
 Disk: the root GPT ZFS/UFS partition is expanded automatically; no variables are required.
 
@@ -87,8 +90,8 @@ Disk: the root GPT ZFS/UFS partition is expanded automatically; no variables are
 See [pfSense/INSTALL.md](pfSense/INSTALL.md) for full build, installation, upgrade, rollback, and legacy migration instructions.
 
 ```sh
-# Build packages and local repos for both CE 2.8.x and CE 2.9.x
-cd pfSense && ./build-package.sh
+# Build the package and local repo for CE 2.9.x
+cd pfSense && ./build-package.sh --target ce29
 
 # Run full isolated regression suite
 cd pfSense && FAIL_ON_SKIP=1 REQUIRE_REAL_XMLSTARLET=1 sh tests/run.sh
