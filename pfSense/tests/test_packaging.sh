@@ -281,7 +281,7 @@ t03() {
 }
 
 # ---------------------------------------------------------------- 4
-# Real pkg create output + --no-repo option: manifest, ABI, xmlstarlet, 15 files, valid SHA256SUMS
+# Real pkg create output + --no-repo option: manifest, ABI, xmlstarlet, 17 files, valid SHA256SUMS
 t04() {
     [ -s "$SHARED_PKG" ] && [ -s "${SHARED_PKG}.sha256" ] \
         && [ -s "$SHARED_PKG_29" ] && [ -s "${SHARED_PKG_29}.sha256" ] \
@@ -376,7 +376,7 @@ t07() {
 }
 
 # ---------------------------------------------------------------- 8
-# GREEN install from local pkg repo (with xmlstarlet 1.6.1_1): all 15 files installed, config/SSH/rc.initial untouched
+# GREEN install from local pkg repo (with xmlstarlet 1.6.1_1): all 17 files installed, config/SSH/rc.initial untouched
 t08() {
     _d="$TMPDIR_ROOT/t08"
     mkdir -p "$_d/repo"

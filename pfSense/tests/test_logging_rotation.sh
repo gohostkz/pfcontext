@@ -838,7 +838,7 @@ t12() {
 # ---------------------------------------------------------------- 13
 # Packaging integration: newsyslog config in .pkg, upgrade/delete keep logs & rotated archives & backups
 t13() {
-    [ -n "$PKG_REAL" ] && "$PKG_REAL" help create >/dev/null 2>&1 || return 0
+    [ -n "$PKG_REAL" ] && "$PKG_REAL" help create >/dev/null 2>&1 || return 77
     _d="$TMPDIR_ROOT/t13"
     mkdir -p "$_d/out" "$_d/repo" "$_d/repos" "$_d/root/var/db/pkg" "$_d/root/var/cache/pkg" \
         "$_d/root/cf/conf/backup" "$_d/root/var/log" "$_d/root/var/run" \
@@ -893,6 +893,9 @@ EOF
 # INSTALL & documentation consistency: no mass deletion of logs/backups, accurate diagnostics & rotation docs
 t14() {
     [ -f "$INSTALL_DOC" ] && [ -f "$TESTS_README" ] || return 1
+    # The documented package file count must match the one build-package.sh enforces.
+    _t14_n=$(sed -n 's/.*"$_bvp_cnt" -eq \([0-9][0-9]*\) .*/\1/p' "$SRC_DIR/build-package.sh")
+    [ -n "$_t14_n" ] && grep -Fq "Package Contents ($_t14_n files" "$INSTALL_DOC" || return 1
     ! grep -qE 'find[[:space:]]+/var/log.*-exec[[:space:]]+rm|rm[[:space:]]+-rf?[[:space:]]+/cf/conf/backup/\*' "$INSTALL_DOC" || return 1
 
     grep -q 'newsyslog' "$INSTALL_DOC" \
@@ -901,7 +904,6 @@ t14() {
         && grep -q 'JBCN' "$INSTALL_DOC" \
         && grep -q 'PFCTX_LOG_DEBUG=1' "$INSTALL_DOC" \
         && grep -q 'pfcontext.sh status' "$INSTALL_DOC" \
-        && grep -q '16' "$INSTALL_DOC" \
         && grep -q 'test_logging_rotation.sh' "$TESTS_README"
 }
 
@@ -1119,8 +1121,12 @@ EOF
 
 run_case() {
     num="$1"; title="$2"; fn="$3"
-    if ( "$fn" ) > "$TMPDIR_ROOT/case_$num.out" 2>&1; then
+    _rc_case=0
+    ( "$fn" ) > "$TMPDIR_ROOT/case_$num.out" 2>&1 || _rc_case=$?
+    if [ "$_rc_case" -eq 0 ]; then
         report_case "$num" "$title" "PASS" "ok"
+    elif [ "$_rc_case" -eq 77 ]; then
+        report_case "$num" "$title" "SKIP" "dependency_missing"
     else
         report_case "$num" "$title" "FAIL" "assertion_failed"
         [ -n "${PFCTX_DEBUG:-}" ] && sed 's/^/    | /' "$TMPDIR_ROOT/case_$num.out"

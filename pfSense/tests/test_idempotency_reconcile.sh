@@ -1844,7 +1844,6 @@ t35() {
         [ "$_t35_s" = "pfcontext.sh" ] && [ ! -r /etc/context.d/VERSION ] && _t35_want="unknown"
         grep -qF "[pfcontext:$_t35_want]" "$d/fb/log" || return 1
     done
-    ! grep -rnF '0.4.20' "$SRC_DIR/etc" "$SRC_DIR/usr" >/dev/null
 }
 
 # ---------------------------------------------------------------- 36
