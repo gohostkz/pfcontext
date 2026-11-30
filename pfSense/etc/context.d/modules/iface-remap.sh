@@ -3,14 +3,19 @@
 # Script: modules/iface-remap.sh
 # Purpose: Early-boot repair of device names in config.xml (roadmap 1.6). After a
 #   NIC is removed, FreeBSD renumbers the remaining devices and pfSense stops at the
-#   console interface assignment. This rewrites only //interfaces/<role>/if to the
-#   device whose hardware MAC equals the role's <spoofmac>, before pfSense reads
-#   config.xml. Roles and all other settings are not changed.
+#   console interface assignment. Before pfSense reads config.xml, this
+#   1. rewrites //interfaces/<role>/if to the device whose hardware MAC equals the
+#      role's <spoofmac>;
+#   2. removes an optN role of a NIC removed while the VM was off. Required: a physical
+#      device, descr "OPTN" (as written by pfcontext), and a <spoofmac> found neither on
+#      a NIC nor in the context disk, which must describe at least one present NIC.
+#   WAN, LAN and all other settings are not changed.
 # Inputs: /etc/rc.custom_boot_early (no arguments); env overrides PFCTX_CONFIG_XML,
-#   PFCTX_BACKUP_DIR, PFCTX_CONFIG_LOCK, PFCTX_CONFIG_CACHE, PFCTX_LOG.
+#   PFCTX_BACKUP_DIR, PFCTX_CONTEXT_DEV, PFCTX_CONFIG_LOCK, PFCTX_CONFIG_CACHE,
+#   PFCTX_LOG.
 # Outputs / Exit codes: always 0 - a failure or an ambiguous case leaves config.xml
 #   unchanged (logged) and must never interrupt the boot.
-# Dependencies: lock.sh, net-state.sh, sync-conf.sh, xml (xmlstarlet), ifconfig.
+# Dependencies: lock.sh, net-state.sh, sync-conf.sh, xml (xmlstarlet), ifconfig, tar.
 # Modified system files: /cf/conf/config.xml (atomic, under /tmp/config.lock),
 #   /cf/conf/backup/config.xml.*, /tmp/config.cache (removed), /var/log/context.log.
 # Side effects: no network or service changes.
@@ -22,6 +27,8 @@ PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin:/root/bin
 LOG="${PFCTX_LOG:-/var/log/context.log}"
 xml_file="${PFCTX_CONFIG_XML:-/cf/conf/config.xml}"
 _ir_backup_dir="${PFCTX_BACKUP_DIR:-/cf/conf/backup}"
+# Same device ContextOnly mounts; bsdtar reads the ISO without mounting it.
+_ir_ctx_dev="${PFCTX_CONTEXT_DEV:-/dev/cd0}"
 # shellcheck disable=SC2034
 PFCTX_EVENT_TYPE="early-boot"
 
@@ -64,6 +71,43 @@ _ir_roles=$(xml sel -t -m '/pfsense/interfaces/*' -v 'local-name()' -n "$xml_fil
 _ir_refs=$(xml sel -t -m '/pfsense/vlans/vlan/if|/pfsense/qinqs/qinqentry/if|/pfsense/laggs/lagg/members|/pfsense/ppps/ppp/ports' \
     -v . -n "$xml_file" 2>/dev/null | tr ',' '\n') || true
 
+# Succeed when the context disk proves that MAC $1 is no longer assigned to this VM: it is
+# readable, describes at least one present NIC and does not mention $1. Read once, never
+# executed. Args: $1 - lowercased MAC. Returns: 0 if proven absent, 1 otherwise.
+_ir_ctx_loaded=0
+_ir_ctx_macs=""
+_ir_gone_from_context() {
+    if [ "$_ir_ctx_loaded" -eq 0 ]; then
+        _ir_ctx_loaded=1
+        _ir_found=$(tar -xOf "$_ir_ctx_dev" context.sh 2>/dev/null | tr '[:upper:]' '[:lower:]' \
+            | grep -Eo '([0-9a-f]{2}:){5}[0-9a-f]{2}') || _ir_found=""
+        for _ir_m in $_ir_found; do
+            if printf '%s' "$_ir_nics" | grep -q "^${_ir_m} "; then
+                _ir_ctx_macs=" $(printf '%s' "$_ir_found" | tr '\n' ' ') "
+                break
+            fi
+        done
+        [ -n "$_ir_ctx_macs" ] \
+            || pfctx_log "WARN" "iface-remap" "SKIPPED" 0 "No usable context on $_ir_ctx_dev; assignments of missing NICs are kept"
+    fi
+    [ -n "$_ir_ctx_macs" ] || return 1
+    case "$_ir_ctx_macs" in
+        *" $1 "*) return 1 ;;
+    esac
+    return 0
+}
+
+# Succeed for an optN role that still has the description pfcontext gives it (a renamed role
+# is treated as user-owned). Args: $1 - role. Returns: 0 if it may be removed, 1 otherwise.
+_ir_is_removable_role() {
+    case "$1" in
+        opt[1-9]|opt[1-9][0-9]|opt[1-9][0-9][0-9]|opt[1-9][0-9][0-9][0-9]) ;;
+        *) return 1 ;;
+    esac
+    _ir_descr=$(xml sel -t -v "/pfsense/interfaces/$1/descr" "$xml_file" 2>/dev/null) || return 1
+    [ "$_ir_descr" = "$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]')" ]
+}
+
 set --
 _ir_targets=""
 _ir_msg=""
@@ -76,6 +120,15 @@ for _ir_role in $_ir_roles; do
     if [ -n "$_ir_mac" ]; then
         _ir_new=$(printf '%s' "$_ir_nics" | awk -v m="$_ir_mac" '$1==m {n++; d=$2} END {if (n>1) print "?"; else if (n==1) print d}')
         [ "$_ir_new" != "?" ] || _ir_skip "several NICs have the hardware MAC of $_ir_role"
+    fi
+    if [ -n "$_ir_mac" ] && [ -z "$_ir_new" ] && _ir_is_removable_role "$_ir_role" \
+        && _ir_gone_from_context "$_ir_mac"; then
+        if printf '%s\n' "$_ir_refs" | grep -qx "$_ir_old"; then
+            _ir_skip "$_ir_old of $_ir_role is also used by a VLAN, QinQ, LAGG or PPP entry"
+        fi
+        set -- "$@" -d "/pfsense/interfaces/${_ir_role}"
+        _ir_msg="${_ir_msg} removed ${_ir_role} (${_ir_old}, ${_ir_mac});"
+        continue
     fi
     _ir_targets="${_ir_targets}${_ir_new:-$_ir_old}
 "
@@ -100,9 +153,9 @@ if ! cp -p "$xml_file" "$_ir_work" || ! xml ed -L "$@" "$_ir_work" >/dev/null 2>
     _ir_skip "cannot edit the working copy"
 fi
 if _cfg_commit_file "$_ir_work" "$_ir_hash"; then
-    pfctx_log "INFO" "iface-remap" "CHANGED" 0 "Device names updated by hardware MAC:${_ir_msg}"
+    pfctx_log "INFO" "iface-remap" "CHANGED" 0 "Interface assignments updated by hardware MAC:${_ir_msg}"
 else
-    pfctx_log "ERROR" "iface-remap" "ERROR" 1 "Failed writing device names:${_ir_msg}"
+    pfctx_log "ERROR" "iface-remap" "ERROR" 1 "Failed writing interface assignments:${_ir_msg}"
 fi
 rm -f "$_ir_work"
 exit 0

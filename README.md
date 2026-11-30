@@ -55,7 +55,7 @@ CONTEXT = [
 
 **Automatic OPT roles** are bound to the NIC MAC address saved in `config.xml`: a NIC keeps its `optN` when other NICs are added, removed or renamed. Removing a NIC leaves its number free; a new NIC gets the lowest free number. An explicit `TYPE` takes priority.
 
-If the OS renames devices after a NIC is removed, an early boot script updates the device names in `config.xml` by hardware MAC before pfSense checks them. It changes nothing when the match is ambiguous, for example if a NIC was removed while the VM was off and its assignment is still saved, or if a VLAN, QinQ, LAGG or PPP entry uses a renamed device; pfSense may then ask for interface assignment on the console.
+Before pfSense checks interfaces at boot, an early script updates device names in `config.xml` by hardware MAC. It also removes the `optN` assignment of a NIC removed while the VM was off, if the assignment still has its default description (`OPTn`) and its MAC is neither present nor listed in the context. Other interface settings of that assignment are lost; firewall rules and other references to it remain and apply to the NIC that takes the number later. A copy of the previous `config.xml` is kept in `/cf/conf/backup/`. pfSense may still ask for interface assignment on the console if WAN or LAN lost its NIC, the context cannot be read, or a VLAN, QinQ, LAGG or PPP entry uses an affected device.
 
 ### System
 

@@ -1972,7 +1972,8 @@ t38_setup() {
     return 0
 }
 t38_run() {
-    PFCTX_CONFIG_XML="$xml_file" PFCTX_BACKUP_DIR="$d/backup" sh "$d/modules/iface-remap.sh"
+    PFCTX_CONFIG_XML="$xml_file" PFCTX_BACKUP_DIR="$d/backup" \
+        PFCTX_CONTEXT_DEV="$d/context.iso" sh "$d/modules/iface-remap.sh"
 }
 t38() {
     t38_setup t38 || return 1
@@ -2035,6 +2036,90 @@ t39() {
     t38_run && [ ! -e "$xml_file" ]
 }
 
+# ---------------------------------------------------------------- 40
+# 1.6: NICs removed while the VM was off - their OPT roles are dropped before pfSense reads
+# config.xml; the remaining roles keep their numbers and settings.
+t40_ctx() {
+    # Args: MAC suffixes present in the context disk (a tar archive stands in for the ISO).
+    : > "$d/context.sh"
+    _t40_n=0
+    for _t40_m in "$@"; do
+        printf "ETH%s_MAC='02:00:00:00:00:%s'\n" "$_t40_n" "$_t40_m" >> "$d/context.sh"
+        _t40_n=$((_t40_n + 1))
+    done
+    tar -C "$d" -cf "$d/context.iso" context.sh
+}
+t40_xml() {
+    # Args: descr of opt2, extra top-level XML.
+    cat > "$xml_file" <<EOF
+<?xml version="1.0"?>
+<pfsense>
+  <system><hostname>pfsense-test</hostname><domain>localdomain</domain></system>
+  <interfaces>
+    <wan><descr>WAN</descr><enable/><if>vtnet0</if><spoofmac>02:00:00:00:00:11</spoofmac></wan>
+    <lan><descr>LAN</descr><enable/><if>vtnet1</if><spoofmac>02:00:00:00:00:22</spoofmac></lan>
+    <opt1><descr>OPT1</descr><enable/><if>re1</if><spoofmac>02:00:00:00:00:13</spoofmac><mtu>1400</mtu></opt1>
+    <opt2><descr><![CDATA[${1:-OPT2}]]></descr><enable/><if>re2</if><spoofmac>02:00:00:00:00:15</spoofmac></opt2>
+    <opt3><descr>OPT3</descr><enable/><if>vtnet2</if><spoofmac>02:00:00:00:00:16</spoofmac></opt3>
+    <opt4><descr>OPT4</descr><enable/><if>re3</if><spoofmac>02:00:00:00:00:17</spoofmac></opt4>
+  </interfaces>
+  ${2:-}
+</pfsense>
+EOF
+}
+t40_setup() {
+    setup_sandbox "$1"
+    add_iface vtnet0 "02:00:00:00:00:11" UP "" "" ""
+    add_iface vtnet1 "02:00:00:00:00:22" UP "" "" ""
+    add_iface vtnet2 "02:00:00:00:00:13" UP "" "" ""
+    add_iface vtnet3 "02:00:00:00:00:17" UP "" "" ""
+    return 0
+}
+t40_roles() {
+    xml sel -t -m '/pfsense/interfaces/*' -v 'local-name()' -o = -v if -o ' ' "$xml_file"
+}
+t40() {
+    t40_setup t40 || return 1
+    t40_xml
+    cp "$xml_file" "$d/orig.xml"
+    t40_ctx 11 22 13 17
+    t38_run || return 1
+    # opt3 held vtnet2, now taken by opt1: both stale roles go, in one write.
+    [ "$(t40_roles)" = "wan=vtnet0 lan=vtnet1 opt1=vtnet2 opt4=vtnet3 " ] \
+        && [ "$(xsel '//interfaces/opt1/mtu' "$xml_file")" = "1400" ] \
+        && cmp -s "$d/orig.xml" "$d/backup/"config.xml.* \
+        && grep -q 'removed opt2' "$LOG" && grep -q 'removed opt3' "$LOG" || return 1
+    xml_md5=$(file_md5 "$xml_file")
+    t38_run && [ "$(file_md5 "$xml_file")" = "$xml_md5" ]
+}
+
+# ---------------------------------------------------------------- 41
+# 1.6 removal guards: no deletion without proof that the NIC is gone and that the role is ours.
+t41_kept() {
+    t38_run || return 1
+    [ "$(xcount "//interfaces/$1" "$xml_file")" -eq 1 ]
+}
+t41() {
+    t40_setup t41 || return 1
+    # Context unreadable, or it does not describe any NIC of this machine.
+    t40_xml; rm -f "$d/context.iso"; t41_kept opt2 || return 1
+    t40_xml; t40_ctx 77 88; t41_kept opt2 || return 1
+    # The missing MAC is still declared in the context.
+    t40_xml; t40_ctx 11 22 13 17 15; t41_kept opt2 || return 1
+    # A renamed (user-owned) role is never removed.
+    t40_xml "My DMZ"; t40_ctx 11 22 13 17; t41_kept opt2 || return 1
+    # A VLAN on the device of a removed role blocks every change.
+    t40_xml OPT2 '<vlans><vlan><if>re2</if><tag>5</tag></vlan></vlans>'
+    t40_ctx 11 22 13 17
+    t39_unchanged || return 1
+    # WAN, LAN and roles without spoofmac stay even when their NIC is gone.
+    t40_xml; t40_ctx 11 22 13 17
+    "$REAL_XMLSTARLET" ed -L -u '//interfaces/lan/spoofmac' -v '02:00:00:00:00:99' \
+        -u '//interfaces/lan/if' -v re9 -d '//interfaces/opt2/spoofmac' "$xml_file"
+    t41_kept lan && t41_kept opt2
+}
+
+
 
 
 
@@ -2077,6 +2162,8 @@ run_case 36 "OPT закреплён за MAC: удаление оставляе�
 run_case 37 "OPT не сдвигается новой картой и переименованием устройства" t37
 run_case 38 "1.6: имена устройств в config.xml исправляются по аппаратному MAC до загрузки" t38
 run_case 39 "1.6: при неоднозначности config.xml не меняется и загрузка не прерывается" t39
+run_case 40 "1.6: роли карт, удалённых при выключенной ВМ, убираются до загрузки" t40
+run_case 41 "1.6: без подтверждения удаления карты и для чужих ролей ничего не удаляется" t41
 
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]
