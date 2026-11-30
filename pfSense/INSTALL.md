@@ -6,7 +6,7 @@ Native FreeBSD `pkg(8)` package and local `pkg repo` for OpenNebula contextualiz
 
 | pfSense | ABI | Build directory | Status |
 | --- | --- | --- | --- |
-| CE 2.9.x | `FreeBSD:16:amd64` | `dist/pfsense-2.9-freebsd16/` | 0.4.27–0.4.28 tested on CE 2.9.2; 0.4.29 tests only |
+| CE 2.9.x | `FreeBSD:16:amd64` | `dist/pfsense-2.9-freebsd16/` | 0.4.33–0.4.36 checked on CE 2.9.2 (upgrade, NIC changes, reboot); clean installation not verified |
 | CE 2.8.x | `FreeBSD:15:amd64` | `dist/pfsense-2.8-freebsd15/` | Built; not tested on a real system |
 
 ## Lifecycle & Safety Model
@@ -73,11 +73,14 @@ pkg info -l -F dist/pfsense-2.8-freebsd15/pfcontext-<VERSION>.pkg
 | --- | --- |
 | Install (local repo) | `pkg update -f -r pfcontext-local && pkg install -y pfcontext` |
 | Install (direct `.pkg`, `xmlstarlet` present) | `pkg add /root/pfcontext-repo/pfcontext-<VERSION>.pkg` |
-| Upgrade (`0.4.28` → `0.4.29`) | `pkg update -f -r pfcontext-local && pkg upgrade -y pfcontext` |
+| Upgrade (e.g. `0.4.29` → `0.4.36`) | `pkg update -f -r pfcontext-local && pkg upgrade -y pfcontext` |
 | Reinstall (restore 17 files) | `pkg install -f -y pfcontext` |
 | Remove | `pkg delete -y pfcontext` |
 | Rollback (archive, same ABI) | `pkg add -f /path/to/pfcontext-<OLD_VERSION>.pkg` |
 | Rollback (local repo) | `pkg update -f -r pfcontext-local && pkg install -f -y -r pfcontext-local pfcontext-<OLD_VERSION>` |
+
+> [!IMPORTANT]
+> **Behaviour change in `0.4.35`–`0.4.36`:** an early boot script changes `config.xml` before pfSense checks interfaces. It corrects device names and can remove the `optN` assignment of a NIC removed while the VM was off; see [README](../README.md#network-interfaces) for the exact conditions. Automatic OPT numbers are bound to the NIC MAC address since `0.4.34`. Take a VM snapshot before upgrading.
 
 > [!IMPORTANT]
 > **Behaviour change in `0.4.29`:** unset or empty `PFCTL` in `context.sh` no longer disables `pf`. Set `PFCTL="NO"` explicitly to disable it. An existing `PFCTL=NO` marker (`/var/run/pfctlcontext.pid`) stays active until `PFCTL="YES"` or reboot.
@@ -165,6 +168,8 @@ Old manual installs modified `/etc/rc.initial` and added `@reboot ... sleep 180`
 | --- | --- | --- |
 | GPT `[MODIFIED]` (`ResizeZfs`) | Neither `gpart commit` nor `gpart undo` is executed; expansion stops. *(On CE 2.9.2 online growth showed `modified=false` and expanded; visible `[MODIFIED]` is `NOT_TESTED`.)* | Inspect pending `gpart` transaction manually before committing/undoing. |
 | `resize.failed.*` with unfinished phase | New resize events are queued and not executed. | Verify actual disk/FS state and root cause; do not delete the marker blindly. |
+| Early boot: ambiguous interface match (`iface-remap`) | `config.xml` is left unchanged and the boot continues (`RES:SKIPPED` with the reason); pfSense may ask for interface assignment on the console. | Assign interfaces on the console, matching them by MAC address; compare with `/cf/conf/backup/`. |
+| Early boot: context disk unusable (`iface-remap`) | Assignments of missing NICs are kept; device names are still corrected where possible. | Check that the context CD-ROM is attached and lists the VM NICs. |
 | Default route changed without confirmed owner | Route is not auto-restored; log prints saved network snapshot path (`NOT_TESTED` natively). | Check live routing table and interface config manually. |
 
 ### Unified Log Format (`/var/log/context.log`)
@@ -178,7 +183,7 @@ YYYY-MM-DD HH:MM:SS [LEVEL] [pfcontext:VERSION] [PID:...] [RUN:RUN_ID] [SRC:EVEN
 | Field | Values |
 | --- | --- |
 | `LEVEL` | `INFO`, `WARN`, `ERROR`, `DEBUG` (`PFCTX_LOG_DEBUG=1`) |
-| `SRC` | `boot`, `cdrom`, `ifattach`, `ifdetach`, `devd_geom`, `cron`, `queue_runner`, `rc.d`, `net_change`, `deferred`, `manual` |
+| `SRC` | `early-boot`, `boot`, `cdrom`, `ifattach`, `ifdetach`, `devd_geom`, `cron`, `queue_runner`, `rc.d`, `net_change`, `deferred`, `manual` |
 | `RES` | `OK`, `CHANGED`, `UNCHANGED`, `SKIPPED`, `ERROR`, `PARTIAL`, `RECOVERED`, `DEFERRED` |
 
 ### Log Rotation (`newsyslog`)
@@ -197,6 +202,8 @@ Template `/usr/local/etc/newsyslog.conf.d/pfcontext.conf` is synced to `/var/etc
 pkg info -l pfcontext
 /usr/local/etc/rc.d/pfcontext.sh status
 tail -n 100 /var/log/context.log
+grep iface-remap /var/log/context.log
+cat /etc/rc.custom_boot_early
 newsyslog -n -v -f /var/etc/newsyslog.conf.d/pfcontext.conf
 newsyslog -n -v /var/log/context.log
 ls -la /var/run/pfcontext.* /var/run/pfcontext.events/ /etc/context.d/firstboot
