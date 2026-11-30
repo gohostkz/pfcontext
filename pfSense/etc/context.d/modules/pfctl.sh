@@ -1,4 +1,6 @@
-# shellcheck shell=sh disable=SC1091,SC2034,SC2154
+# shellcheck shell=sh disable=SC2154
+# Note: SC2154 disabled because this sourced module reads shared ContextOnly
+# runtime variables (xml_file, backup_xml_file) assigned by the caller.
 # =============================================================================
 # Module: pfctl.sh
 # Purpose: Reconcile WAN blockpriv/blockbogons flags in $backup_xml_file and

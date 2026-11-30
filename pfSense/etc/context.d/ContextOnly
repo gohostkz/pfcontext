@@ -8,7 +8,8 @@
 #   interfaces/DNS/hostname/admin password/WAN gateway, invokes
 #   pfctl/sync-conf/net-state/reload-iface/addsshkey modules, rolls back only
 #   current-run runtime changes on NOT_SAVED, reconciles static WAN gateway
-#   after reload, and re-runs once for deferred/inflight events.
+#   after reload, and re-runs up to PFCTX_MAX_RERUNS times (default 5) for
+#   deferred/inflight events.
 # Inputs:
 #   CD-ROM context (/mnt/context/context.sh), /cf/conf/config.xml,
 #   /etc/context.d/net.pid (interface attach/detach trigger written by devd),
@@ -41,7 +42,9 @@
 #   Uses FreeBSD /bin/sh, cd9660 mount, lockf -k -t via lock.sh,
 #   and pfSense pfSsh.php playback ChangePassTool / restartallwan.
 # =============================================================================
-#set -eu
+# Strict `set -eu` is intentionally not enabled: context.sh leaves optional
+# variables unset, and runtime/XML errors must be handled explicitly so
+# rollback, event retry transitions, and lock cleanup run deterministically.
 
 PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin:/root/bin
 LOG="/var/log/context.log"
@@ -73,11 +76,12 @@ _ctx_load_module() {
 }
 
 if ! _ctx_load_module "lock.sh" "pfctx_flock_acquire"; then
+    _pfs_ver=$(cat "$(dirname -- "$0")/VERSION" 2>/dev/null || true)
     _pfs_src=$(printf '%s' "${PFCTX_EVENT_TYPE:-manual}" | tr -cs 'A-Za-z0-9_.-' '_' | sed -e 's/^_//' -e 's/_$//')
     [ -n "$_pfs_src" ] || _pfs_src="manual"
     printf '%s [ERROR] [pfcontext:%s] [PID:%s] [RUN:%s] [SRC:%s] [ContextOnly] [RES:ERROR] [RC:1] ERROR: unable to load modules/lock.sh; aborting before any changes\n' \
         "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo '1970-01-01 00:00:00')" \
-        "${PFCTX_VERSION:-0.4.20}" "$$" "init.$$" "$_pfs_src" >> "$LOG" 2>/dev/null || true
+        "${PFCTX_VERSION:-${_pfs_ver:-unknown}}" "$$" "init.$$" "$_pfs_src" >> "$LOG" 2>/dev/null || true
     exit 1
 fi
 if ! _ctx_load_module "net-state.sh" "pfctx_net_snapshot_init"; then
@@ -903,25 +907,46 @@ fi
 
 # --- NETWORKS / INTERFACES ---------------------------------------------------
 
-# Allocate the next free optN role/description and advance next_opt and used_networks.
-# Args: none (reads/updates network, desc, used_networks, next_opt in caller scope). Returns: 0.
+# Assign an OPT role to $iface: its own previous role (_ctx_kept_opts, "iface=optN") if still
+# free, otherwise the lowest number not used, explicitly requested or kept for another NIC.
+# Sets: network, desc, used_networks. Returns: 0.
 _ctx_alloc_opt() {
-    _cao_cand="opt${next_opt}"
-    while :; do
-        case " $used_networks $_ctx_reserved_opts " in
-            *" $_cao_cand "*)
-                next_opt=$((next_opt + 1))
-                _cao_cand="opt${next_opt}"
-                ;;
-            *)
-                break
-                ;;
-        esac
+    _cao_cand=""
+    for _cao_k in $_ctx_kept_opts; do
+        [ "${_cao_k%%=*}" = "$iface" ] && _cao_cand="${_cao_k#*=}"
     done
+    case " $used_networks $_ctx_reserved_opts " in
+        *" $_cao_cand "*) _cao_cand="" ;;
+    esac
+    if [ -z "$_cao_cand" ]; then
+        _cao_n=1
+        while :; do
+            case " $used_networks $_ctx_reserved_opts $_ctx_kept_roles " in
+                *" opt${_cao_n} "*) _cao_n=$((_cao_n + 1)) ;;
+                *) break ;;
+            esac
+        done
+        _cao_cand="opt${_cao_n}"
+    fi
     network="$_cao_cand"
+    desc=$(printf '%s' "$network" | tr '[:lower:]' '[:upper:]')
     used_networks="${used_networks}${used_networks:+ }${network}"
-    desc="OPT${next_opt}"
-    next_opt=$((next_opt + 1))
+}
+
+# Find the OPT role a NIC held in config.xml (_ctx_xml_opts, "role|if|spoofmac"): by MAC, or
+# by interface name for an entry without spoofmac.
+# Args: $1 - lowercased MAC, $2 - interface name. Output: role or nothing. Returns: 0.
+_ctx_previous_opt() {
+    _cpo_by_if=""
+    for _cpo_e in $_ctx_xml_opts; do
+        _cpo_rest="${_cpo_e#*|}"
+        if [ "${_cpo_rest#*|}" = "$1" ]; then
+            printf '%s' "${_cpo_e%%|*}"
+            return 0
+        fi
+        [ "$_cpo_rest" = "$2|" ] && _cpo_by_if="${_cpo_e%%|*}"
+    done
+    printf '%s' "$_cpo_by_if"
 }
 
 # Accept only opt1..opt9999: the value becomes an XML element name, an XPath step and
@@ -1058,6 +1083,7 @@ if [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ];
                     # would be guesswork: refuse before any runtime or XML change.
                     _ctx_dup_role=$(printf '%s\n' "$_xml_roles_raw" | awk 'NF && seen[$0]++ {print; exit}')
                     if [ -n "$_ctx_dup_role" ]; then
+                        _xml_roles=""
                         XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
                         pfctx_set_error_class "PERMANENT" "duplicate_interface_role"
                         pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Duplicate interface role '$_ctx_dup_role' in $backup_xml_file; refusing to modify network assignments"
@@ -1071,6 +1097,7 @@ if [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ];
         _orig_wan_if=""
         _orig_lan_mac=""
         _orig_lan_if=""
+        _ctx_xml_opts=""
         for _xr in $_xml_roles; do
             _xr_if=$(xml sel -t -v "//interfaces/${_xr}/if" "$backup_xml_file" 2>/dev/null | head -n 1 || true)
             _xr_mac=$(xml sel -t -v "//interfaces/${_xr}/spoofmac" "$backup_xml_file" 2>/dev/null | head -n 1 | tr -d "\"'[:space:]" | tr '[:upper:]' '[:lower:]' || true)
@@ -1095,6 +1122,11 @@ if [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ];
                 case "$_xr" in
                     wan) _orig_wan_mac="$_xr_mac"; _orig_wan_if="$_xr_if" ;;
                     lan) _orig_lan_mac="$_xr_mac"; _orig_lan_if="$_xr_if" ;;
+                    *)
+                        if _ctx_is_opt_role "$_xr"; then
+                            _ctx_xml_opts="${_ctx_xml_opts}${_ctx_xml_opts:+ }${_xr}|${_xr_if}|${_xr_mac}"
+                        fi
+                        ;;
                 esac
             else
                 _unmanaged_roles="${_unmanaged_roles}${_unmanaged_roles:+ }${_xr}"
@@ -1119,31 +1151,23 @@ if [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ];
         if [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ]; then
         lan_assigned=false
         wan_assigned=false
-        next_opt=1
         used_networks=""
         for _ur in $_unmanaged_roles; do
             used_networks="${used_networks}${used_networks:+ }${_ur}"
             case "$_ur" in
                 wan) wan_assigned=true ;;
                 lan) lan_assigned=true ;;
-                opt[0-9]*)
-                    _ur_idx=$(printf '%s' "$_ur" | sed 's/^opt//')
-                    case "$_ur_idx" in
-                        ''|*[!0-9]*) ;;
-                        *)
-                            _ur_next=$((_ur_idx + 1))
-                            [ "$_ur_next" -gt "$next_opt" ] && next_opt="$_ur_next"
-                            ;;
-                    esac
-                    ;;
             esac
         done
 
-        # Pre-scan explicit TYPE requests so neither omitted-TYPE preservation (wan/lan) nor
-        # automatic OPT allocation (optN) shadows an explicit assignment.
+        # Pre-scan TYPE requests and previous OPT roles (bound to the NIC MAC) so omitted-TYPE
+        # preservation (wan/lan) and automatic OPT allocation never shadow an explicit request,
+        # and a NIC keeps its OPT role when others are added or removed.
         _ctx_explicit_wan=0
         _ctx_explicit_lan=0
         _ctx_reserved_opts=""
+        _ctx_kept_opts=""
+        _ctx_kept_roles=""
         while IFS='|' read -r _ps_if _ps_mac _ps_idx; do
             [ -n "${_ps_if:-}" ] || continue
             _ps_t=$(get_ctx_var "$_ps_idx" "TYPE" | tr -d "\"'[:space:]" | tr '[:upper:]' '[:lower:]')
@@ -1153,6 +1177,12 @@ if [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ];
                 *)
                     if _ctx_is_opt_role "$_ps_t"; then
                         _ctx_reserved_opts="${_ctx_reserved_opts}${_ctx_reserved_opts:+ }${_ps_t}"
+                    else
+                        _ps_prev=$(_ctx_previous_opt "$_ps_mac" "$_ps_if")
+                        if [ -n "$_ps_prev" ]; then
+                            _ctx_kept_opts="${_ctx_kept_opts}${_ctx_kept_opts:+ }${_ps_if}=${_ps_prev}"
+                            _ctx_kept_roles="${_ctx_kept_roles}${_ctx_kept_roles:+ }${_ps_prev}"
+                        fi
                     fi
                     ;;
             esac
@@ -1203,8 +1233,6 @@ EOF
                             network="$lower_type"
                             desc=$(printf '%s' "$network" | tr '[:lower:]' '[:upper:]')
                             used_networks="${used_networks}${used_networks:+ }${network}"
-                            opt_index=$((${network#opt} + 1))
-                            [ "$opt_index" -gt "$next_opt" ] && next_opt="$opt_index"
                         fi
                         ;;
                 esac

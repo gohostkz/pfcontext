@@ -2,6 +2,18 @@
 
 Short history of pfcontext. Versions 0.4.02–0.4.26 were experimental development builds without customer installations; upgrade compatibility is guaranteed only starting from the first published stable release. "Not tested" means no run on a real pfSense system.
 
+## [0.4.34] - 2026-11-30
+- Fixed: an OPT role is now bound to the NIC MAC address. Removing a NIC no longer shifts the following ones (previously `opt2` became `opt1` and took over its interface settings).
+- Behaviour change: a new NIC gets the lowest free OPT number, including a gap left by a removed NIC. An explicit `TYPE=optN` still takes priority.
+- Known issue: after a NIC is removed, a reboot that renames the remaining devices can stop pfSense at the console interface assignment prompt.
+- 463 automated test cases passed in a full run. On pfSense CE 2.9.2: NIC removal, addition and a reboot without hardware changes passed. CE 2.8.x not tested.
+
+## [0.4.33] - 2026-11-30
+- Fixed: an existing OPT role with a leading zero (for example `opt08`) in `config.xml` no longer breaks OPT numbering.
+- Fixed: the log record written when `lock.sh` cannot be loaded shows the installed version (or `unknown`) instead of a hardcoded `0.4.20`.
+- A rejected `config.xml` with duplicated roles is no longer processed further. Code comments and project rules cleaned up.
+- 461 automated test cases passed in a full run. On pfSense CE 2.9.2: upgrade, repeated runs and interface write passed.
+
 ## [0.4.32] - 2026-11-30
 - Fixed: assignments on virtual interfaces (VLAN, bridge and others) are no longer removed when they use the same MAC as a NIC in the context. Such an assignment now keeps its role, so the context NIC may get an OPT role instead.
 - Behaviour change: a `config.xml` with a duplicated interface role now rejects the update before any change; previously all copies were deleted and the role could be lost.

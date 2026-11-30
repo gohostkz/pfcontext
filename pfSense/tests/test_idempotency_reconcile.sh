@@ -1783,6 +1783,165 @@ run_case() {
     fi
 }
 
+# ---------------------------------------------------------------- 34
+# A third-party role with a leading zero (<opt08>) must not break OPT numbering.
+t34() {
+    setup_sandbox t34
+    add_iface vtnet0 "02:00:00:00:00:11" UP "" "10.0.0.10" "255.255.255.0"
+    add_iface vtnet9 "02:00:00:00:00:99" UP "OPT08" "10.0.9.10" "255.255.255.0"
+    cat > "$xml_file" <<'EOF'
+<?xml version="1.0"?>
+<pfsense>
+  <system>
+    <hostname>pfsense-test</hostname>
+    <domain>localdomain</domain>
+  </system>
+  <interfaces>
+    <opt08>
+      <descr>OPT08</descr>
+      <enable></enable>
+      <if>vtnet9</if>
+      <spoofmac>02:00:00:00:00:99</spoofmac>
+      <ipaddr>10.0.9.10</ipaddr>
+      <subnet>24</subnet>
+    </opt08>
+  </interfaces>
+</pfsense>
+EOF
+    cat > "$d/mnt/context.sh" <<'EOF'
+ETH0_MAC="02:00:00:00:00:11"
+ETH0_IP="198.51.100.5"
+ETH0_MASK="255.255.255.0"
+ETH0_TYPE="opt1x"
+EOF
+    run_sandbox || return 1
+    [ "$(xsel '//interfaces/opt1/if' "$xml_file")" = "vtnet0" ] \
+        && [ "$(xsel '//interfaces/opt08/if' "$xml_file")" = "vtnet9" ]
+}
+
+# ---------------------------------------------------------------- 35
+# CODE-6/A7: the early "cannot load lock.sh" record reports the installed version (or
+# "unknown"), never a hardcoded release number.
+t35() {
+    setup_sandbox t35
+    _t35_src="$SRC_DIR/etc/context.d"
+    mkdir -p "${d:?}/fb/ctx/modules" || return 1
+    cp "$_t35_src/ContextOnly" "$d/fb/ctx/" || return 1
+    cp "$_t35_src/modules/queue-runner.sh" "$_t35_src/modules/pfctl_off" \
+        "$_t35_src/modules/ResizeZfs" "$d/fb/ctx/modules/" || return 1
+    cp "$SRC_DIR/usr/local/etc/rc.d/pfcontext.sh" "$d/fb/" || return 1
+    printf '9.8.7\n' > "$d/fb/ctx/VERSION"
+    : > "$d/fb/pf.pid"
+    for _t35_s in ctx/ContextOnly ctx/modules/queue-runner.sh ctx/modules/pfctl_off \
+        ctx/modules/ResizeZfs pfcontext.sh; do
+        : > "$d/fb/log"
+        _t35_rc=0
+        (cd "$d/fb" && env -u PFCTX_MODULES_DIR -u PFCTX_VERSION PFCTX_LOG="$d/fb/log" \
+            PFCTX_PF_PID_FILE="$d/fb/pf.pid" sh "./$_t35_s" start >/dev/null 2>&1) || _t35_rc=$?
+        [ "$_t35_rc" -eq 1 ] || return 1
+        _t35_want="9.8.7"
+        [ "$_t35_s" = "pfcontext.sh" ] && [ ! -r /etc/context.d/VERSION ] && _t35_want="unknown"
+        grep -qF "[pfcontext:$_t35_want]" "$d/fb/log" || return 1
+    done
+    ! grep -rnF '0.4.20' "$SRC_DIR/etc" "$SRC_DIR/usr" >/dev/null
+}
+
+# ---------------------------------------------------------------- 36
+# OPT roles are bound to the NIC MAC: removing a NIC leaves a gap, other NICs keep their
+# role and settings, and the next added NIC takes the free number with a clean node.
+t36_ctx() {
+    printf 'ETH%s_MAC="%s"\nETH%s_IP="%s"\nETH%s_MASK="255.255.255.0"\n' \
+        "$1" "$2" "$1" "$3" "$1" >> "$d/mnt/context.sh"
+    [ -z "${4:-}" ] || printf 'ETH%s_TYPE="%s"\n' "$1" "$4" >> "$d/mnt/context.sh"
+}
+t36_base() {
+    : > "$d/mnt/context.sh"
+    t36_ctx 0 "02:00:00:00:00:11" 198.51.100.5 wan
+    t36_ctx 1 "02:00:00:00:00:22" 10.0.1.10 lan
+}
+# Args: role, expected MAC suffix ("-" means the role must be absent).
+t36_role() {
+    if [ "$2" = "-" ]; then
+        [ "$(xcount "//interfaces/$1" "$xml_file")" -eq 0 ]
+    else
+        [ "$(xsel "//interfaces/$1/spoofmac" "$xml_file")" = "02:00:00:00:00:$2" ]
+    fi
+}
+t36_setup() {
+    setup_sandbox "$1"
+    add_iface vtnet0 "02:00:00:00:00:11" UP "" "198.51.100.5" "255.255.255.0"
+    add_iface vtnet1 "02:00:00:00:00:22" UP "" "10.0.1.10" "255.255.255.0"
+    add_iface re0 "02:00:00:00:00:aa" UP "" "172.16.1.1" "255.255.255.0"
+    add_iface re1 "02:00:00:00:00:bb" UP "" "172.16.2.1" "255.255.255.0"
+    add_iface re2 "02:00:00:00:00:cc" UP "" "172.16.3.1" "255.255.255.0"
+    t36_base
+    t36_ctx 2 "02:00:00:00:00:aa" 172.16.1.1
+    t36_ctx 3 "02:00:00:00:00:bb" 172.16.2.1
+    t36_ctx 4 "02:00:00:00:00:cc" 172.16.3.1
+    run_sandbox || return 1
+    t36_role opt1 aa && t36_role opt2 bb && t36_role opt3 cc
+}
+t36() {
+    t36_setup t36 || return 1
+    "$REAL_XMLSTARLET" ed -L -s "//interfaces/opt1" -t elem -n mtu -v 1400 \
+        -s "//interfaces/opt2" -t elem -n mtu -v 1300 "$xml_file"
+    remove_iface re0
+    t36_base
+    t36_ctx 3 "02:00:00:00:00:bb" 172.16.2.1
+    t36_ctx 4 "02:00:00:00:00:cc" 172.16.3.1
+    run_sandbox || return 1
+    t36_role opt1 - && t36_role opt2 bb && t36_role opt3 cc || return 1
+    [ "$(xsel '//interfaces/opt2/mtu' "$xml_file")" = "1300" ] || return 1
+    xml_md5=$(file_md5 "$xml_file")
+    reset_counters
+    run_sandbox || return 1
+    [ "$(file_md5 "$xml_file")" = "$xml_md5" ] || return 1
+    # A new NIC listed after the existing ones takes the free opt1.
+    add_iface re3 "02:00:00:00:00:dd" UP "" "172.16.4.1" "255.255.255.0"
+    t36_ctx 5 "02:00:00:00:00:dd" 172.16.4.1
+    run_sandbox || return 1
+    t36_role opt1 dd && t36_role opt2 bb && t36_role opt3 cc \
+        && [ "$(xcount '//interfaces/opt1/mtu' "$xml_file")" -eq 0 ] \
+        && [ "$(xsel '//interfaces/opt2/mtu' "$xml_file")" = "1300" ]
+}
+
+# ---------------------------------------------------------------- 37
+# A new NIC listed before the existing ones, and a device renamed by the OS, must not move
+# existing OPT roles; an explicit TYPE still wins over the remembered role.
+t37() {
+    t36_setup t37 || return 1
+    remove_iface re0
+    remove_iface re1
+    remove_iface re2
+    : > "$MOCK_NET_DIR/if_order"
+    add_iface vtnet0 "02:00:00:00:00:11" UP "WAN" "198.51.100.5" "255.255.255.0"
+    add_iface vtnet1 "02:00:00:00:00:22" UP "LAN" "10.0.1.10" "255.255.255.0"
+    add_iface re0 "02:00:00:00:00:dd" UP "" "172.16.4.1" "255.255.255.0"
+    add_iface re1 "02:00:00:00:00:bb" UP "" "172.16.2.1" "255.255.255.0"
+    add_iface re2 "02:00:00:00:00:cc" UP "" "172.16.3.1" "255.255.255.0"
+    t36_base
+    t36_ctx 2 "02:00:00:00:00:dd" 172.16.4.1
+    t36_ctx 3 "02:00:00:00:00:bb" 172.16.2.1 other
+    t36_ctx 4 "02:00:00:00:00:cc" 172.16.3.1
+    run_sandbox || return 1
+    t36_role opt1 dd && t36_role opt2 bb && t36_role opt3 cc || return 1
+    # cc moves from re2 to re0 and dd from re0 to re2: roles follow the MAC.
+    add_iface re0 "02:00:00:00:00:cc" UP "" "172.16.3.1" "255.255.255.0"
+    add_iface re2 "02:00:00:00:00:dd" UP "" "172.16.4.1" "255.255.255.0"
+    run_sandbox || return 1
+    t36_role opt1 dd && t36_role opt2 bb && t36_role opt3 cc \
+        && [ "$(xsel '//interfaces/opt3/if' "$xml_file")" = "re0" ] || return 1
+    # Explicit TYPE=opt2 on dd takes opt2; the previous owner gets a free number.
+    t36_base
+    t36_ctx 2 "02:00:00:00:00:dd" 172.16.4.1 opt2
+    t36_ctx 3 "02:00:00:00:00:bb" 172.16.2.1
+    t36_ctx 4 "02:00:00:00:00:cc" 172.16.3.1
+    run_sandbox || return 1
+    t36_role opt2 dd && t36_role opt1 bb && t36_role opt3 cc
+}
+
+
+
 run_case 1  "Полная идемпотентность повторного неизменённого контекста" t01
 run_case 2  "Идемпотентность с WebGUI-форматированием и дополнительными тегами XML" t02
 run_case 3  "Неизменный контекст при наличии net.pid без пересборки и рестарта" t03
@@ -1816,6 +1975,10 @@ run_case 30 "A3: явный optN зарезервирован от интерф�
 run_case 31 "A2: нераспознанный TYPE даёт предупреждение и свободный optN" t31
 run_case 32 "A4: назначения на виртуальных интерфейсах не удаляются по spoofmac" t32
 run_case 33 "A5: дубль роли отклоняет запуск до изменений" t33
+run_case 34 "Сторонняя роль opt08 не ломает нумерацию OPT" t34
+run_case 35 "A7: аварийный лог без lock.sh показывает установленную версию" t35
+run_case 36 "OPT закреплён за MAC: удаление оставляет пропуск, новая карта занимает его" t36
+run_case 37 "OPT не сдвигается новой картой и переименованием устройства" t37
 
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]

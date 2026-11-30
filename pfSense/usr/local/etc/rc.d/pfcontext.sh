@@ -97,11 +97,12 @@ _svc_load_lock() {
 }
 
 if ! _svc_load_lock; then
+    _pfs_ver=$(cat /etc/context.d/VERSION 2>/dev/null || true)
     _pfs_src=$(printf '%s' "${PFCTX_EVENT_TYPE:-rc.d}" | tr -cs 'A-Za-z0-9_.-' '_' | sed -e 's/^_//' -e 's/_$//')
     [ -n "$_pfs_src" ] || _pfs_src="rc.d"
     printf '%s [ERROR] [pfcontext:%s] [PID:%s] [RUN:%s] [SRC:%s] [rc.d/pfcontext.sh] [RES:ERROR] [RC:1] Unable to load lock.sh\n' \
         "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo '1970-01-01 00:00:00')" \
-        "${PFCTX_VERSION:-0.4.20}" "$$" "${PFCTX_RUN_ID}" "$_pfs_src" >> "$LOG" 2>/dev/null || true
+        "${PFCTX_VERSION:-${_pfs_ver:-unknown}}" "$$" "${PFCTX_RUN_ID}" "$_pfs_src" >> "$LOG" 2>/dev/null || true
     exit 1
 fi
 

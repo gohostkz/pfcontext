@@ -894,7 +894,7 @@ pfctx_pf_pid_remove() {
 
 # Read the pfcontext package version from VERSION file (or $PFCTX_VERSION override).
 # Args: $1 - optional directory hint (checked as $1/VERSION and $1/../VERSION).
-# Output: trimmed version string on stdout (defaults to 0.4.20 if unreadable). Returns: 0.
+# Output: trimmed version string on stdout ("unknown" if unreadable). Returns: 0.
 pfctx_read_version() {
     _prv_hint="${1:-}"
     if [ -n "${PFCTX_VERSION:-}" ]; then
@@ -916,7 +916,7 @@ pfctx_read_version() {
             [ -n "$_prv_val" ] && { printf '%s' "$_prv_val"; return 0; }
         fi
     done
-    printf '0.4.20'
+    printf 'unknown'
     return 0
 }
 

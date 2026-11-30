@@ -161,8 +161,6 @@ After every stage analyze for:
 - Duplicate test scenarios.
 
 Pay special attention to these functions and mechanisms:
-- `_ctx_file_hash`.
-- `_sync_file_hash`.
 - XML checking and validation.
 - Checksum calculation.
 - Atomic saving of `config.xml`.
@@ -174,8 +172,6 @@ Pay special attention to these functions and mechanisms:
 - Detection of network interfaces by MAC.
 - Work with `ETHx` and `ETHERNETx`.
 - SSH key updates.
-
-The stage 5.0 report contains a repeated definition of `_ctx_file_hash` in `ContextOnly`. Check the actual source code and whether this duplication is justified.
 
 When identical implementations exist, prefer a shared function.
 
@@ -243,63 +239,31 @@ Check for duplicate messages.
 
 Do not change the whole logging mechanism within the current stage if that goes beyond its scope. Record a separate roadmap task.
 
-## 17. Analysis of a real pfSense log
-Study the provided `context.tar` (`etc/context.tar`), containing the stage 5.0 `context.log`.
-
-Recorded observations:
-- 15 runs of `ContextOnly`.
-- 15 completions with `FINISH`.
-- 6 atomic saves of `config.xml`.
-- 9 runs without changes during the main XML synchronization.
-- 6 restarts of interfaces and services.
-- 3 runs of `ResizeFs`.
-- 6 warnings about a missing WAN.
-- No `ERROR` entries recorded.
-
-Investigate the following scenarios:
+## 17. Runtime invariants and regression requirements
+Maintain the following runtime guarantees across all changes:
 
 ### 17.1. Repeated runs
-Series of runs at `14:47:40–14:47:43` and `15:00:53–15:00:56`.
-Establish the sources of the repeated events and determine whether serialization, coalescing or deferred processing of events is needed.
-Do not lose new events when coalescing repeated runs.
+Serialize concurrent invocations and coalesce or defer repeated events without losing new events.
 
 ### 17.2. Default route
-Investigate the disappearance of the route after the WAN restart at `15:00:54–15:00:56`.
-Check the routing state:
-- Before changing interfaces.
-- After running `ifconfig`.
-- After setting the gateway.
-- After saving `config.xml`.
-- After `restartallwan`.
-- After `ContextOnly` finishes.
+Ensure the default route is preserved or reconciled across interface changes, `config.xml` saves, `restartallwan`, and `ContextOnly` completion.
 
 ### 17.3. Unjustified interface restart
-Investigate the scenario at `15:00:54`, where after rebuilding interfaces the XML checksum did not change but `RC_RELOAD_IFACE` remained `YES`.
-Check the processing of `ETHx_TYPE`, `ETHERNETx_TYPE` and `net.pid`.
-Determine whether there was an objective need for the restart.
+Trigger interface reloads (`RC_RELOAD_IFACE=YES`) only when interface configuration actually changes or a reload is objectively required.
 
 ### 17.4. Support for different network drivers
-Confirm that the logic does not depend on interface names.
-The real log shows successful processing of:
-- `vtnet0`;
-- `vtnet1`;
-- `re0`;
-- `re1`.
-
-Matching of physical and logical interfaces must be done by MAC address.
-Check that there is no duplication of MACs, logical WAN/LAN roles or physical interface assignments.
-Add corresponding regression tests.
+Keep logic independent of interface names (e.g. `vtnet*`, `re*`).
+Match physical and logical interfaces by MAC address.
+Prevent duplication of MACs, logical WAN/LAN roles, or physical interface assignments, and maintain corresponding regression tests.
 
 ### 17.5. Idempotency
-Check whether the following really need to be repeated:
+Avoid repeating system operations when the required and actual state are unchanged, including:
 - DNS configuration.
 - Hostname configuration.
 - ZFS expansion.
 - Route configuration.
 - Adding SSH keys.
 - Interface restarts.
-
-When the required and actual state are unchanged, repeated system operations must not be performed without justification.
 
 ## 18. Rules for stabilization work
 Use Superpowers:
