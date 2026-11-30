@@ -6,7 +6,7 @@ Native FreeBSD `pkg(8)` package and local `pkg repo` for OpenNebula contextualiz
 
 | pfSense | ABI | Build directory | Status |
 | --- | --- | --- | --- |
-| CE 2.9.x | `FreeBSD:16:amd64` | `dist/pfsense-2.9-freebsd16/` | 0.4.33–0.4.36 checked on CE 2.9.2 (upgrade, NIC changes, reboot); clean installation not verified |
+| CE 2.9.x | `FreeBSD:16:amd64` | `dist/pfsense-2.9-freebsd16/` | 0.4.33–0.4.37 checked on CE 2.9.2 (upgrade, NIC changes, reboot); clean installation not verified |
 | CE 2.8.x | `FreeBSD:15:amd64` | `dist/pfsense-2.8-freebsd15/` | Built; not tested on a real system |
 
 ## Lifecycle & Safety Model
@@ -32,6 +32,8 @@ flowchart LR
 ---
 
 ## 1. Build Packages & Local Repositories
+
+Ready packages of the current version are in [`packages/`](../packages/). After building a new version, replace them there with files named `pfcontext-<VERSION>-freebsd15.pkg` and `-freebsd16.pkg`, and regenerate `packages/SHA256SUMS`.
 
 Requires a real FreeBSD `pkg(8)` binary (`pkg` / `pkg-static` with `create` and `repo`). Simulated builds are rejected.
 
@@ -73,7 +75,7 @@ pkg info -l -F dist/pfsense-2.8-freebsd15/pfcontext-<VERSION>.pkg
 | --- | --- |
 | Install (local repo) | `pkg update -f -r pfcontext-local && pkg install -y pfcontext` |
 | Install (direct `.pkg`, `xmlstarlet` present) | `pkg add /root/pfcontext-repo/pfcontext-<VERSION>.pkg` |
-| Upgrade (e.g. `0.4.29` → `0.4.36`) | `pkg update -f -r pfcontext-local && pkg upgrade -y pfcontext` |
+| Upgrade (e.g. `0.4.29` → `0.4.37`) | `pkg update -f -r pfcontext-local && pkg upgrade -y pfcontext` |
 | Reinstall (restore 17 files) | `pkg install -f -y pfcontext` |
 | Remove | `pkg delete -y pfcontext` |
 | Rollback (archive, same ABI) | `pkg add -f /path/to/pfcontext-<OLD_VERSION>.pkg` |

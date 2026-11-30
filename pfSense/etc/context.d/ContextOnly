@@ -17,14 +17,16 @@
 #   PFCTX_MAX_RERUNS, PFCTX_MAX_RETRIES, PFCTX_RETRY_BASE_DELAY,
 #   PFCTX_RETRY_MAX_DELAY, PFCTX_NO_ENQUEUE_ON_BUSY, PFCTX_PF_PID_FILE,
 #   PFCTX_CONFIG_LOCK, PFCTX_LOCK_TIMEOUT, PFCTX_CONFIG_CACHE,
-#   PFCTX_FIRSTBOOT_FLAG, PFCTX_BOOT_ID, PFCTX_PKG_BUSY_FILE, PFCTX_RESIZE_LOCK,
+#   PFCTX_FIRSTBOOT_FLAG, PFCTX_BOOT_ID, PFCTX_PKG_BUSY_FILE, PFCTX_BOOTING_FILE,
+#   PFCTX_RESIZE_LOCK,
 #   PFCTX_RESOLV_CONF, PFCTX_VAR_ETC_DIR, PFCTX_MAX_DNS_SERVERS,
 #   PFCTX_PFSENSE_INC_DIR, PFCTX_DNS_RELOAD_CMD, PFCTX_DNS_PHP_BIN,
 #   PFCTX_DNS_PENDING_FILE, PFCTX_REQUIRE_DNS_RELOAD, PFCTX_LOG, PFCTX_LOG_DEBUG.
 # Outputs / Exit codes:
 #   0  - contextualization finished cleanly
 #   1  - snapshot/validation/lock/CD-ROM/missing context.sh/XML/sync/reload/recovery error
-#   75 - EX_TEMPFAIL: another ContextOnly holds the run lock; event was queued (unless PFCTX_NO_ENQUEUE_ON_BUSY=1)
+#   75 - EX_TEMPFAIL: another ContextOnly holds the run lock, a package transaction runs, or
+#        pfSense is booting (event runs); the event was queued (unless PFCTX_NO_ENQUEUE_ON_BUSY=1)
 # Dependencies:
 #   etc/context.d/modules/{lock.sh,net-state.sh,pfctl.sh,sync-conf.sh,reload-iface.sh,addsshkey.sh},
 #   etc/phpshellsessions/ChangePassTool, xml (xmlstarlet), php, ifconfig, route,
@@ -120,6 +122,8 @@ PFCTX_FIRSTBOOT_FLAG="${PFCTX_FIRSTBOOT_FLAG:-/etc/context.d/firstboot}"
 FIRSTBOOT_FLAG="$PFCTX_FIRSTBOOT_FLAG"
 PFCTX_PKG_BUSY_FILE="${PFCTX_PKG_BUSY_FILE:-/var/run/pfcontext.pkg.busy}"
 PFCTX_RESIZE_LOCK="${PFCTX_RESIZE_LOCK:-/var/run/pfcontext.resize.lock}"
+# Present while pfSense boots (created by /etc/pfSense-rc, removed by rc.bootup).
+PFCTX_BOOTING_FILE="${PFCTX_BOOTING_FILE:-/var/run/booting}"
 PFCTX_RESOLV_CONF="${PFCTX_RESOLV_CONF:-/etc/resolv.conf}"
 PFCTX_VAR_ETC_DIR="${PFCTX_VAR_ETC_DIR:-/var/etc}"
 PFCTX_MAX_DNS_SERVERS="${PFCTX_MAX_DNS_SERVERS:-4}"
@@ -150,7 +154,7 @@ else
 fi
 export PFCTX_VERSION PFCTX_RUN_ID PFCTX_RERUN_COUNT PFCTX_MAX_RERUNS PFCTX_RUN_LOCK PFCTX_EVENT_DIR PFCTX_EVENT_TYPE PFCTX_CLAIMED_EVENTS \
        PFCTX_MAX_RETRIES PFCTX_RETRY_BASE_DELAY PFCTX_RETRY_MAX_DELAY PFCTX_NO_ENQUEUE_ON_BUSY PFCTX_ERROR_CLASS PFCTX_ERROR_REASON \
-       PFCTX_PKG_BUSY_FILE PFCTX_RESIZE_LOCK PFCTX_RESOLV_CONF PFCTX_VAR_ETC_DIR PFCTX_MAX_DNS_SERVERS \
+       PFCTX_PKG_BUSY_FILE PFCTX_BOOTING_FILE PFCTX_RESIZE_LOCK PFCTX_RESOLV_CONF PFCTX_VAR_ETC_DIR PFCTX_MAX_DNS_SERVERS \
        PFCTX_PFSENSE_INC_DIR PFCTX_DNS_RELOAD_CMD PFCTX_DNS_PHP_BIN PFCTX_DNS_PENDING_FILE PFCTX_APPLY_PENDING_FILE PFCTX_BACKUP_KEEP PFCTX_REQUIRE_DNS_RELOAD PFCTX_LOG_DEBUG
 
 # Clean up temporary snapshot/staging/lock resources on normal exit or fatal error.
@@ -495,6 +499,22 @@ else
         pfctx_log "INFO" "ContextOnly" "DEFERRED" 75 "Package transaction in progress ($PFCTX_PKG_BUSY_FILE); deferring run (event=${PFCTX_EVENT_TYPE}, exit_code=75)"
         exit 75
     fi
+    # Reconfiguring NICs while pfSense is still setting them up from the configuration it
+    # has already read leaves routes on the wrong interface. Event runs only queue; the
+    # boot service applies everything once booting is over. Manual runs are not deferred.
+    if [ -e "$PFCTX_BOOTING_FILE" ]; then
+        case "$PFCTX_EVENT_TYPE" in
+            boot|manual) ;;
+            *)
+                if [ "${PFCTX_NO_ENQUEUE_ON_BUSY:-0}" != "1" ] \
+                    && ! pfctx_enqueue_event "$PFCTX_EVENT_DIR" "$PFCTX_EVENT_TYPE" "$$" >/dev/null 2>&1; then
+                    pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "pfSense is booting and the event could not be queued (type=${PFCTX_EVENT_TYPE})"
+                fi
+                pfctx_log "INFO" "ContextOnly" "DEFERRED" 75 "pfSense is booting ($PFCTX_BOOTING_FILE); deferring run to the boot service (event=${PFCTX_EVENT_TYPE}, exit_code=75)"
+                exit 75
+                ;;
+        esac
+    fi
     _ctx_lrc=0
     pfctx_flock_acquire "$PFCTX_RUN_LOCK" 0 9 _pfctx_rl 0644 || _ctx_lrc=$?
     if [ "$_ctx_lrc" -eq 2 ]; then
@@ -728,7 +748,7 @@ for _pfctx_pv in PATH TMPDIR CONTEXT_MOUNT CONTEXT_DEV CONTEXT_FILE xml_file bac
                  XML_BASELINE_FILE XML_BASELINE_HASH XML_BASELINE_TRACKED \
                  PASSWORD_SYNC_FAILED XML_SYNC_FAILED CONTEXT_ERROR XML_COMMIT_STATE LOG PFCTX_LOG PFCTX_LOG_DEBUG PID \
                  PFCTX_CONFIG_LOCK PFCTX_LOCK_TIMEOUT PFCTX_CONFIG_CACHE PFCTX_FORCE_CHOWN AUTHORIZED_KEYS_FILE PFCTX_PF_PID_FILE \
-                 PFCTX_FIRSTBOOT_FLAG FIRSTBOOT_FLAG PFCTX_BOOT_ID PFCTX_PKG_BUSY_FILE PFCTX_RESIZE_LOCK \
+                 PFCTX_FIRSTBOOT_FLAG FIRSTBOOT_FLAG PFCTX_BOOT_ID PFCTX_PKG_BUSY_FILE PFCTX_BOOTING_FILE PFCTX_RESIZE_LOCK \
                  PFCTX_RESOLV_CONF PFCTX_VAR_ETC_DIR PFCTX_MAX_DNS_SERVERS PFCTX_PFSENSE_INC_DIR PFCTX_DNS_RELOAD_CMD PFCTX_DNS_PHP_BIN PFCTX_DNS_PENDING_FILE PFCTX_APPLY_PENDING_FILE PFCTX_BACKUP_KEEP PFCTX_REQUIRE_DNS_RELOAD \
                  RC_RELOAD_DNS PFCTX_DNS_LIST PFCTX_DNS_COUNT \
                  PFCTX_RUN_LOCK PFCTX_EVENT_DIR PFCTX_EVENT_TYPE PFCTX_NOW_EPOCH PFCTX_MAX_RERUNS PFCTX_RERUN_COUNT PFCTX_RUN_ID \
@@ -752,7 +772,7 @@ if [ -f "$CONTEXT_FILE" ] && [ ! -L "$CONTEXT_FILE" ]; then
                      XML_BASELINE_FILE XML_BASELINE_HASH XML_BASELINE_TRACKED \
                      PASSWORD_SYNC_FAILED XML_SYNC_FAILED CONTEXT_ERROR XML_COMMIT_STATE LOG PFCTX_LOG PFCTX_LOG_DEBUG PID \
                      PFCTX_CONFIG_LOCK PFCTX_LOCK_TIMEOUT PFCTX_CONFIG_CACHE PFCTX_FORCE_CHOWN AUTHORIZED_KEYS_FILE PFCTX_PF_PID_FILE \
-                     PFCTX_FIRSTBOOT_FLAG FIRSTBOOT_FLAG PFCTX_BOOT_ID PFCTX_PKG_BUSY_FILE PFCTX_RESIZE_LOCK \
+                     PFCTX_FIRSTBOOT_FLAG FIRSTBOOT_FLAG PFCTX_BOOT_ID PFCTX_PKG_BUSY_FILE PFCTX_BOOTING_FILE PFCTX_RESIZE_LOCK \
                      PFCTX_RESOLV_CONF PFCTX_VAR_ETC_DIR PFCTX_MAX_DNS_SERVERS PFCTX_PFSENSE_INC_DIR PFCTX_DNS_RELOAD_CMD PFCTX_DNS_PHP_BIN PFCTX_DNS_PENDING_FILE PFCTX_APPLY_PENDING_FILE PFCTX_BACKUP_KEEP PFCTX_REQUIRE_DNS_RELOAD \
                      RC_RELOAD_DNS PFCTX_DNS_LIST PFCTX_DNS_COUNT \
                      PFCTX_RUN_LOCK PFCTX_EVENT_DIR PFCTX_EVENT_TYPE PFCTX_NOW_EPOCH PFCTX_MAX_RERUNS PFCTX_RERUN_COUNT PFCTX_RUN_ID \
@@ -1284,6 +1304,22 @@ EOF
             fi
         done <<EOF
 $_matched_pairs
+EOF
+        fi
+
+        # Overlapping subnets give ambiguous routes (access can be lost): report, do not reject.
+        if [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ]; then
+            _ctx_overlaps=$(awk -F'|' '
+                function num(ip, o) { split(ip, o, "."); return o[1]*16777216 + o[2]*65536 + o[3]*256 + o[4] }
+                { a[NR] = num($4); p[NR] = $6 + 0; n[NR] = $1 " " $4 "/" $6 }
+                END { for (i = 1; i <= NR; i++) for (j = i + 1; j <= NR; j++) {
+                        size = 2 ^ (32 - (p[i] < p[j] ? p[i] : p[j]))
+                        if (int(a[i] / size) == int(a[j] / size)) print n[i] " and " n[j] } }' "$_plan_file")
+            while IFS= read -r _ctx_ov; do
+                [ -n "$_ctx_ov" ] || continue
+                pfctx_log "WARN" "ContextOnly" "OK" 0 "Overlapping subnets: $_ctx_ov; routing between them is ambiguous"
+            done <<EOF
+$_ctx_overlaps
 EOF
         fi
 

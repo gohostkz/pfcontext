@@ -2118,6 +2118,74 @@ t41() {
     t41_kept lan && t41_kept opt2
 }
 
+# ---------------------------------------------------------------- 42
+# While pfSense is booting, event runs only queue: reconfiguring NICs then moved the LAN
+# route to another interface. The boot run applies everything and acknowledges the events.
+t42_ctx() {
+    cat > "$d/mnt/context.sh" <<'EOF'
+ETH0_MAC="02:00:00:00:00:11"
+ETH0_IP="198.51.100.5"
+ETH0_MASK="255.255.255.0"
+ETH0_TYPE="wan"
+PFCTX_BOOTING_FILE="/nonexistent"
+EOF
+}
+t42() {
+    setup_sandbox t42
+    add_iface vtnet0 "02:00:00:00:00:11" UP "" "10.0.0.10" "255.255.255.0"
+    t42_ctx
+    export PFCTX_BOOTING_FILE="$d/booting"
+    : > "$PFCTX_BOOTING_FILE"
+    xml_md5=$(file_md5 "$xml_file")
+    for _t42_ev in ifattach ifdetach cdrom; do
+        rc=0; PFCTX_EVENT_TYPE=$_t42_ev sh "$d/ContextOnly" || rc=$?
+        [ "$rc" -eq 75 ] && grep -qx "type=$_t42_ev" "$PFCTX_EVENT_DIR"/ev.* || return 1
+    done
+    rc=0; PFCTX_EVENT_TYPE=queue_runner PFCTX_NO_ENQUEUE_ON_BUSY=1 sh "$d/ContextOnly" || rc=$?
+    [ "$rc" -eq 75 ] \
+        && [ "$(ls "$PFCTX_EVENT_DIR"/ev.* | wc -l)" -eq 3 ] \
+        && [ "$(count_lines "$IFACE_LOG")" -eq 0 ] \
+        && [ "$(file_md5 "$xml_file")" = "$xml_md5" ] \
+        && grep -q 'pfSense is booting' "$LOG" || return 1
+    # The boot run is not deferred and consumes the queued events.
+    PFCTX_EVENT_TYPE=boot sh "$d/ContextOnly" || return 1
+    [ "$(xsel '//interfaces/wan/ipaddr' "$xml_file")" = "198.51.100.5" ] \
+        && ! ls "$PFCTX_EVENT_DIR"/ev.* >/dev/null 2>&1 || return 1
+    # A manual run works while booting; after boot, events run normally.
+    PFCTX_EVENT_TYPE=manual sh "$d/ContextOnly" || return 1
+    rm -f "$PFCTX_BOOTING_FILE"
+    PFCTX_EVENT_TYPE=ifattach sh "$d/ContextOnly"
+}
+
+# ---------------------------------------------------------------- 43
+# Interfaces in overlapping subnets are applied as before but reported.
+t43() {
+    setup_sandbox t43
+    add_iface vtnet0 "02:00:00:00:00:11" UP "" "" ""
+    add_iface vtnet1 "02:00:00:00:00:22" UP "" "" ""
+    add_iface vtnet2 "02:00:00:00:00:33" UP "" "" ""
+    : > "$d/mnt/context.sh"
+    for _t43_n in "0 11 198.51.100.5 255.255.255.0 wan" "1 22 10.20.1.15 255.255.255.0 lan" \
+        "2 33 10.20.2.15 255.255.255.0 opt1"; do
+        set -- $_t43_n
+        printf 'ETH%s_MAC="02:00:00:00:00:%s"\nETH%s_IP="%s"\nETH%s_MASK="%s"\nETH%s_TYPE="%s"\n' \
+            "$1" "$2" "$1" "$3" "$1" "$4" "$1" "$5" >> "$d/mnt/context.sh"
+    done
+    run_sandbox || return 1
+    ! grep -q 'Overlapping subnets' "$LOG" || return 1
+    # Same /24, then a /16 that contains the LAN /24.
+    for _t43_c in '10.20.1.111 255.255.255.0' '10.20.200.1 255.255.0.0'; do
+        set -- $_t43_c
+        sed -i -e "s/^ETH2_IP=.*/ETH2_IP=\"$1\"/" -e "s/^ETH2_MASK=.*/ETH2_MASK=\"$2\"/" "$d/mnt/context.sh"
+        : > "$LOG"
+        run_sandbox || return 1
+        [ "$(grep -c 'Overlapping subnets' "$LOG")" -eq 1 ] \
+            && grep 'Overlapping subnets' "$LOG" | grep -q "lan 10.20.1.15/24.*opt1 $1/" \
+            && [ "$(xsel '//interfaces/opt1/ipaddr' "$xml_file")" = "$1" ] || return 1
+    done
+}
+
+
 
 
 
@@ -2163,6 +2231,8 @@ run_case 38 "1.6: имена устройств в config.xml исправляю
 run_case 39 "1.6: при неоднозначности config.xml не меняется и загрузка не прерывается" t39
 run_case 40 "1.6: роли карт, удалённых при выключенной ВМ, убираются до загрузки" t40
 run_case 41 "1.6: без подтверждения удаления карты и для чужих ролей ничего не удаляется" t41
+run_case 42 "Во время загрузки pfSense запуски по событиям только ставятся в очередь" t42
+run_case 43 "Пересекающиеся подсети интерфейсов отмечаются предупреждением" t43
 
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]

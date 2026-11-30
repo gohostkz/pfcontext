@@ -8,14 +8,14 @@ On pfSense CE 2.9.x, as `root`:
 
 ```sh
 pkg install -y xmlstarlet
-pkg add https://github.com/gohostkz/pfcontext/releases/download/v0.4.36/pfcontext-0.4.36-freebsd16.pkg
+pkg add https://raw.githubusercontent.com/gohostkz/pfcontext/builds/packages/pfcontext-0.4.37-freebsd16.pkg
 ```
 
 For CE 2.8.x (not tested on a real system) use `freebsd15` instead of `freebsd16`. Contextualization runs at the next boot; to run it now: `/etc/context.d/ContextOnly`.
 
-[Checksums](https://github.com/gohostkz/pfcontext/releases/download/v0.4.36/SHA256SUMS) · [What changed](RELEASE_NOTES.md) · [History](pfSense/CHANGELOG.md) · [Upgrade, removal, rollback](pfSense/INSTALL.md) · [Roadmap](pfSense/ROADMAP.md)
+[Packages](packages/) · [Checksums](packages/SHA256SUMS) · [What changed](RELEASE_NOTES.md) · [History](pfSense/CHANGELOG.md) · [Upgrade, removal, rollback](pfSense/INSTALL.md) · [Roadmap](pfSense/ROADMAP.md)
 
-> Status: 0.4.36 is a pre-release. Interface changes and reboots were checked on real pfSense CE 2.9.2 with versions 0.4.33–0.4.36. A clean installation, a DNS change and replacing a NIC within a single power-off have not been verified. CE 2.8.x has not been tested on a real system.
+> Status: 0.4.37 is a pre-release. Interface changes and reboots were checked on real pfSense CE 2.9.2 with versions 0.4.33–0.4.37. A clean installation, including the first boot of a new VM, and a DNS change have not been verified. CE 2.8.x has not been tested on a real system.
 
 ## Purpose
 
@@ -54,6 +54,8 @@ CONTEXT = [
 | `ETHx_DNS` / `ETHERNETx_DNS` | Space-separated IPv4 or IPv6 addresses | Adds servers to the system DNS list regardless of whether the MAC matches a NIC. Entries with `TYPE=wan` go first. pfcontext removes duplicates and uses up to four servers by default. An invalid address rejects the update. |
 
 **Automatic OPT roles** are bound to the NIC MAC address saved in `config.xml`: a NIC keeps its `optN` when other NICs are added, removed or renamed. Removing a NIC leaves its number free; a new NIC gets the lowest free number. An explicit `TYPE` takes priority.
+
+Do not give two NICs addresses in overlapping subnets: routing becomes ambiguous and access can be lost. pfcontext logs a warning. While pfSense boots, event-triggered runs are queued and the boot service applies the context after the interfaces are set up.
 
 Before pfSense checks interfaces at boot, an early script updates device names in `config.xml` by hardware MAC. It also removes the `optN` assignment of a NIC removed while the VM was off, if the assignment still has its default description (`OPTn`) and its MAC is neither present nor listed in the context. Other interface settings of that assignment are lost; firewall rules, bridge members and other references to it remain and apply to the NIC that takes the number later. A copy of the previous `config.xml` is kept in `/cf/conf/backup/`. pfSense may still ask for interface assignment on the console if WAN or LAN lost its NIC, the context cannot be read, or a VLAN, QinQ, LAGG or PPP entry uses an affected device.
 
