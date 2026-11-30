@@ -48,7 +48,7 @@ Plan for developing and stabilizing `pfcontext` for pfSense CE 2.8.x (FreeBSD 15
 | 1.3 | Virtual interfaces are not claimed by `spoofmac`; a duplicated role rejects the run before changes | 0.4.32 | not done |
 | 1.4 (partial) | Hardcoded `0.4.20` removed; comments and `AGENTS.md` cleaned; third-party `opt08` handled | 0.4.33 | not done |
 | 1.5 | `optN` bound to the NIC MAC; a new NIC takes the lowest free number; explicit `TYPE` wins | 0.4.34 | CE 2.9.2 passed |
-| 1.6 | Early boot script fixes device names by hardware MAC and drops assignments of NICs removed while powered off | 0.4.35–0.4.36 | CE 2.9.2 passed for hot removal, driver change, powered-off removal |
+| 1.6 | Early boot script fixes device names by hardware MAC and drops assignments of NICs removed while powered off | 0.4.35–0.4.36 | CE 2.9.2 passed (hot removal, driver change, powered-off removal and replacement); accepted 2026-11-30 |
 
 ### Why 1.6 runs before pfSense starts
 
@@ -57,7 +57,8 @@ Plan for developing and stabilizing `pfcontext` for pfSense CE 2.8.x (FreeBSD 15
 ### Open items of stage 1
 
 - [ ] **1.6 bridge references (P1, before stage 6):** removal does not check `bridges/bridged/members`, which refers to logical `optN` names; a removed role leaves a dangling member.
-- [ ] **1.6 verification:** replacing a NIC within one power-off; persistence of the hook file across a pfSense upgrade; CE 2.8.x.
+- [ ] **1.6 follow-up verification:** persistence of the hook file across a pfSense upgrade; CE 2.8.x.
+- [ ] **Overlapping subnets (to investigate):** on CE 2.9.2, after an OPT NIC with an address in the LAN subnet was added at boot, the connected route moved from LAN to that OPT interface and, with `pf` enabled, SSH and WebGUI access from the LAN subnet was lost. Access returned after `pf` was disabled. The cause (boot order, pfcontext or pfSense) is not established. Two interfaces in one subnet are an invalid design; decide whether pfcontext should reject or warn.
 - [ ] **1.6 known limits (decide whether to keep):** the prompt can still appear if WAN or LAN lost its NIC, the context is unreadable, a removed NIC's role was renamed, or a VLAN, QinQ, LAGG or PPP entry uses an affected device. Firewall rules and other references to a removed `optN` stay and apply to the NIC that takes the number later.
 - [ ] **MAC matching (to verify):** `ContextOnly` matches on the current `ether` address, while the early script prefers `hwaddr`. Check the effect when pfSense applies a saved `spoofmac` to a renamed device.
 - [ ] **Virtual interface list (to verify):** `pfctx_net_is_virtual_iface` does not include `pppoe`, `ppp`, `l2tp`, `pptp`, `vxlan`, `epair` or `*_wlan`.
@@ -189,7 +190,7 @@ D5 is resolved (2026-11-29): an invalid `TYPE` logs a warning and gets a free OP
 
 ## 9. Next steps
 
-1. Close the 1.6 verification items and fix bridge references.
+1. Investigate overlapping subnets and fix bridge references.
 2. Native checks for 1.2–1.4 and a clean installation.
 3. Start stage 2 with baseline measurements.
 
@@ -202,3 +203,4 @@ D5 is resolved (2026-11-29): an invalid `TYPE` logs a warning and gets a free OP
 | 2026-11-30 | 0.4.33–0.4.34, `d031ca0` | 463 passed. CE 2.9.2: upgrades, unchanged runs, interface write, NIC add/removal, freed number, reboot passed; first reboot after renaming stopped at the console prompt |
 | 2026-11-30 | 0.4.35, `c58ae82` | 466 passed. CE 2.9.2: renaming at boot passed; removal while powered off stopped at the prompt |
 | 2026-11-30 | 0.4.36, `471f4e7` | 468 passed. CE 2.9.2: boot after powered-off removal passed |
+| 2026-11-30 | 0.4.36, `9fed3c9` | CE 2.9.2: replacing a NIC (new MAC) within one power-off passed; with an overlapping subnet, LAN access was lost while `pf` was enabled |
