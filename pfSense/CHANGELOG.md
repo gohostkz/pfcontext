@@ -5,7 +5,7 @@ Short history of pfcontext. Versions 0.4.02–0.4.26 were experimental developme
 ## [0.4.40] - 2026-12-01
 - A fresh installation remembers the web GUI certificate and replaces it once after the next boot, so VMs deployed from one image get their own certificate and key. Only a pfSense `GUI default` certificate is replaced.
 - The package now contains 21 files.
-- 475 automated test cases passed in a full run. On pfSense CE 2.9.2: upgrade and replacement with a simulated installation record passed; a real install-then-reboot run is not tested.
+- 475 automated test cases passed in a full run. On pfSense CE 2.9.2: upgrade and replacement with a simulated installation record passed; a real fresh installation followed by power-off and start passed later on 2026-12-01; clones from an image are not tested.
 
 ## [0.4.39] - 2026-12-01
 - The one-time cleanup of a fresh installation also removes the installer default LAN DHCPv6 server (pool `::1000`–`::2000`) and disables its `assist` router advertisements. DHCP and DHCPv6 are checked separately; other settings are kept.

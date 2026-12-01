@@ -25,7 +25,8 @@
 - Automated tests on 0.4.40: 475 passed, 0 failed, 0 skipped.
 - pfSense CE 2.9.2 with 0.4.40: upgrade (no certificate recorded, as expected). With an installation record created by hand, the certificate was kept while the current boot marker existed and replaced after it was removed, as a reboot does: new certificate and key served, old one deleted, web GUI reachable, SSH keys and admin password unchanged.
 - pfSense CE 2.9.2 with 0.4.39: a fresh installation removed the installer default DHCP and DHCPv6 settings once; `SSH_ENABLE=YES` switched SSH on.
-- Not verified on pfSense: a real fresh installation of 0.4.40 followed by a reboot, and switching SSH off with `SSH_ENABLE`.
+- pfSense CE 2.9.2 with 0.4.40: after a fresh installation, power-off and start the certificate was replaced within a minute of the boot service starting; new certificate served, old one deleted, web GUI reachable, no errors logged.
+- Not verified on pfSense: clones deployed from an image, and switching SSH off with `SSH_ENABLE`.
 - pfSense CE 2.9.2, across versions 0.4.33–0.4.37: package upgrades, repeated runs without changes, NIC hot add and removal, filling a freed OPT number, reboot, device renaming at boot (including Realtek to VirtIO), boot after removing or replacing a NIC while powered off, and replacing a NIC with one in the LAN subnet without losing LAN access.
 - SSH keys, password change, online ZFS expansion and configuration persistence after a hard reset were last verified separately with 0.4.28.
 - A new CE 2.9.2 VM with 0.4.37: installation from `packages/`, first contextualization and reboot, including GPT repair and disk expansion.

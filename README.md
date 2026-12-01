@@ -15,7 +15,7 @@ Contextualization runs at the next boot; to run it now: `/etc/context.d/ContextO
 
 [Packages](packages/) · [Checksums](packages/SHA256SUMS) · [What changed](RELEASE_NOTES.md) · [History](pfSense/CHANGELOG.md) · [Upgrade, removal, rollback](pfSense/INSTALL.md) · [Roadmap](pfSense/ROADMAP.md)
 
-> Status: 0.4.40 is a pre-release. On pfSense CE 2.9.2: interface changes and reboots were checked with 0.4.33–0.4.37, the DHCP/DHCPv6 cleanup of a fresh installation and enabling SSH with 0.4.39. The certificate replacement of 0.4.40 was checked with a simulated installation record. Disabling SSH, a real install-then-reboot run with 0.4.40 and deployment from an image with new MAC addresses are not verified.
+> Status: 0.4.40 is a pre-release. On pfSense CE 2.9.2: interface changes and reboots were checked with 0.4.33–0.4.37, the DHCP/DHCPv6 cleanup of a fresh installation and enabling SSH with 0.4.39. The certificate replacement of 0.4.40 passed after a fresh installation, power-off and start. Disabling SSH, deploying a clone from an image and deployment with new MAC addresses are not verified.
 
 ## Purpose
 
@@ -81,7 +81,7 @@ Before pfSense checks interfaces at boot, an early script updates device names i
 | `RC_RELOAD_ALL` | `YES`, `NO` | `NO` | `YES` forces a full service reload. |
 | `FIRST_BOOT` | `YES`, `NO` | `NO` | Reserved: forces the first-boot block, which currently performs no extra actions. |
 
-**Web GUI certificate:** pfcontext remembers the certificate present when it is installed and replaces it once after the next boot, so VMs deployed from one image do not share a private key. Take the image after installing the package and powering off, without a reboot in between. A certificate that is not the pfSense `GUI default` one is kept. pfcontext does not change SSH host keys; remove them before taking the image. Steps: [golden image](pfSense/INSTALL.md#golden-image-vm-template).
+**Web GUI certificate:** pfcontext remembers the certificate present when it is installed and replaces it once after the next boot, so VMs deployed from one image do not share a private key. Take the image after installing the package and powering off, without a reboot in between. A certificate that is not the pfSense `GUI default` one is kept; to keep the default one on a single VM, see [keeping the certificate](pfSense/INSTALL.md#keep-the-current-web-gui-certificate-one-time). pfcontext does not change SSH host keys; remove them before taking the image. Steps: [golden image](pfSense/INSTALL.md#golden-image-vm-template).
 
 **LAN DHCP:** on a fresh installation pfcontext once removes the installer defaults: the DHCP server with pool `192.168.1.100`–`192.168.1.199`, and the DHCPv6 server with pool `::1000`–`::2000` together with its router advertisements. Other settings are kept. After that DHCP is yours to configure.
 

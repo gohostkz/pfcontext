@@ -8,8 +8,8 @@ Plan for developing and stabilizing `pfcontext` for pfSense CE 2.9.x (FreeBSD 16
 | --- | --- |
 | Version | `0.4.40`, pre-release, branch `builds` (`main` has `0.4.36`) |
 | Automated tests | `FAIL_ON_SKIP=1 REQUIRE_REAL_XMLSTARLET=1 sh tests/run.sh`: 475 passed, 0 failed, 0 skipped (Linux, mocked FreeBSD tools) |
-| Checked on pfSense CE 2.9.2 | 0.4.33–0.4.37: upgrade, repeated runs, interface write without touching other XML nodes, NIC hot add and removal, filling a freed `optN`, reboot, device renaming at boot, boot after removing a NIC while powered off; 0.4.39: DHCP/DHCPv6 cleanup of a fresh installation, `SSH_ENABLE=YES`; 0.4.40: certificate replacement (simulated installation record) |
-| Not checked on a real system | install-then-reboot with 0.4.40, disabling SSH, deployment from a saved image with new MACs, DNS change, `TYPE` validation, shared-MAC virtual interfaces, duplicated roles, recovery after an interrupted operation |
+| Checked on pfSense CE 2.9.2 | 0.4.33–0.4.37: upgrade, repeated runs, interface write without touching other XML nodes, NIC hot add and removal, filling a freed `optN`, reboot, device renaming at boot, boot after removing a NIC while powered off; 0.4.39: DHCP/DHCPv6 cleanup of a fresh installation, `SSH_ENABLE=YES`; 0.4.40: certificate replacement after a fresh installation, power-off and start |
+| Not checked on a real system | clones from an image with 0.4.40, disabling SSH, deployment from a saved image with new MACs, DNS change, `TYPE` validation, shared-MAC virtual interfaces, duplicated roles, recovery after an interrupted operation |
 | Static analysis (0.4.36) | ShellCheck: 29 findings in 17 shell files (see `CODE-9`) |
 
 ## 2. Principles
@@ -69,7 +69,7 @@ Plan for developing and stabilizing `pfcontext` for pfSense CE 2.9.x (FreeBSD 16
 - [ ] **`SSH_ENABLE` (native check):** the DHCP/DHCPv6 cleanup (0.4.39, fresh installation) and enabling SSH passed on CE 2.9.2; disabling SSH is not checked.
 
 - [ ] **Access after hot-adding a NIC:** `restartallwan` restarts only gateway interfaces and pfcontext does not reload the firewall, so a hot-added LAN or OPT interface stays blocked until reboot (reported on a new CE 2.9.2 VM, cause read from its scripts, not reproduced).
-- [ ] **Images (`0.4.40`, native check):** replacement passed on CE 2.9.2 with a simulated installation record; run a real installation, power off, deploy and boot. SSH host keys of an image taken after SSH was enabled stay shared.
+- [ ] **Images (`0.4.40`, native check):** on CE 2.9.2 replacement passed after a real fresh installation, power-off and start; deploy two clones from one image and compare certificates and SSH host keys. SSH host keys of an image taken after SSH was enabled stay shared.
 
 ## 5. Stage 2: optimization and test maintenance
 
@@ -196,7 +196,7 @@ D5 is resolved (2026-11-29): an invalid `TYPE` logs a warning and gets a free OP
 ## 9. Next steps
 
 1. Fix access after hot-adding a NIC (stage 1) and verify it on CE 2.9.2.
-2. Verify an image end to end with `0.4.40`: install, power off, deploy, boot; check certificate and SSH host keys.
+2. Verify an image with `0.4.40`: deploy clones and compare certificates and SSH host keys.
 3. Make the project CE 2.9.x only: remove the CE 2.8.x target from `build-package.sh`, its tests and `INSTALL.md`.
 4. Fix bridge references (1.6), run the native checks for 1.2–1.4 and for disabling SSH.
 5. Start stage 2 with baseline measurements.
@@ -216,3 +216,4 @@ D5 is resolved (2026-11-29): an invalid `TYPE` logs a warning and gets a free OP
 | 2026-12-01 | 0.4.38–0.4.39 | 473 passed. CE 2.9.2 with 0.4.38: DHCP cleanup and unchanged `SSH_ENABLE=YES` passed. DHCPv6 cleanup (0.4.39) and SSH switching not checked on pfSense: the VM was unreachable |
 | 2026-12-01 | 0.4.39 | CE 2.9.2: fresh installation removed the default DHCP and DHCPv6 settings; `SSH_ENABLE=YES` enabled SSH. An image redeploy got new SSH host keys (taken before SSH was enabled) but kept the web GUI certificate and key |
 | 2026-12-01 | 0.4.40 | 475 passed. CE 2.9.2: upgrade recorded nothing; with a simulated installation record the certificate was held until the boot marker was removed, then replaced |
+| 2026-12-01 | 0.4.40 | CE 2.9.2: fresh installation, power-off, start: certificate replaced 23 s after boot, served by the web GUI, old one deleted, no errors; SSH host keys unchanged |
