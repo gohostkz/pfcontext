@@ -1,6 +1,7 @@
-# pfcontext 0.4.41 (pre-release)
+# pfcontext 0.4.43 (pre-release)
 
 ## Behaviour changes since 0.4.29
+- **Disk expansion recovery is simpler (0.4.43).** `zpool online -e` runs on every `ResizeZfs` pass, also on a full pool. An earlier failure no longer blocks new events, and a new event runs at once even if a retry is scheduled. An event arriving during a run is handled by the queue service within a minute. If a run is interrupted after the partition grew and the pool does not report the growth yet, the repeat can report the pool as unchanged; the next run completes it.
 - **Automatic OPT roles are bound to the NIC MAC address.** A new NIC takes the lowest free number, including one freed by a removed NIC, and OPT numbers can differ from earlier versions.
 - **An early boot script changes `config.xml` before pfSense checks interfaces.** The package adds one line to `/etc/rc.custom_boot_early`; `pkg delete` removes only that line.
 - **An assignment can be removed at boot.** This happens to an `optN` with the default `OPTn` description whose MAC is neither on a NIC nor in the context. Firewall rules, bridge members and other references to it are not cleaned up. A copy of `config.xml` is kept in `/cf/conf/backup/`.
@@ -23,6 +24,8 @@
 - An existing role such as `opt08` no longer breaks OPT numbering; the early error log shows the real version (0.4.33).
 
 ## Verification
+- Automated tests on 0.4.43: 477 passed, 0 failed, 0 skipped. The new disk expansion behaviour is not verified on pfSense.
+- Automated tests on 0.4.42: 477 passed, 0 failed, 0 skipped. `ResizeZfs` was restructured without an intended behaviour change; it is not verified on pfSense.
 - Automated tests on 0.4.41: 477 passed, 0 failed, 0 skipped. The SSH host key replacement is not verified on pfSense.
 - pfSense CE 2.9.2 with 0.4.40, clone of an image with new MAC addresses: the certificate was replaced; the SSH host keys came from the image; the context was not applied to the interfaces that kept the image MAC addresses.
 - Automated tests on 0.4.40: 475 passed, 0 failed, 0 skipped.
@@ -48,4 +51,4 @@
 - When upgrading from old experimental builds, one form of the legacy `@reboot` job in `/etc/cron.d/context.pkgsave` is not recognized.
 
 ## Files
-In [`packages/`](packages/): `pfcontext-0.4.41-freebsd16.pkg` (CE 2.9.x), `SHA256SUMS`. Full history: `pfSense/CHANGELOG.md`.
+In [`packages/`](packages/): `pfcontext-0.4.43-freebsd16.pkg` (CE 2.9.x), `SHA256SUMS`. Full history: `pfSense/CHANGELOG.md`.

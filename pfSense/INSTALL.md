@@ -79,7 +79,7 @@ pkg info -l -F dist/pfsense-2.9-freebsd16/pfcontext-<VERSION>.pkg
 | --- | --- |
 | Install (local repo) | `pkg update -f -r pfcontext-local && pkg install -y pfcontext` |
 | Install (direct `.pkg`, `xmlstarlet` present) | `pkg add /root/pfcontext-repo/pfcontext-<VERSION>.pkg` |
-| Upgrade (e.g. `0.4.29` → `0.4.41`) | `pkg update -f -r pfcontext-local && pkg upgrade -y pfcontext` |
+| Upgrade (e.g. `0.4.29` → `0.4.43`) | `pkg update -f -r pfcontext-local && pkg upgrade -y pfcontext` |
 | Reinstall (restore 21 files) | `pkg install -f -y pfcontext` |
 | Remove | `pkg delete -y pfcontext` |
 | Rollback (archive, same ABI) | `pkg add -f /path/to/pfcontext-<OLD_VERSION>.pkg` |
@@ -213,7 +213,7 @@ Old manual installs modified `/etc/rc.initial` and added `@reboot ... sleep 180`
 | Condition | Behaviour | Operator action |
 | --- | --- | --- |
 | GPT `[MODIFIED]` (`ResizeZfs`) | Neither `gpart commit` nor `gpart undo` is executed; expansion stops. *(On CE 2.9.2 online growth showed `modified=false` and expanded; visible `[MODIFIED]` is `NOT_TESTED`.)* | Inspect pending `gpart` transaction manually before committing/undoing. |
-| `resize.failed.*` with unfinished phase | New resize events are queued and not executed. | Verify actual disk/FS state and root cause; do not delete the marker blindly. |
+| `resize.failed.*` | Kept for diagnosis (the 5 newest). It does not block later runs; a new disk event or a manual run checks the disk again. | Read the reason in the record and `context.log`; check the disk and pool state. |
 | Early boot: ambiguous interface match (`iface-remap`) | `config.xml` is left unchanged and the boot continues (`RES:SKIPPED` with the reason); pfSense may ask for interface assignment on the console. | Assign interfaces on the console, matching them by MAC address; compare with `/cf/conf/backup/`. |
 | Early boot: context disk unusable (`iface-remap`) | Assignments of missing NICs are kept; device names are still corrected where possible. | Check that the context CD-ROM is attached and lists the VM NICs. |
 | Default route changed without confirmed owner | Route is not auto-restored; log prints saved network snapshot path (`NOT_TESTED` natively). | Check live routing table and interface config manually. |

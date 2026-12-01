@@ -2,6 +2,15 @@
 
 Short history of pfcontext. Versions 0.4.02–0.4.26 were experimental development builds without customer installations; upgrade compatibility is guaranteed only starting from the first published stable release. "Not tested" means no run on a real pfSense system.
 
+## [0.4.43] - 2026-12-02
+- Behaviour change in `ResizeZfs`: persisted phases and in-process repeat passes are removed. One marker, written before any disk command, keeps unfinished work; every run re-reads the disk and, for ZFS, always runs `zpool online -e`.
+- Earlier failures no longer block new events; a new event runs at once and covers a scheduled retry; events arriving during a run are processed by `queue-runner.sh`. `PFCTX_RESIZE_MAX_RERUNS` is no longer used.
+- 477 automated test cases passed in a full run; 12 disk expansion scenarios were rewritten for the new behaviour. Not tested on pfSense.
+
+## [0.4.42] - 2026-12-01
+- `ResizeZfs` restructured without an intended behaviour change: common failure, deferral, phase, "nothing to grow" and queue helpers; shallower GEOM label resolution that reads `glabel` once. The different `growfs` message patterns are kept.
+- 477 automated test cases passed in a full run. Disk expansion is not tested on pfSense with this version.
+
 ## [0.4.41] - 2026-12-01
 - A fresh installation also remembers the SSH host keys and replaces them once after the next boot, together with the web GUI certificate. Keys created on the image after the installation are replaced too; keys changed after it are kept.
 - 477 automated test cases passed in a full run. Not tested on pfSense.

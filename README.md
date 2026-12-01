@@ -8,14 +8,14 @@ On pfSense CE 2.9.x, as `root`:
 
 ```sh
 pkg install -y xmlstarlet
-pkg add https://raw.githubusercontent.com/gohostkz/pfcontext/builds/packages/pfcontext-0.4.41-freebsd16.pkg
+pkg add https://raw.githubusercontent.com/gohostkz/pfcontext/builds/packages/pfcontext-0.4.43-freebsd16.pkg
 ```
 
 Contextualization runs at the next boot; to run it now: `/etc/context.d/ContextOnly`.
 
 [Packages](packages/) · [Checksums](packages/SHA256SUMS) · [What changed](RELEASE_NOTES.md) · [History](pfSense/CHANGELOG.md) · [Upgrade, removal, rollback](pfSense/INSTALL.md) · [Roadmap](pfSense/ROADMAP.md)
 
-> Status: 0.4.41 is a pre-release; its SSH host key replacement is not verified on pfSense. On pfSense CE 2.9.2: interface changes and reboots were checked with 0.4.33–0.4.37, the DHCP/DHCPv6 cleanup of a fresh installation and enabling SSH with 0.4.39. The certificate replacement of 0.4.40 passed after a fresh installation, power-off and start. Switching SSH off and on with `SSH_ENABLE` passed with 0.4.40 (checked in the log). On a clone with new MAC addresses (0.4.40) the context was not applied to the inherited interfaces.
+> Status: 0.4.43 is a pre-release; the SSH host key replacement (0.4.41) and the reworked disk expansion (0.4.42–0.4.43) are not verified on pfSense. On pfSense CE 2.9.2: interface changes and reboots were checked with 0.4.33–0.4.37, the DHCP/DHCPv6 cleanup of a fresh installation and enabling SSH with 0.4.39. The certificate replacement of 0.4.40 passed after a fresh installation, power-off and start. Switching SSH off and on with `SSH_ENABLE` passed with 0.4.40 (checked in the log). On a clone with new MAC addresses (0.4.40) the context was not applied to the inherited interfaces.
 
 ## Purpose
 
@@ -85,7 +85,7 @@ Before pfSense checks interfaces at boot, an early script updates device names i
 
 **LAN DHCP:** on a fresh installation pfcontext once removes the installer defaults: the DHCP server with pool `192.168.1.100`–`192.168.1.199`, and the DHCPv6 server with pool `::1000`–`::2000` together with its router advertisements. Other settings are kept. After that DHCP is yours to configure.
 
-Disk: the root GPT ZFS/UFS partition is expanded automatically; no variables are required.
+Disk: the root GPT ZFS/UFS partition is expanded automatically; no variables are required. Each run checks the actual disk; for ZFS it also runs `zpool online -e`, which is safe to repeat. Unfinished or failed work is retried by the queue service.
 
 ## Build & Test
 

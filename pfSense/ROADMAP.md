@@ -6,10 +6,10 @@ Plan for developing and stabilizing `pfcontext` for pfSense CE 2.9.x (FreeBSD 16
 
 | Item | State |
 | --- | --- |
-| Version | `0.4.41`, pre-release, branch `builds` (`main` has `0.4.36`) |
+| Version | `0.4.43`, pre-release, branch `builds` (`main` has `0.4.36`) |
 | Automated tests | `FAIL_ON_SKIP=1 REQUIRE_REAL_XMLSTARLET=1 sh tests/run.sh`: 477 passed, 0 failed, 0 skipped (Linux, mocked FreeBSD tools) |
 | Checked on pfSense CE 2.9.2 | 0.4.33–0.4.37: upgrade, repeated runs, interface write without touching other XML nodes, NIC hot add and removal, filling a freed `optN`, reboot, device renaming at boot, boot after removing a NIC while powered off; 0.4.39: DHCP/DHCPv6 cleanup of a fresh installation, `SSH_ENABLE=YES`; 0.4.40: certificate replacement after a fresh installation, power-off and start, disabling and enabling SSH, NIC hot add as OPT |
-| Not checked on a real system | SSH host key replacement (0.4.41), access through a hot-added NIC, DNS change, `TYPE` validation, shared-MAC virtual interfaces, duplicated roles, recovery after an interrupted operation |
+| Not checked on a real system | SSH host key replacement (0.4.41), disk expansion with the reworked `ResizeZfs` (0.4.42–0.4.43), access through a hot-added NIC, DNS change, `TYPE` validation, shared-MAC virtual interfaces, duplicated roles, recovery after an interrupted operation |
 | Static analysis (0.4.36) | ShellCheck: 29 findings in 17 shell files (see `CODE-9`) |
 
 ## 2. Principles
@@ -83,6 +83,11 @@ Goal: fewer processes, reads and `xml` calls with equivalent behaviour.
 - [ ] Evaluate replacing custom mechanisms with standard tools or pfSense APIs (including per-message work in `pfctx_log`); record contract differences, compatibility and the way to verify each replacement.
 - [ ] Review whether every XML-only interface change needs `restartallwan` (`pfctl.sh` requests it whenever the interfaces section differs; `AGENTS.md` §17.3).
 - [ ] Test maintenance: fix assertions that pass by accident or skip silently, align `tests/README.md` with the suites, and retire checks of removed behaviour together with the code they cover.
+
+- [x] **`ResizeZfs` simplification (0.4.42, ahead of the stage on request):** 45 failure blocks, 3 deferrals, phase lists, "nothing to grow" reporting, queue acknowledgement/failure handling and label resolution. Before/after: code lines 1114 → 1082, all lines 1337 → 1340, bytes 60633 → 58505, functions 19 → 27, ShellCheck 1 → 0; label resolution runs one `awk` instead of up to two plus two `sed` per hop and reads `glabel` once.
+- [x] **`ResizeZfs` recovery model (0.4.43, on request):** phases, target tracking and repeat passes removed; `zpool online -e` runs on every pass. File 1340 → 1058 lines. Accepted loss: after an interruption, a pool that does not yet report the new size can be reported as unchanged until the next run.
+- [ ] **`ResizeZfs` native check (0.4.43, before publication to `main`):** on CE 2.9.2 with a snapshot: `zpool online -e` on a full pool succeeds and changes nothing; grow the disk online and at boot; read `autoexpand`.
+- [ ] **`growfs` message patterns (decide):** after a failed `growfs -y` without partition growth, "is equal to the current" is reported as `growfs_failed`; after a successful run, "we are not growing" is not treated as "already full". Confirm the FreeBSD 16 messages before changing either.
 
 Acceptance: `ContextOnly` remains one file; no safety check weakened; tests pass without weaker assertions; before/after table recorded.
 
@@ -220,3 +225,5 @@ D5 is resolved (2026-11-29): an invalid `TYPE` logs a warning and gets a free OP
 | 2026-12-01 | 0.4.40 | CE 2.9.2: `SSH_ENABLE` `NO` then `YES` switched SSH (log); a hot-added NIC in the LAN subnet became OPT1, the LAN route and access were kept; access through it not confirmed, accepted as done |
 | 2026-12-01 | 0.4.40 | CE 2.9.2, clone of an image with new MACs: certificate replaced after boot; SSH host keys came from the image; context not applied to WAN and LAN (inherited `spoofmac`) |
 | 2026-12-01 | 0.4.41 | 477 passed (automated only) |
+| 2026-12-01 | 0.4.42 | 477 passed (automated only). Phase ordering matched the previous code in 128 comparisons, label resolution in 576 |
+| 2026-12-02 | 0.4.43 | 477 passed (automated only) |

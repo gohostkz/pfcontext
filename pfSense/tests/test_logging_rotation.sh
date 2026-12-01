@@ -660,7 +660,8 @@ ZEOF
     exit 0
 fi
 if [ "\${1:-}" = "online" ]; then
-    printf '1\n' > "$d/rz_pool_grew"
+    # zpool online -e grows the pool only if the partition grew (it also runs on a full pool).
+    [ "\$(cat "$d/rz_resized")" = "1" ] && printf '1\n' > "$d/rz_pool_grew"
     exit 0
 fi
 exit 0

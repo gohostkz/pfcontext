@@ -442,21 +442,6 @@ _qr_apply_pending_reason() {
     printf 'apply_pending'
 }
 
-# Do not start a resize pass on a new event while an unfinished mutation is
-# still in backoff; network recovery may continue independently.
-# Args: $1 current epoch. Returns: 0 if a resize retry is deferred, 1 otherwise.
-_qr_resize_backoff() {
-    for _qrb_file in "$PFCTX_EVENT_DIR"/resize.retry.*; do
-        [ -f "$_qrb_file" ] || continue
-        _qrb_due=$(pfctx_event_read_field "$_qrb_file" "next_retry_at")
-        case "$_qrb_due" in ''|*[!0-9]*) continue ;; esac
-        [ "$_qrb_due" -gt "$1" ] || continue
-        _qrb_phase=$(pfctx_event_read_field "$_qrb_file" "phase")
-        case "$_qrb_phase" in gpart_recover|gpart_commit|gpart_resize|fs_expand) return 0 ;; esac
-    done
-    return 1
-}
-
 # Fast path: do not create a queue directory unless an apply intent needs recovery.
 if [ ! -e "$PFCTX_EVENT_DIR" ]; then
     if _qr_apply_pending_reason >/dev/null; then
@@ -472,9 +457,6 @@ fi
 
 _qr_now=$(pfctx_now_epoch)
 _qr_rz_reason=$(pfctx_queue_scan_actionable "$PFCTX_EVENT_DIR" "$_qr_now" "" "resize." || true)
-if [ -n "$_qr_rz_reason" ] && _qr_resize_backoff "$_qr_now"; then
-    _qr_rz_reason=""
-fi
 _qr_ctx_reason=$(pfctx_queue_scan_actionable "$PFCTX_EVENT_DIR" "$_qr_now" || true)
 [ -n "$_qr_ctx_reason" ] || _qr_ctx_reason=$(_qr_apply_pending_reason || true)
 if pfctx_apply_pending_delayed "$PFCTX_APPLY_PENDING_FILE" "$PFCTX_EVENT_DIR" "$_qr_now"; then

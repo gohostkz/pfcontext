@@ -5,8 +5,9 @@
 #   pfSense (FreeBSD 15/16 GPT ZFS single-vdev root pool or GPT UFS growfs),
 #   strictly anchored to the actual mounted '/' filesystem device (never guessing
 #   the first GPT disk or ZFS pool), with before/after size verification,
-#   write-ahead inflight tracking, concurrent GEOM event coalescing, and
-#   automatic recovery after partial expansion, SIGKILL, and pkg(8) deferrals.
+#   a write-ahead "unfinished" marker, and automatic completion after partial
+#   expansion, SIGKILL, signals, concurrent events and pkg(8) deferrals. Every run
+#   re-reads the disk state; all expansion steps are safe to repeat.
 # Inputs:
 #   PFCTX_LOG (default /var/log/context.log), PFCTX_LOG_DEBUG,
 #   PFCTX_EVENT_TYPE (default manual), PFCTX_RUN_ID, PFCTX_GEOM_CDEV,
@@ -14,14 +15,13 @@
 #   PFCTX_PKG_BUSY_FILE (default /var/run/pfcontext.pkg.busy),
 #   PFCTX_EVENT_DIR (default /var/run/pfcontext.events),
 #   PFCTX_NO_ENQUEUE_ON_BUSY (default 0),
-#   PFCTX_RESIZE_MAX_RERUNS (default 3),
 #   PFCTX_MAX_RETRIES (default 5), PFCTX_RETRY_BASE_DELAY (default 60),
 #   PFCTX_RETRY_MAX_DELAY (default 300), PFCTX_MODULES_DIR.
 # Outputs / Exit codes:
 #   0  - root expanded, recovered, already at full size, or non-resizable root skipped
 #   1  - root/topology ambiguity, unsupported layout, security check, size check, or command failure
-#   75 - EX_TEMPFAIL: another ResizeZfs instance or pkg transaction is active (deferred in queue)
-#   130/143 - interrupted by SIGINT/SIGTERM (deferred in queue for automatic retry)
+#   75 - EX_TEMPFAIL: another ResizeZfs instance or pkg transaction is active (queued)
+#   130/143 - interrupted by SIGINT/SIGTERM (the queue keeps the work)
 # Dependencies:
 #   etc/context.d/modules/lock.sh, mount, glabel, gpart, awk, sed, grep,
 #   zpool (for ZFS), growfs & df (for UFS).
@@ -33,7 +33,7 @@
 #   modules/lock.sh; closes fd 6 (6>&-) on read-only commands and keeps fd 6
 #   open (6<&6) on foreground disk mutators (gpart recover/resize, zpool online -e,
 #   growfs -y) so the lock survives parent SIGKILL until the mutator exits; persists
-#   write-ahead resize.inflight.* / resize.ev.* / resize.retry.* / resize.failed.* markers.
+#   resize.inflight.* / resize.ev.* / resize.retry.* / resize.failed.* records.
 # FreeBSD / pfSense specifics:
 #   Triggered on boot by /usr/local/etc/rc.d/pfcontext.sh, on GEOM SIZECHANGE
 #   by /etc/devd/context.conf, and on deferred/crash recovery by queue-runner.sh.
@@ -45,10 +45,6 @@ PFCTX_RESIZE_LOCK="${PFCTX_RESIZE_LOCK:-/var/run/pfcontext.resize.lock}"
 PFCTX_PKG_BUSY_FILE="${PFCTX_PKG_BUSY_FILE:-/var/run/pfcontext.pkg.busy}"
 PFCTX_EVENT_DIR="${PFCTX_EVENT_DIR:-/var/run/pfcontext.events}"
 PFCTX_NO_ENQUEUE_ON_BUSY="${PFCTX_NO_ENQUEUE_ON_BUSY:-0}"
-PFCTX_RESIZE_MAX_RERUNS="${PFCTX_RESIZE_MAX_RERUNS:-3}"
-case "$PFCTX_RESIZE_MAX_RERUNS" in
-    ''|*[!0-9]*) PFCTX_RESIZE_MAX_RERUNS=3 ;;
-esac
 PFCTX_MAX_RETRIES="${PFCTX_MAX_RETRIES:-5}"
 case "$PFCTX_MAX_RETRIES" in
     ''|*[!0-9]*) PFCTX_MAX_RETRIES=5 ;;
@@ -96,38 +92,26 @@ _rz_enqueue_deferred() {
     pfctx_resize_enqueue_event "$PFCTX_EVENT_DIR" "$PFCTX_EVENT_TYPE" "$$" "$_red_rsn"
 }
 
-# Handle SIGINT/SIGTERM while holding PFCTX_RESIZE_LOCK: persist a deferred event so
-# queue-runner.sh completes the work automatically without a new external event.
-# Args: $1 - signal name. Side effects: enqueues resize.ev.*, preserves inflight
-# records until a later complete pass, releases fd 6, exits 130 or 143.
+# Handle SIGINT/SIGTERM while holding PFCTX_RESIZE_LOCK. The unfinished marker stays for
+# queue-runner.sh; before it exists, a deferred event is queued instead.
+# Args: $1 - signal name. Side effects: releases fd 6, exits 130 or 143.
+# shellcheck disable=SC2329 # Invoked by the INT/TERM traps.
 _rz_on_signal() {
     trap '' INT TERM
     _ros_sig="${1:-TERM}"
     _ros_rc=143
     [ "$_ros_sig" = "INT" ] && _ros_rc=130
-    _ros_ev=""
-    if _ros_ev=$(pfctx_resize_enqueue_event "$PFCTX_EVENT_DIR" "$PFCTX_EVENT_TYPE" "$$" "signal_${_ros_sig}" 2>/dev/null) && [ -n "$_ros_ev" ]; then
-        # The signal can interrupt claim or phase persistence before the in-memory
-        # aggregate is updated. Keep every inflight record for the next pass.
-        _ros_body=$(cat "$_ros_ev" 2>/dev/null || true)
-        if [ -n "$_ros_body" ]; then
-            pfctx_event_write_atomic "$PFCTX_EVENT_DIR" "$_ros_ev" \
-                "$(printf '%s\nphase=%s\ntarget=%s' "$_ros_body" "${_rz_cur_phase:-}" "${_rz_cur_target:-}")" >/dev/null 2>&1 || true
-        fi
-    fi
+    [ -n "$_rz_marker" ] \
+        || pfctx_resize_enqueue_event "$PFCTX_EVENT_DIR" "$PFCTX_EVENT_TYPE" "$$" "signal_${_ros_sig}" >/dev/null 2>&1 || true
     pfctx_log "WARN" "ResizeZfs" "DEFERRED" "$_ros_rc" "Interrupted by signal ${_ros_sig}; deferred resize for automatic recovery and releasing lock"
     pfctx_flock_release 6 _rz_rl keep_if_held
     trap - EXIT INT TERM
     exit "$_ros_rc"
 }
 
-_rz_locked=0
 _rz_rl_dir=""
 _rz_rl_pid=""
-_rz_claimed=""
-_rz_primary_inflight=""
-_rz_cur_phase=""
-_rz_cur_target=""
+_rz_marker=""
 
 if ! _rz_load_lock; then
     _pfs_ver=$(cat "$(dirname -- "$0")/../VERSION" 2>/dev/null || true)
@@ -142,17 +126,35 @@ fi
 PFCTX_VERSION=$(pfctx_read_version "$(dirname -- "$0")/..")
 export PFCTX_VERSION
 
+# Record the error class used by the retry logic and log the failure.
+# Args: $1 - TRANSIENT|PERMANENT, $2 - reason, $3 - logged return code, $4 - message.
+# Returns: 1 always.
+_rz_fail() {
+    pfctx_set_error_class "$1" "$2"
+    pfctx_log "ERROR" "ResizeZfs" "ERROR" "$3" "$4"
+    return 1
+}
+
+# Queue the work for later and end this run with EX_TEMPFAIL. The caller releases the
+# lock and clears traps first when it holds them.
+# Args: $1 - queue reason, $2 - warning if queueing fails, $3 - deferral message.
+# Returns: does not return (exit 75).
+_rz_defer_exit() {
+    if ! _rz_enqueue_deferred "$1" >/dev/null 2>&1; then
+        pfctx_log "WARN" "ResizeZfs" "ERROR" 1 "$2"
+    fi
+    pfctx_log "INFO" "ResizeZfs" "DEFERRED" 75 "$3"
+    exit 75
+}
+
 if [ -L "$PFCTX_EVENT_DIR" ] || { [ -e "$PFCTX_EVENT_DIR" ] && [ ! -d "$PFCTX_EVENT_DIR" ]; }; then
     pfctx_log "ERROR" "ResizeZfs" "ERROR" 1 "Refusing invalid or symlink event queue directory $PFCTX_EVENT_DIR"
     exit 1
 fi
 
 if pfctx_pkg_is_busy "$PFCTX_PKG_BUSY_FILE"; then
-    if ! _rz_enqueue_deferred "pkg_busy" >/dev/null 2>&1; then
-        pfctx_log "WARN" "ResizeZfs" "ERROR" 1 "Failed enqueueing deferred resize event during pkg transaction"
-    fi
-    pfctx_log "INFO" "ResizeZfs" "DEFERRED" 75 "ResizeZfs deferred: package transaction in progress ($PFCTX_PKG_BUSY_FILE)"
-    exit 75
+    _rz_defer_exit "pkg_busy" "Failed enqueueing deferred resize event during pkg transaction" \
+        "ResizeZfs deferred: package transaction in progress ($PFCTX_PKG_BUSY_FILE)"
 fi
 
 trap 'pfctx_flock_release 6 _rz_rl keep_if_held' EXIT
@@ -163,11 +165,8 @@ _rz_lrc=0
 pfctx_flock_acquire "$PFCTX_RESIZE_LOCK" 0 6 _rz_rl 0644 || _rz_lrc=$?
 if [ "$_rz_lrc" -eq 2 ]; then
     trap - EXIT INT TERM
-    if ! _rz_enqueue_deferred "lock_busy" >/dev/null 2>&1; then
-        pfctx_log "WARN" "ResizeZfs" "ERROR" 1 "Failed enqueueing deferred resize event while lock was busy"
-    fi
-    pfctx_log "INFO" "ResizeZfs" "DEFERRED" 75 "ResizeZfs deferred: lock $PFCTX_RESIZE_LOCK is busy"
-    exit 75
+    _rz_defer_exit "lock_busy" "Failed enqueueing deferred resize event while lock was busy" \
+        "ResizeZfs deferred: lock $PFCTX_RESIZE_LOCK is busy"
 elif [ "$_rz_lrc" -ne 0 ]; then
     trap - EXIT INT TERM
     pfctx_log "ERROR" "ResizeZfs" "ERROR" "$_rz_lrc" "ERROR: unable to acquire resize lock $PFCTX_RESIZE_LOCK (rc=$_rz_lrc)"
@@ -177,179 +176,47 @@ fi
 if pfctx_pkg_is_busy "$PFCTX_PKG_BUSY_FILE"; then
     pfctx_flock_release 6 _rz_rl
     trap - EXIT INT TERM
-    if ! _rz_enqueue_deferred "pkg_busy" >/dev/null 2>&1; then
-        pfctx_log "WARN" "ResizeZfs" "ERROR" 1 "Failed enqueueing deferred resize event after lock acquisition"
-    fi
-    pfctx_log "INFO" "ResizeZfs" "DEFERRED" 75 "ResizeZfs deferred: package transaction started during lock acquisition ($PFCTX_PKG_BUSY_FILE)"
-    exit 75
+    _rz_defer_exit "pkg_busy" "Failed enqueueing deferred resize event after lock acquisition" \
+        "ResizeZfs deferred: package transaction started during lock acquisition ($PFCTX_PKG_BUSY_FILE)"
 fi
-_rz_locked=1
 
-# Claim all pending resize.ev.*, due resize.retry.*, and orphaned resize.inflight.* files
-# into write-ahead resize.inflight.$$.<pass>.<seq> under PFCTX_RESIZE_LOCK, or create a fresh
-# write-ahead inflight marker if none exist so SIGKILL mid-operation is always recoverable.
-# Args: $1 - pass index (0..N). Sets: _rz_claimed, _rz_primary_inflight, _rz_has_orphan. Returns: 0/1.
-_rz_claim_events() {
-    _rce_pass="${1:-0}"
-    _rz_claimed=""
-    _rz_primary_inflight=""
-    _rz_has_orphan=0
-    _rz_prev_phase=""
-    _rz_prev_target=""
-    _rz_target_conflict=0
-
+# Under PFCTX_RESIZE_LOCK take over all queued work (events, retries, records left by an
+# interrupted run) into one unfinished marker, written before any disk command so that a
+# killed run is always resumed. One pass over the current disk state covers all of it.
+# Args: none. Sets: _rz_marker, _rz_resumed (0|1). Returns: 0, or 1 on a queue write error.
+_rz_claim_work() {
+    _rz_resumed=0
     pfctx_event_dir_prepare "$PFCTX_EVENT_DIR" || {
-        pfctx_set_error_class "TRANSIENT" "event_dir_prepare_failed"
-        pfctx_log "ERROR" "ResizeZfs" "ERROR" 1 "Failed preparing event directory $PFCTX_EVENT_DIR"
+        _rz_fail "TRANSIENT" "event_dir_prepare_failed" 1 "Failed preparing event directory $PFCTX_EVENT_DIR"
         return 1
     }
-
-    _rce_now=$(pfctx_now_epoch)
-    # A permanent failure after a disk mutation remains unresolved even if a
-    # later event arrives. Do not claim a new event or report UNCHANGED until
-    # an operator has examined and resolved that failure.
-    for _rce_failed in "$PFCTX_EVENT_DIR"/resize.failed.*; do
-        [ -f "$_rce_failed" ] || continue
-        _rce_failed_phase=$(pfctx_event_read_field "$_rce_failed" "phase")
-        case "$_rce_failed_phase" in
-            gpart_recover|gpart_commit|gpart_resize|fs_expand)
-                pfctx_set_error_class "PERMANENT" "unresolved_resize_failure"
-                pfctx_log "ERROR" "ResizeZfs" "ERROR" 1 "Unresolved resize failure (${_rce_failed_phase}); preserving new events for operator review"
-                return 1
-                ;;
+    _rcw_old=""
+    _rcw_att=0
+    for _rcw_f in "$PFCTX_EVENT_DIR"/resize.ev.* "$PFCTX_EVENT_DIR"/resize.retry.* "$PFCTX_EVENT_DIR"/resize.inflight.*; do
+        [ -f "$_rcw_f" ] || continue
+        case "$_rcw_f" in
+            "$PFCTX_EVENT_DIR"/resize.inflight.*) _rz_resumed=1 ;;
         esac
+        _rcw_n=$(pfctx_event_read_field "$_rcw_f" "attempts")
+        case "$_rcw_n" in ''|*[!0-9]*) _rcw_n=0 ;; esac
+        [ "$_rcw_n" -le "$_rcw_att" ] || _rcw_att="$_rcw_n"
+        _rcw_old="${_rcw_old:+${_rcw_old} }${_rcw_f}"
     done
-    # A new GEOM event must not turn an unfinished expansion under backoff
-    # into an UNCHANGED success. Leave both event and retry intact until due.
-    for _rce_future in "$PFCTX_EVENT_DIR"/resize.retry.*; do
-        [ -f "$_rce_future" ] || continue
-        _rce_due=$(pfctx_event_read_field "$_rce_future" "next_retry_at")
-        case "$_rce_due" in ''|*[!0-9]*) continue ;; esac
-        [ "$_rce_due" -gt "$_rce_now" ] || continue
-        _rce_future_phase=$(pfctx_event_read_field "$_rce_future" "phase")
-        case "$_rce_future_phase" in
-            gpart_recover|gpart_commit|gpart_resize|fs_expand)
-                pfctx_log "INFO" "ResizeZfs" "DEFERRED" 75 "Pending resize phase is under backoff until ${_rce_due}"
-                return 2
-                ;;
-        esac
+    _rcw_seq=0
+    while [ -e "$PFCTX_EVENT_DIR/resize.inflight.$$.${_rcw_seq}" ]; do
+        _rcw_seq=$((_rcw_seq + 1))
     done
-    _rce_seq=0
-    _rce_gen="${PFCTX_RUN_ID}.${_rce_pass}"
-    _rz_claim_gen="$_rce_gen"
-    for _rce_f in "$PFCTX_EVENT_DIR"/resize.ev.* "$PFCTX_EVENT_DIR"/resize.retry.* "$PFCTX_EVENT_DIR"/resize.inflight.*; do
-        [ -f "$_rce_f" ] || continue
-        case "$_rce_f" in
-            "$PFCTX_EVENT_DIR"/resize.retry.*)
-                _rce_nra=$(pfctx_event_read_field "$_rce_f" "next_retry_at")
-                case "$_rce_nra" in
-                    ''|*[!0-9]*) _rce_nra=0 ;;
-                esac
-                [ "$_rce_nra" -le "$_rce_now" ] || continue
-                ;;
-            "$PFCTX_EVENT_DIR"/resize.inflight.*)
-                _rz_has_orphan=1
-                ;;
-        esac
-        # Preserve highest-progress phase across all claimed orphans and signal-deferred events (D-15).
-        _rce_oph=$(pfctx_event_read_field "$_rce_f" "phase")
-        _rce_target=$(pfctx_event_read_field "$_rce_f" "target")
-        if [ -n "$_rce_target" ]; then
-            if [ -n "$_rz_prev_target" ] && [ "$_rz_prev_target" != "$_rce_target" ]; then
-                _rz_target_conflict=1
-            else
-                _rz_prev_target="$_rce_target"
-            fi
-        fi
-        case "$_rce_oph" in
-            fs_expand)
-                _rz_prev_phase="fs_expand"
-                ;;
-            gpart_resize)
-                [ "$_rz_prev_phase" = "fs_expand" ] || _rz_prev_phase="gpart_resize"
-                ;;
-            gpart_recover|gpart_commit)
-                case "$_rz_prev_phase" in
-                    fs_expand|gpart_resize) ;;
-                    *) _rz_prev_phase="$_rce_oph" ;;
-                esac
-                ;;
-            *)
-                [ -n "$_rz_prev_phase" ] || _rz_prev_phase="$_rce_oph"
-                ;;
-        esac
-        _rce_type=$(pfctx_event_read_field "$_rce_f" "type")
-        [ -n "$_rce_type" ] || _rce_type="$PFCTX_EVENT_TYPE"
-        _rce_att=$(pfctx_event_read_field "$_rce_f" "attempts")
-        case "$_rce_att" in
-            ''|*[!0-9]*) _rce_att=0 ;;
-        esac
-        _rce_dst="${PFCTX_EVENT_DIR}/resize.inflight.$$.${_rce_pass}.${_rce_seq}"
-        while [ -e "$_rce_dst" ]; do
-            _rce_seq=$((_rce_seq + 1))
-            _rce_dst="${PFCTX_EVENT_DIR}/resize.inflight.$$.${_rce_pass}.${_rce_seq}"
-        done
-        _rce_meta=$(printf 'state=INFLIGHT\ntype=%s\npid=%s\nattempts=%s\nphase=%s\ntarget=%s\nclaimed_at=%s\nowner_pid=%s\nclaim_gen=%s\nrun_id=%s' \
-            "$_rce_type" "$$" "$_rce_att" "${_rce_oph:-claimed}" "$_rce_target" "$_rce_now" "$$" "$_rce_gen" "$PFCTX_RUN_ID")
-        if pfctx_event_write_atomic "$PFCTX_EVENT_DIR" "$_rce_dst" "$_rce_meta"; then
-            rm -f "$_rce_f" 2>/dev/null || true
-            _rz_claimed="${_rz_claimed:+${_rz_claimed} }${_rce_dst}"
-            [ -n "$_rz_primary_inflight" ] || _rz_primary_inflight="$_rce_dst"
-            _rce_seq=$((_rce_seq + 1))
-        else
-            pfctx_set_error_class "TRANSIENT" "inflight_claim_failed"
-            return 1
-        fi
-    done
-
-    if [ -z "$_rz_primary_inflight" ]; then
-        _rce_dst="${PFCTX_EVENT_DIR}/resize.inflight.$$.${_rce_pass}.0"
-        _rce_meta=$(printf 'state=INFLIGHT\ntype=%s\npid=%s\nattempts=0\nphase=init\nclaimed_at=%s\nowner_pid=%s\nclaim_gen=%s\nrun_id=%s' \
-            "$PFCTX_EVENT_TYPE" "$$" "$_rce_now" "$$" "$_rce_gen" "$PFCTX_RUN_ID")
-        if ! pfctx_event_write_atomic "$PFCTX_EVENT_DIR" "$_rce_dst" "$_rce_meta"; then
-            pfctx_set_error_class "TRANSIENT" "inflight_create_failed"
-            return 1
-        fi
-        _rz_claimed="$_rce_dst"
-        _rz_primary_inflight="$_rce_dst"
-    fi
-    _rz_cur_phase="$_rz_prev_phase"
-    _rz_cur_target="$_rz_prev_target"
-    if [ "$_rz_target_conflict" -eq 1 ]; then
-        pfctx_set_error_class "PERMANENT" "resize_target_conflict"
-        pfctx_log "ERROR" "ResizeZfs" "ERROR" 1 "Conflicting resize targets in queue; retaining inflight records"
+    _rcw_dst="$PFCTX_EVENT_DIR/resize.inflight.$$.${_rcw_seq}"
+    _rcw_body=$(printf 'state=INFLIGHT\ntype=%s\npid=%s\nattempts=%s\nclaimed_at=%s\nrun_id=%s' \
+        "$PFCTX_EVENT_TYPE" "$$" "$_rcw_att" "$(pfctx_now_epoch)" "$PFCTX_RUN_ID")
+    if ! pfctx_event_write_atomic "$PFCTX_EVENT_DIR" "$_rcw_dst" "$_rcw_body"; then
+        _rz_fail "TRANSIENT" "inflight_create_failed" 1 "ERROR: failed writing the unfinished-resize marker $_rcw_dst"
         return 1
     fi
-    return 0
-}
-
-# Update the primary write-ahead inflight file with the active execution phase (D-16).
-# Fails closed (returns 1) on write error so disk mutations never proceed without persisted phase state.
-# Args: $1 - phase name, $2 - detail string. Returns: 0 on success, 1 on write error.
-_rz_mark_phase() {
-    _rmp_phase="${1:-running}"
-    _rmp_detail="${2:-}"
-    # Preserve a later phase until completion; a crash during an earlier
-    # reinspection must not erase evidence that filesystem expansion is due.
-    case "${_rz_cur_phase:-}:$_rmp_phase" in
-        fs_expand:gpart_*) _rmp_phase="fs_expand" ;;
-        gpart_resize:gpart_recover|gpart_resize:gpart_commit) _rmp_phase="gpart_resize" ;;
-    esac
-    [ -n "${_rz_primary_inflight:-}" ] || return 0
-    _rmp_att=$(pfctx_event_read_field "$_rz_primary_inflight" "attempts")
-    case "$_rmp_att" in ''|*[!0-9]*) _rmp_att=0 ;; esac
-    _rmp_type=$(pfctx_event_read_field "$_rz_primary_inflight" "type")
-    [ -n "$_rmp_type" ] || _rmp_type="$PFCTX_EVENT_TYPE"
-    _rmp_now=$(pfctx_now_epoch)
-    _rmp_body=$(printf 'state=INFLIGHT\ntype=%s\npid=%s\nattempts=%s\nphase=%s\ntarget=%s\ndetail=%s\nupdated_at=%s\nowner_pid=%s\nclaim_gen=%s\nrun_id=%s' \
-        "$_rmp_type" "$$" "$_rmp_att" "$_rmp_phase" "${_rz_phys_part:-${_rz_cur_target:-}}" "$_rmp_detail" "$_rmp_now" "$$" "${_rz_claim_gen:-}" "$PFCTX_RUN_ID")
-    if ! pfctx_event_write_atomic "$PFCTX_EVENT_DIR" "$_rz_primary_inflight" "$_rmp_body" >/dev/null 2>&1; then
-        pfctx_set_error_class "TRANSIENT" "inflight_phase_write_failed"
-        pfctx_log "ERROR" "ResizeZfs" "ERROR" 1 "ERROR: failed persisting resize phase '${_rmp_phase}' to $_rz_primary_inflight"
-        return 1
-    fi
-    _rz_cur_phase="$_rmp_phase"
-    _rz_cur_target="${_rz_phys_part:-${_rz_cur_target:-}}"
+    _rz_marker="$_rcw_dst"
+    for _rcw_f in $_rcw_old; do
+        rm -f "$_rcw_f" 2>/dev/null || true
+    done
     return 0
 }
 
@@ -371,8 +238,7 @@ _rz_detect_root() {
     _rdr_rc=0
     _rdr_out=$(mount -p 6>&- 2>&1) || _rdr_rc=$?
     if [ "$_rdr_rc" -ne 0 ]; then
-        pfctx_set_error_class "TRANSIENT" "mount_probe_failed"
-        pfctx_log "ERROR" "ResizeZfs" "ERROR" "$_rdr_rc" "ERROR: mount -p failed (rc=$_rdr_rc): $_rdr_out"
+        _rz_fail "TRANSIENT" "mount_probe_failed" "$_rdr_rc" "ERROR: mount -p failed (rc=$_rdr_rc): $_rdr_out"
         return 1
     fi
     _rdr_parsed=$(printf '%s\n' "$_rdr_out" | awk '
@@ -397,20 +263,17 @@ _rz_detect_root() {
             _rz_root_src="${_rdr_body%%|*}"
             _rz_root_fstype="${_rdr_body#*|}"
             if [ -z "$_rz_root_src" ] || [ -z "$_rz_root_fstype" ]; then
-                pfctx_set_error_class "PERMANENT" "invalid_root_mount_entry"
-                pfctx_log "ERROR" "ResizeZfs" "ERROR" 1 "ERROR: empty root source or fstype from mount -p"
+                _rz_fail "PERMANENT" "invalid_root_mount_entry" 1 "ERROR: empty root source or fstype from mount -p"
                 return 1
             fi
             return 0
             ;;
         NONE)
-            pfctx_set_error_class "PERMANENT" "root_mount_not_found"
-            pfctx_log "ERROR" "ResizeZfs" "ERROR" 1 "ERROR: unable to locate '/' entry in mount -p"
+            _rz_fail "PERMANENT" "root_mount_not_found" 1 "ERROR: unable to locate '/' entry in mount -p"
             return 1
             ;;
         *)
-            pfctx_set_error_class "PERMANENT" "ambiguous_root_mount"
-            pfctx_log "ERROR" "ResizeZfs" "ERROR" 1 "ERROR: ambiguous '/' entries in mount -p ($_rdr_parsed)"
+            _rz_fail "PERMANENT" "ambiguous_root_mount" 1 "ERROR: ambiguous '/' entries in mount -p ($_rdr_parsed)"
             return 1
             ;;
     esac
@@ -442,90 +305,80 @@ _rz_resolve_geom_device() {
     _rz_phys_part=""
 
     if _rz_is_unsafe_provider "$_rgd_cur"; then
-        pfctx_set_error_class "PERMANENT" "unsupported_root_device"
-        pfctx_log "ERROR" "ResizeZfs" "ERROR" 1 "Refusing unsupported or unsafe root device '/dev/${_rgd_cur}'"
+        _rz_fail "PERMANENT" "unsupported_root_device" 1 "Refusing unsupported or unsafe root device '/dev/${_rgd_cur}'"
         return 1
     fi
 
     _rgd_hop=0
+    _rgd_gl_read=0
     while [ "$_rgd_hop" -lt 2 ]; do
         case "$_rgd_cur" in
-            */*)
-                _rgd_gl_rc=0
-                _rgd_gl_out=$(glabel status -s 6>&- 2>&1) || _rgd_gl_rc=$?
-                if [ "$_rgd_gl_rc" -ne 0 ]; then
-                    pfctx_set_error_class "TRANSIENT" "glabel_status_failed"
-                    pfctx_log "ERROR" "ResizeZfs" "ERROR" "$_rgd_gl_rc" "ERROR: glabel status -s failed (rc=$_rgd_gl_rc): $_rgd_gl_out"
-                    return 1
-                fi
-                _rgd_res=$(printf '%s\n' "$_rgd_gl_out" | awk -v lbl="$_rgd_cur" '
-                    $1 == lbl { cnt++; comp = $3 }
-                    END {
-                        if (cnt == 1 && comp != "") { print "OK:" comp }
-                        else if (cnt > 1) { print "AMB:" cnt }
-                        else { print "NONE" }
-                    }
-                ')
-                if [ "$_rgd_res" = "NONE" ]; then
-                    # Whole-disk diskid/DISK-ID appears in glabel as diskid/DISK-ID while partition is diskid/DISK-IDpN
-                    case "$_rgd_cur" in
-                        diskid/*)
-                            _rgd_base=$(printf '%s' "$_rgd_cur" | sed -n 's/^\(diskid\/.*\)\(p[1-9][0-9]*\)$/\1/p')
-                            _rgd_sfx=$(printf '%s' "$_rgd_cur" | sed -n 's/^\(diskid\/.*\)\(p[1-9][0-9]*\)$/\2/p')
-                            if [ -n "$_rgd_base" ] && [ -n "$_rgd_sfx" ]; then
-                                _rgd_res2=$(printf '%s\n' "$_rgd_gl_out" | awk -v lbl="$_rgd_base" -v sfx="$_rgd_sfx" '
-                                    $1 == lbl { cnt++; comp = $3 }
-                                    END {
-                                        if (cnt == 1 && comp != "") { print "OK:" comp sfx }
-                                        else if (cnt > 1) { print "AMB:" cnt }
-                                        else { print "NONE" }
-                                    }
-                                ')
-                                _rgd_res="$_rgd_res2"
-                            fi
-                            ;;
-                    esac
-                fi
-                case "$_rgd_res" in
-                    OK:*)
-                        _rgd_cur="${_rgd_res#OK:}"
-                        ;;
-                    AMB:*)
-                        pfctx_set_error_class "PERMANENT" "ambiguous_glabel_target"
-                        pfctx_log "ERROR" "ResizeZfs" "ERROR" 1 "Refusing ambiguous GEOM label '/dev/${_rgd_cur}' (${_rgd_res#AMB:} components)"
-                        return 1
-                        ;;
-                    *)
-                        pfctx_set_error_class "PERMANENT" "unresolvable_root_label"
-                        pfctx_log "ERROR" "ResizeZfs" "ERROR" 1 "Unable to resolve GEOM label '/dev/${_rgd_cur}' to a unique physical device"
-                        return 1
-                        ;;
+            */*) ;;
+            *) break ;;
+        esac
+        if [ "$_rgd_gl_read" -eq 0 ]; then
+            _rgd_gl_rc=0
+            _rgd_gl_out=$(glabel status -s 6>&- 2>&1) || _rgd_gl_rc=$?
+            if [ "$_rgd_gl_rc" -ne 0 ]; then
+                _rz_fail "TRANSIENT" "glabel_status_failed" "$_rgd_gl_rc" "ERROR: glabel status -s failed (rc=$_rgd_gl_rc): $_rgd_gl_out"
+                return 1
+            fi
+            _rgd_gl_read=1
+        fi
+        # A whole disk appears in glabel as diskid/DISK-ID, its partition is diskid/DISK-IDpN.
+        _rgd_base=""
+        _rgd_sfx=""
+        case "$_rgd_cur" in
+            diskid/*p*)
+                _rgd_num="${_rgd_cur##*p}"
+                case "$_rgd_num" in
+                    ''|0*|*[!0-9]*) ;;
+                    *) _rgd_base="${_rgd_cur%p*}"; _rgd_sfx="p${_rgd_num}" ;;
                 esac
-                if _rz_is_unsafe_provider "$_rgd_cur"; then
-                    pfctx_set_error_class "PERMANENT" "unsupported_root_device"
-                    pfctx_log "ERROR" "ResizeZfs" "ERROR" 1 "Refusing unsupported resolved root provider '/dev/${_rgd_cur}'"
-                    return 1
-                fi
-                _rgd_hop=$((_rgd_hop + 1))
-                ;;
-            *)
-                break
                 ;;
         esac
+        # The label itself wins; the whole-disk entry is used only if the label has no component.
+        _rgd_res=$(printf '%s\n' "$_rgd_gl_out" | awk -v lbl="$_rgd_cur" -v base="$_rgd_base" -v sfx="$_rgd_sfx" '
+            $1 == lbl { cnt++; comp = $3 }
+            base != "" && $1 == base { bcnt++; bcomp = $3 }
+            END {
+                if (cnt == 1 && comp != "") { print "OK:" comp }
+                else if (cnt > 1) { print "AMB:" cnt }
+                else if (bcnt == 1 && bcomp != "") { print "OK:" bcomp sfx }
+                else if (bcnt > 1) { print "AMB:" bcnt }
+                else { print "NONE" }
+            }
+        ')
+        case "$_rgd_res" in
+            OK:*)
+                _rgd_cur="${_rgd_res#OK:}"
+                ;;
+            AMB:*)
+                _rz_fail "PERMANENT" "ambiguous_glabel_target" 1 "Refusing ambiguous GEOM label '/dev/${_rgd_cur}' (${_rgd_res#AMB:} components)"
+                return 1
+                ;;
+            *)
+                _rz_fail "PERMANENT" "unresolvable_root_label" 1 "Unable to resolve GEOM label '/dev/${_rgd_cur}' to a unique physical device"
+                return 1
+                ;;
+        esac
+        if _rz_is_unsafe_provider "$_rgd_cur"; then
+            _rz_fail "PERMANENT" "unsupported_root_device" 1 "Refusing unsupported resolved root provider '/dev/${_rgd_cur}'"
+            return 1
+        fi
+        _rgd_hop=$((_rgd_hop + 1))
     done
 
     case "$_rgd_cur" in
         */*)
-            pfctx_set_error_class "PERMANENT" "unresolvable_root_label"
-            pfctx_log "ERROR" "ResizeZfs" "ERROR" 1 "Nested GEOM label '/dev/${_rgd_cur}' exceeded resolution depth"
+            _rz_fail "PERMANENT" "unresolvable_root_label" 1 "Nested GEOM label '/dev/${_rgd_cur}' exceeded resolution depth"
             return 1
             ;;
     esac
 
     _rgd_pair=$(printf '%s\n' "$_rgd_cur" | sed -n 's/^\([A-Za-z0-9._-]*[0-9]\)p\([1-9][0-9]*\)$/\1|\2/p')
     if [ -z "$_rgd_pair" ]; then
-        pfctx_set_error_class "PERMANENT" "unsupported_partition_layout"
-        pfctx_log "ERROR" "ResizeZfs" "ERROR" 1 "Refusing non-GPT or whole-disk root provider '/dev/${_rgd_cur}'"
+        _rz_fail "PERMANENT" "unsupported_partition_layout" 1 "Refusing non-GPT or whole-disk root provider '/dev/${_rgd_cur}'"
         return 1
     fi
 
@@ -548,8 +401,7 @@ _rz_disk_sector_size() {
         _rds_rc=0
         _rds_out=$(diskinfo "/dev/${_rds_disk}" 6>&- 2>&1) || _rds_rc=$?
         if [ "$_rds_rc" -ne 0 ]; then
-            pfctx_set_error_class "TRANSIENT" "diskinfo_sector_size_failed"
-            pfctx_log "ERROR" "ResizeZfs" "ERROR" "$_rds_rc" "ERROR: diskinfo /dev/${_rds_disk} failed (rc=$_rds_rc): $_rds_out"
+            _rz_fail "TRANSIENT" "diskinfo_sector_size_failed" "$_rds_rc" "ERROR: diskinfo /dev/${_rds_disk} failed (rc=$_rds_rc): $_rds_out"
             return 1
         fi
         _rds_ss=$(printf '%s\n' "$_rds_out" | awk 'NR == 1 { print $2 }')
@@ -558,8 +410,7 @@ _rz_disk_sector_size() {
                 _rz_sectorsize="$_rds_ss"
                 ;;
             *)
-                pfctx_set_error_class "TRANSIENT" "diskinfo_sector_size_invalid"
-                pfctx_log "ERROR" "ResizeZfs" "ERROR" 1 "ERROR: invalid sector size '${_rds_ss}' from diskinfo /dev/${_rds_disk}"
+                _rz_fail "TRANSIENT" "diskinfo_sector_size_invalid" 1 "ERROR: invalid sector size '${_rds_ss}' from diskinfo /dev/${_rds_disk}"
                 return 1
                 ;;
         esac
@@ -595,8 +446,7 @@ _rz_inspect_gpt() {
     _rig_rc=0
     _rig_out=$(gpart show "$_rig_disk" 6>&- 2>&1) || _rig_rc=$?
     if [ "$_rig_rc" -ne 0 ]; then
-        pfctx_set_error_class "TRANSIENT" "gpart_show_failed"
-        pfctx_log "ERROR" "ResizeZfs" "ERROR" "$_rig_rc" "ERROR: gpart show $_rig_disk failed (rc=$_rig_rc): $_rig_out"
+        _rz_fail "TRANSIENT" "gpart_show_failed" "$_rig_rc" "ERROR: gpart show $_rig_disk failed (rc=$_rig_rc): $_rig_out"
         return 1
     fi
 
@@ -680,18 +530,15 @@ _rz_inspect_gpt() {
             return 0
             ;;
         ERR:header_count:*|ERR:scheme:*)
-            pfctx_set_error_class "PERMANENT" "unsupported_or_ambiguous_gpart_scheme"
-            pfctx_log "ERROR" "ResizeZfs" "ERROR" 1 "Refusing disk $_rig_disk: unsupported or ambiguous GPT layout ($_rig_parsed)"
+            _rz_fail "PERMANENT" "unsupported_or_ambiguous_gpart_scheme" 1 "Refusing disk $_rig_disk: unsupported or ambiguous GPT layout ($_rig_parsed)"
             return 1
             ;;
         ERR:part_type:*|ERR:part_count:*)
-            pfctx_set_error_class "PERMANENT" "root_partition_type_mismatch"
-            pfctx_log "ERROR" "ResizeZfs" "ERROR" 1 "Refusing $_rig_disk partition $_rig_idx: unexpected GPT entry or type ($_rig_parsed, expected $_rig_type)"
+            _rz_fail "PERMANENT" "root_partition_type_mismatch" 1 "Refusing $_rig_disk partition $_rig_idx: unexpected GPT entry or type ($_rig_parsed, expected $_rig_type)"
             return 1
             ;;
         *)
-            pfctx_set_error_class "TRANSIENT" "gpart_parse_failed"
-            pfctx_log "ERROR" "ResizeZfs" "ERROR" 1 "Unable to parse gpart show $_rig_disk ($_rig_parsed)"
+            _rz_fail "TRANSIENT" "gpart_parse_failed" 1 "Unable to parse gpart show $_rig_disk ($_rig_parsed)"
             return 1
             ;;
     esac
@@ -712,40 +559,29 @@ _rz_gpart_recover_and_resize() {
     _rz_part_sectors_before="$_rz_part_sectors"
     _rz_part_sectors_after="$_rz_part_sectors"
 
-    if [ -n "${_rz_prev_target:-}" ] && [ "$_rz_prev_target" != "${_rz_phys_part:-}" ]; then
-        pfctx_set_error_class "PERMANENT" "resize_target_changed"
-        pfctx_log "ERROR" "ResizeZfs" "ERROR" 1 "Refusing resize: pending target $_rz_prev_target differs from root ${_rz_phys_part:-unknown}"
-        return 1
-    fi
-
     if [ "$_rz_disk_modified" -eq 1 ]; then
-        # gpart commit writes the entire pending transaction. Neither GEOM's
-        # auto_resize setting nor a stale phase marker proves that an operator
-        # has not also staged changes. Do not commit or undo unknown work.
-        pfctx_set_error_class "PERMANENT" "foreign_gpt_modified"
-        pfctx_log "ERROR" "ResizeZfs" "ERROR" 1 "Refusing disk $_rgr_disk: GPT has uncommitted [MODIFIED] state not owned by ResizeZfs; inspect pending GEOM transaction"
+        # gpart commit writes the entire pending transaction, and GEOM's auto_resize
+        # setting does not prove that an operator has not also staged changes.
+        # Do not commit or undo unknown work.
+        _rz_fail "PERMANENT" "foreign_gpt_modified" 1 "Refusing disk $_rgr_disk: GPT has uncommitted [MODIFIED] state not owned by ResizeZfs; inspect pending GEOM transaction"
         return 1
     fi
 
     if [ "$_rz_disk_corrupt" -eq 1 ]; then
-        _rz_mark_phase "gpart_recover" "${_rgr_disk}p${_rgr_idx}" || return 1
         _rz_rec_rc=0
         # Keep fd 6 open in the foreground disk mutator so PFCTX_RESIZE_LOCK stays held if parent receives SIGKILL (D-02).
         _rz_rec_out=$(gpart recover "$_rgr_disk" 6<&6 2>&1) || _rz_rec_rc=$?
         if [ "$_rz_rec_rc" -ne 0 ]; then
-            pfctx_set_error_class "TRANSIENT" "gpart_recover_failed"
-            pfctx_log "ERROR" "ResizeZfs" "ERROR" "$_rz_rec_rc" "ERROR: gpart recover $_rgr_disk failed (rc=$_rz_rec_rc): $_rz_rec_out"
+            _rz_fail "TRANSIENT" "gpart_recover_failed" "$_rz_rec_rc" "ERROR: gpart recover $_rgr_disk failed (rc=$_rz_rec_rc): $_rz_rec_out"
             return 1
         fi
         _rz_inspect_gpt "$_rgr_disk" "$_rgr_idx" "$_rgr_type" || return 1
         if [ "$_rz_disk_modified" -eq 1 ]; then
-            pfctx_set_error_class "PERMANENT" "foreign_gpt_modified"
-            pfctx_log "ERROR" "ResizeZfs" "ERROR" 1 "Refusing further mutations: GPT became [MODIFIED] after recovery on $_rgr_disk"
+            _rz_fail "PERMANENT" "foreign_gpt_modified" 1 "Refusing further mutations: GPT became [MODIFIED] after recovery on $_rgr_disk"
             return 1
         fi
         if [ "$_rz_disk_corrupt" -ne 0 ]; then
-            pfctx_set_error_class "TRANSIENT" "gpart_recover_not_effective"
-            pfctx_log "ERROR" "ResizeZfs" "ERROR" 1 "ERROR: gpart recover $_rgr_disk exited 0 but GPT remains [CORRUPT]"
+            _rz_fail "TRANSIENT" "gpart_recover_not_effective" 1 "ERROR: gpart recover $_rgr_disk exited 0 but GPT remains [CORRUPT]"
             return 1
         fi
         pfctx_log "DEBUG" "ResizeZfs" "OK" 0 "gpart recover $_rgr_disk cleared [CORRUPT] (free_after=${_rz_free_after_sectors})"
@@ -755,7 +591,6 @@ _rz_gpart_recover_and_resize() {
         return 0
     fi
 
-    _rz_mark_phase "gpart_resize" "${_rgr_disk}p${_rgr_idx}" || return 1
     # Keep fd 6 open in the foreground disk mutator so PFCTX_RESIZE_LOCK stays held if parent receives SIGKILL (D-02).
     _rz_res_out=$(gpart resize -i "$_rgr_idx" "$_rgr_disk" 6<&6 2>&1) || _rz_res_rc=$?
     if [ "$_rz_res_rc" -eq 0 ]; then
@@ -769,8 +604,7 @@ _rz_gpart_recover_and_resize() {
         if printf '%s' "$_rz_res_out" | grep -qi 'unchanged' && [ "$_rz_free_after_sectors" -lt "$_rz_min_align_sectors" ]; then
             return 0
         fi
-        pfctx_set_error_class "TRANSIENT" "gpart_resize_size_unchanged"
-        pfctx_log "ERROR" "ResizeZfs" "ERROR" 1 "ERROR: gpart resize -i $_rgr_idx $_rgr_disk exited 0 but partition sectors stayed ${_rz_part_sectors_before} (free_after=${_rz_free_after_sectors})"
+        _rz_fail "TRANSIENT" "gpart_resize_size_unchanged" 1 "ERROR: gpart resize -i $_rgr_idx $_rgr_disk exited 0 but partition sectors stayed ${_rz_part_sectors_before} (free_after=${_rz_free_after_sectors})"
         return 1
     fi
 
@@ -779,8 +613,7 @@ _rz_gpart_recover_and_resize() {
         return 0
     fi
 
-    pfctx_set_error_class "TRANSIENT" "gpart_resize_failed"
-    pfctx_log "ERROR" "ResizeZfs" "ERROR" "$_rz_res_rc" "ERROR: gpart resize -i $_rgr_idx $_rgr_disk failed (rc=$_rz_res_rc): $_rz_res_out"
+    _rz_fail "TRANSIENT" "gpart_resize_failed" "$_rz_res_rc" "ERROR: gpart resize -i $_rgr_idx $_rgr_disk failed (rc=$_rz_res_rc): $_rz_res_out"
     return 1
 }
 
@@ -794,8 +627,7 @@ _rz_zpool_stats() {
     _rzs_rc=0
     _rzs_out=$(zpool list -H -p -o name,health,size,expandsize "$_rzs_pool" 6>&- 2>&1) || _rzs_rc=$?
     if [ "$_rzs_rc" -ne 0 ]; then
-        pfctx_set_error_class "TRANSIENT" "zpool_list_failed"
-        pfctx_log "ERROR" "ResizeZfs" "ERROR" "$_rzs_rc" "ERROR: zpool list $_rzs_pool failed (rc=$_rzs_rc): $_rzs_out"
+        _rz_fail "TRANSIENT" "zpool_list_failed" "$_rzs_rc" "ERROR: zpool list $_rzs_pool failed (rc=$_rzs_rc): $_rzs_out"
         return 1
     fi
 
@@ -812,25 +644,21 @@ _rz_zpool_stats() {
 $_rzs_parsed
 EOF
     if [ "$_rzs_cnt" -ne 1 ]; then
-        pfctx_set_error_class "PERMANENT" "ambiguous_zfs_pool"
-        pfctx_log "ERROR" "ResizeZfs" "ERROR" 1 "ERROR: expected 1 zpool row for $_rzs_pool, got $_rzs_cnt"
+        _rz_fail "PERMANENT" "ambiguous_zfs_pool" 1 "ERROR: expected 1 zpool row for $_rzs_pool, got $_rzs_cnt"
         return 1
     fi
 
     if [ "$_rzs_name" != "$_rzs_pool" ]; then
-        pfctx_set_error_class "PERMANENT" "ambiguous_zfs_pool"
-        pfctx_log "ERROR" "ResizeZfs" "ERROR" 1 "ERROR: zpool list returned '$_rzs_name' instead of '$_rzs_pool'"
+        _rz_fail "PERMANENT" "ambiguous_zfs_pool" 1 "ERROR: zpool list returned '$_rzs_name' instead of '$_rzs_pool'"
         return 1
     fi
     if [ "$_rzs_hlth" != "ONLINE" ]; then
-        pfctx_set_error_class "PERMANENT" "unhealthy_zfs_pool"
-        pfctx_log "ERROR" "ResizeZfs" "ERROR" 1 "Refusing ZFS pool $_rzs_pool with health=$_rzs_hlth (must be ONLINE)"
+        _rz_fail "PERMANENT" "unhealthy_zfs_pool" 1 "Refusing ZFS pool $_rzs_pool with health=$_rzs_hlth (must be ONLINE)"
         return 1
     fi
     [ "$_rzs_exp" = "-" ] && _rzs_exp=0
     if ! _rz_is_uint "$_rzs_sz" || [ "$_rzs_sz" -le 0 ] || ! _rz_is_uint "$_rzs_exp"; then
-        pfctx_set_error_class "TRANSIENT" "zpool_stats_invalid"
-        pfctx_log "ERROR" "ResizeZfs" "ERROR" 1 "ERROR: invalid numeric size/expandsize from zpool list ($_rzs_line)"
+        _rz_fail "TRANSIENT" "zpool_stats_invalid" 1 "ERROR: invalid numeric size/expandsize from zpool list ($_rzs_line)"
         return 1
     fi
     _rz_pool_size="$_rzs_sz"
@@ -853,8 +681,7 @@ _rz_resolve_zfs_vdev() {
         _rzv_out=$(zpool status -P "$_rzv_pool" 6>&- 2>&1) || _rzv_rc=$?
     fi
     if [ "$_rzv_rc" -ne 0 ]; then
-        pfctx_set_error_class "TRANSIENT" "zpool_status_failed"
-        pfctx_log "ERROR" "ResizeZfs" "ERROR" "$_rzv_rc" "ERROR: zpool status $_rzv_pool failed (rc=$_rzv_rc): $_rzv_out"
+        _rz_fail "TRANSIENT" "zpool_status_failed" "$_rzv_rc" "ERROR: zpool status $_rzv_pool failed (rc=$_rzv_rc): $_rzv_out"
         return 1
     fi
 
@@ -919,13 +746,11 @@ _rz_resolve_zfs_vdev() {
             return 0
             ;;
         ERR:unhealthy_vdev:*|ERR:pool_state:*)
-            pfctx_set_error_class "PERMANENT" "unhealthy_zfs_vdev"
-            pfctx_log "ERROR" "ResizeZfs" "ERROR" 1 "Refusing ZFS pool $_rzv_pool: unhealthy topology ($_rzv_parsed)"
+            _rz_fail "PERMANENT" "unhealthy_zfs_vdev" 1 "Refusing ZFS pool $_rzv_pool: unhealthy topology ($_rzv_parsed)"
             return 1
             ;;
         *)
-            pfctx_set_error_class "PERMANENT" "ambiguous_zfs_topology"
-            pfctx_log "ERROR" "ResizeZfs" "ERROR" 1 "Refusing ZFS pool $_rzv_pool: unsupported or multi-vdev topology ($_rzv_parsed)"
+            _rz_fail "PERMANENT" "ambiguous_zfs_topology" 1 "Refusing ZFS pool $_rzv_pool: unsupported or multi-vdev topology ($_rzv_parsed)"
             return 1
             ;;
     esac
@@ -937,17 +762,41 @@ _rz_ufs_blocks() {
     _rub_rc=0
     _rub_out=$(df -k / 6>&- 2>&1) || _rub_rc=$?
     if [ "$_rub_rc" -ne 0 ]; then
-        pfctx_set_error_class "TRANSIENT" "df_root_failed"
-        pfctx_log "ERROR" "ResizeZfs" "ERROR" "$_rub_rc" "ERROR: df -k / failed (rc=$_rub_rc): $_rub_out"
+        _rz_fail "TRANSIENT" "df_root_failed" "$_rub_rc" "ERROR: df -k / failed (rc=$_rub_rc): $_rub_out"
         return 1
     fi
     _rub_blk=$(printf '%s\n' "$_rub_out" | awk 'NR == 2 { print $2 }')
     if ! _rz_is_uint "$_rub_blk" || [ "$_rub_blk" -le 0 ]; then
-        pfctx_set_error_class "TRANSIENT" "df_root_parse_failed"
-        pfctx_log "ERROR" "ResizeZfs" "ERROR" 1 "ERROR: invalid 1K-blocks value from df -k /: '$_rub_blk'"
+        _rz_fail "TRANSIENT" "df_root_parse_failed" 1 "ERROR: invalid 1K-blocks value from df -k /: '$_rub_blk'"
         return 1
     fi
     printf '%s' "$_rub_blk"
+    return 0
+}
+
+# growfs messages that mean "nothing to grow". The three sets differ between the checks
+# below; the differences are kept as they were (open item in ROADMAP.md).
+_RZ_GROWFS_SPACE='not larger than|not enough new space'
+_RZ_GROWFS_ANY="is equal to the current|${_RZ_GROWFS_SPACE}|we are not growing"
+_RZ_GROWFS_NOT_EQUAL="${_RZ_GROWFS_SPACE}|we are not growing"
+_RZ_GROWFS_AFTER="is equal to the current|${_RZ_GROWFS_SPACE}"
+
+# Args: $1 - growfs output, $2 - extended regex. Returns: 0 on a case-insensitive match.
+_rz_growfs_reports() {
+    printf '%s' "$1" | grep -qiE "$2"
+}
+
+# Report that no filesystem expansion is due: a later partition blocks the growth, or the
+# root is already full. Args: $1 - filesystem label (ZFS|UFS), $2 - "already full" message.
+# Sets: _rz_pass_res (SKIPPED|UNCHANGED). Returns: 0.
+_rz_log_blocked_or_full() {
+    if [ "$_rz_free_after_sectors" -eq 0 ] && [ -n "$_rz_blocked_by_part" ] && [ "$_rz_later_free_sectors" -gt 0 ]; then
+        pfctx_log "WARN" "ResizeZfs" "SKIPPED" 0 "Root $1 partition /dev/${_rz_phys_part} cannot grow: blocked by partition ${_rz_blocked_by_part} before ${_rz_later_free_sectors} free sectors"
+        _rz_pass_res="SKIPPED"
+        return 0
+    fi
+    pfctx_log "INFO" "ResizeZfs" "UNCHANGED" 0 "$2"
+    _rz_pass_res="UNCHANGED"
     return 0
 }
 
@@ -957,8 +806,7 @@ _rz_ufs_blocks() {
 _rz_handle_zfs() {
     _rz_pool="${_rz_root_src%%/*}"
     if [ -z "$_rz_pool" ] || [ "$_rz_pool" = "$_rz_root_src" ]; then
-        pfctx_set_error_class "PERMANENT" "invalid_zfs_dataset"
-        pfctx_log "ERROR" "ResizeZfs" "ERROR" 1 "ERROR: invalid ZFS root dataset '$_rz_root_src'"
+        _rz_fail "PERMANENT" "invalid_zfs_dataset" 1 "ERROR: invalid ZFS root dataset '$_rz_root_src'"
         return 1
     fi
 
@@ -984,28 +832,8 @@ _rz_handle_zfs() {
         fi
     fi
 
-    _rz_force_zfs_probe=0
-    if [ "$_rz_part_grew" -eq 0 ] && [ "$_rz_pool_expandsz_before" -eq 0 ]; then
-        case "${_rz_prev_phase:-}" in
-            gpart_resize|fs_expand)
-                # Interrupted (crash or signal) after GPT resize with autoexpand=off: probe via zpool online -e (D-15).
-                _rz_force_zfs_probe=1
-                ;;
-        esac
-    fi
-
-    if [ "$_rz_part_grew" -eq 0 ] && [ "$_rz_pool_expandsz_before" -eq 0 ] && [ "$_rz_force_zfs_probe" -eq 0 ]; then
-        if [ "$_rz_free_after_sectors" -eq 0 ] && [ -n "$_rz_blocked_by_part" ] && [ "$_rz_later_free_sectors" -gt 0 ]; then
-            pfctx_log "WARN" "ResizeZfs" "SKIPPED" 0 "Root ZFS partition /dev/${_rz_phys_part} cannot grow: blocked by partition ${_rz_blocked_by_part} before ${_rz_later_free_sectors} free sectors"
-            _rz_pass_res="SKIPPED"
-            return 0
-        fi
-        pfctx_log "INFO" "ResizeZfs" "UNCHANGED" 0 "Root ZFS pool $_rz_pool on /dev/${_rz_phys_part} already at full size (bytes=${_rz_pool_size_before})"
-        _rz_pass_res="UNCHANGED"
-        return 0
-    fi
-
-    _rz_mark_phase "fs_expand" "zfs:${_rz_pool}:${_rz_phys_part}" || return 1
+    # zpool online -e is safe to repeat, so it runs on every pass: it completes an
+    # expansion interrupted after gpart resize even when expandsize still reads 0.
     _rz_delta_sec=$((_rz_part_sectors_after - _rz_part_sectors_before))
     _rz_ztry=0
     while :; do
@@ -1013,8 +841,7 @@ _rz_handle_zfs() {
         # Keep fd 6 open in the foreground disk mutator so PFCTX_RESIZE_LOCK stays held if parent receives SIGKILL (D-02).
         _rz_exp_out=$(zpool online -e "$_rz_pool" "$_rz_vdev_arg" 6<&6 2>&1) || _rz_exp_rc=$?
         if [ "$_rz_exp_rc" -ne 0 ]; then
-            pfctx_set_error_class "TRANSIENT" "zpool_online_expand_failed"
-            pfctx_log "ERROR" "ResizeZfs" "ERROR" "$_rz_exp_rc" "ERROR: zpool online -e $_rz_pool $_rz_vdev_arg failed (rc=$_rz_exp_rc): $_rz_exp_out"
+            _rz_fail "TRANSIENT" "zpool_online_expand_failed" "$_rz_exp_rc" "ERROR: zpool online -e $_rz_pool $_rz_vdev_arg failed (rc=$_rz_exp_rc): $_rz_exp_out"
             return 1
         fi
 
@@ -1033,8 +860,7 @@ _rz_handle_zfs() {
         fi
 
         # Bounded single retry for GEOM/vdev retaste lag after gpart resize (D-15).
-        if [ "$_rz_ztry" -eq 0 ] && { [ "$_rz_force_zfs_probe" -eq 1 ] \
-            || { [ "$_rz_part_grew" -eq 1 ] && [ "$_rz_delta_sec" -ge "$_rz_min_align_sectors" ]; }; }; then
+        if [ "$_rz_ztry" -eq 0 ] && [ "$_rz_part_grew" -eq 1 ] && [ "$_rz_delta_sec" -ge "$_rz_min_align_sectors" ]; then
             _rz_ztry=1
             pfctx_sleep_short
             continue
@@ -1042,23 +868,18 @@ _rz_handle_zfs() {
         break
     done
 
-    if [ "$_rz_force_zfs_probe" -eq 1 ]; then
-        # Zero expandsize does not prove retaste finished; retain a retry even
-        # if this may also require operator attention after an already-complete crash.
-        pfctx_set_error_class "TRANSIENT" "zpool_recovery_unverified"
-        pfctx_log "WARN" "ResizeZfs" "DEFERRED" 1 "ZFS recovery growth not yet observable on /dev/${_rz_phys_part}; retaining retry"
-        return 1
-    fi
-
-    # Tiny unallocatable partition growth (<1 MiB / metaslab rounding) leaves expandsize=0 cleanly.
+    # Nothing was expandable: no growth, or one too small to be allocated (<1 MiB).
     if [ "$_rz_pool_expandsz_after" -eq 0 ] && [ "$_rz_pool_expandsz_before" -eq 0 ] && [ "$_rz_delta_sec" -lt "$_rz_min_align_sectors" ]; then
+        if [ "$_rz_part_grew" -eq 0 ]; then
+            _rz_log_blocked_or_full "ZFS" "Root ZFS pool $_rz_pool on /dev/${_rz_phys_part} already at full size (bytes=${_rz_pool_size_before})"
+            return 0
+        fi
         pfctx_log "INFO" "ResizeZfs" "UNCHANGED" 0 "ZFS root pool $_rz_pool on /dev/${_rz_phys_part} unchanged after sub-metaslab partition delta (${_rz_delta_sec} sectors)"
         _rz_pass_res="UNCHANGED"
         return 0
     fi
 
-    pfctx_set_error_class "TRANSIENT" "zpool_size_not_increased"
-    pfctx_log "ERROR" "ResizeZfs" "ERROR" 1 "ERROR: ZFS pool $_rz_pool size did not increase after expansion (before=${_rz_pool_size_before}, after=${_rz_pool_size_after}, expandsize=${_rz_pool_expandsz_after})"
+    _rz_fail "TRANSIENT" "zpool_size_not_increased" 1 "ERROR: ZFS pool $_rz_pool size did not increase after expansion (before=${_rz_pool_size_before}, after=${_rz_pool_size_after}, expandsize=${_rz_pool_expandsz_after})"
     return 1
 }
 
@@ -1082,29 +903,21 @@ _rz_handle_ufs() {
         _rz_prb_rc=0
         _rz_prb_out=$(growfs -N / 6>&- 2>&1) || _rz_prb_rc=$?
         if { [ "$_rz_prb_rc" -eq 0 ] || [ "$_rz_prb_rc" -eq 1 ] || [ "$_rz_prb_rc" -eq 3 ]; } \
-            && printf '%s' "$_rz_prb_out" | grep -qiE 'is equal to the current|not larger than|not enough new space|we are not growing'; then
+            && _rz_growfs_reports "$_rz_prb_out" "$_RZ_GROWFS_ANY"; then
             _rz_ufs_needs_grow=0
         elif [ "$_rz_prb_rc" -eq 0 ]; then
             _rz_ufs_needs_grow=1
         else
-            pfctx_set_error_class "TRANSIENT" "growfs_probe_failed"
-            pfctx_log "ERROR" "ResizeZfs" "ERROR" "$_rz_prb_rc" "ERROR: growfs -N / (/dev/${_rz_phys_part}) failed (rc=$_rz_prb_rc): $_rz_prb_out"
+            _rz_fail "TRANSIENT" "growfs_probe_failed" "$_rz_prb_rc" "ERROR: growfs -N / (/dev/${_rz_phys_part}) failed (rc=$_rz_prb_rc): $_rz_prb_out"
             return 1
         fi
     fi
 
     if [ "$_rz_ufs_needs_grow" -eq 0 ]; then
-        if [ "$_rz_free_after_sectors" -eq 0 ] && [ -n "$_rz_blocked_by_part" ] && [ "$_rz_later_free_sectors" -gt 0 ]; then
-            pfctx_log "WARN" "ResizeZfs" "SKIPPED" 0 "Root UFS partition /dev/${_rz_phys_part} cannot grow: blocked by partition ${_rz_blocked_by_part} before ${_rz_later_free_sectors} free sectors"
-            _rz_pass_res="SKIPPED"
-            return 0
-        fi
-        pfctx_log "INFO" "ResizeZfs" "UNCHANGED" 0 "Root UFS /dev/${_rz_phys_part} already at full size (${_rz_ufs_before} 1K-blocks)"
-        _rz_pass_res="UNCHANGED"
+        _rz_log_blocked_or_full "UFS" "Root UFS /dev/${_rz_phys_part} already at full size (${_rz_ufs_before} 1K-blocks)"
         return 0
     fi
 
-    _rz_mark_phase "fs_expand" "ufs:${_rz_phys_part}" || return 1
     _rz_delta_sec=$((_rz_part_sectors_after - _rz_part_sectors_before))
     _rz_utry=0
     while :; do
@@ -1114,21 +927,20 @@ _rz_handle_ufs() {
         if [ "$_rz_exp_rc" -ne 0 ]; then
             if { [ "$_rz_exp_rc" -eq 3 ] || [ "$_rz_exp_rc" -eq 1 ]; } \
                 && { [ "$_rz_part_grew" -eq 0 ] || [ "$_rz_delta_sec" -lt "$_rz_min_align_sectors" ]; } \
-                && printf '%s' "$_rz_exp_out" | grep -qiE 'not larger than|not enough new space|we are not growing'; then
+                && _rz_growfs_reports "$_rz_exp_out" "$_RZ_GROWFS_NOT_EQUAL"; then
                 pfctx_log "INFO" "ResizeZfs" "UNCHANGED" 0 "Root UFS /dev/${_rz_phys_part} already at full size (${_rz_ufs_before} 1K-blocks)"
                 _rz_pass_res="UNCHANGED"
                 return 0
             fi
             if [ "$_rz_part_grew" -eq 1 ] && [ "$_rz_delta_sec" -ge "$_rz_min_align_sectors" ] \
                 && { [ "$_rz_exp_rc" -eq 1 ] || [ "$_rz_exp_rc" -eq 3 ]; } \
-                && printf '%s' "$_rz_exp_out" | grep -qiE 'is equal to the current|not larger than|not enough new space|we are not growing' \
+                && _rz_growfs_reports "$_rz_exp_out" "$_RZ_GROWFS_ANY" \
                 && [ "$_rz_utry" -eq 0 ]; then
                 _rz_utry=1
                 pfctx_sleep_short
                 continue
             fi
-            pfctx_set_error_class "TRANSIENT" "growfs_failed"
-            pfctx_log "ERROR" "ResizeZfs" "ERROR" "$_rz_exp_rc" "ERROR: growfs -y / (/dev/${_rz_phys_part}) failed (rc=$_rz_exp_rc): $_rz_exp_out"
+            _rz_fail "TRANSIENT" "growfs_failed" "$_rz_exp_rc" "ERROR: growfs -y / (/dev/${_rz_phys_part}) failed (rc=$_rz_exp_rc): $_rz_exp_out"
             return 1
         fi
 
@@ -1152,14 +964,13 @@ _rz_handle_ufs() {
     done
 
     if { [ "$_rz_part_grew" -eq 0 ] || [ "$_rz_delta_sec" -lt "$_rz_min_align_sectors" ]; } \
-        && printf '%s' "$_rz_exp_out" | grep -qiE 'is equal to the current|not larger than|not enough new space'; then
+        && _rz_growfs_reports "$_rz_exp_out" "$_RZ_GROWFS_AFTER"; then
         pfctx_log "INFO" "ResizeZfs" "UNCHANGED" 0 "Root UFS /dev/${_rz_phys_part} already at full size (${_rz_ufs_before} 1K-blocks, delta=${_rz_delta_sec} sectors)"
         _rz_pass_res="UNCHANGED"
         return 0
     fi
 
-    pfctx_set_error_class "TRANSIENT" "ufs_size_not_increased"
-    pfctx_log "ERROR" "ResizeZfs" "ERROR" 1 "ERROR: UFS /dev/${_rz_phys_part} 1K-blocks did not increase after growfs (before=${_rz_ufs_before}, after=${_rz_ufs_after})"
+    _rz_fail "TRANSIENT" "ufs_size_not_increased" 1 "ERROR: UFS /dev/${_rz_phys_part} 1K-blocks did not increase after growfs (before=${_rz_ufs_before}, after=${_rz_ufs_after})"
     return 1
 }
 
@@ -1181,13 +992,6 @@ _rz_run_pass() {
             return $?
             ;;
         *)
-            case "${_rz_prev_phase:-}" in
-                gpart_recover|gpart_commit|gpart_resize|fs_expand)
-                    pfctx_set_error_class "TRANSIENT" "resize_target_unverified"
-                    pfctx_log "ERROR" "ResizeZfs" "ERROR" 1 "Cannot acknowledge unfinished resize of ${_rz_prev_target:-unknown}: current root is ${_rz_root_fstype}"
-                    return 1
-                    ;;
-            esac
             pfctx_log "INFO" "ResizeZfs" "SKIPPED" 0 "Non-resizable root filesystem '${_rz_root_fstype}' (${_rz_root_src}) — skipping ResizeZfs"
             _rz_pass_res="SKIPPED"
             return 0
@@ -1195,143 +999,60 @@ _rz_run_pass() {
     esac
 }
 
-# Release PFCTX_RESIZE_LOCK (fd 6) and check once whether a late resize.ev.* arrived during release.
-# Args: $1 - current pass count. Returns: 0 if re-acquired for another coalesced pass, 1 otherwise.
-_rz_release_and_check_late() {
-    _rlc_pass="$1"
-    pfctx_flock_release 6 _rz_rl
-    trap - EXIT INT TERM
-    _rz_locked=0
-
-    if [ "$_rlc_pass" -ge "$PFCTX_RESIZE_MAX_RERUNS" ]; then
-        return 1
+# Turn the unfinished marker of a failed pass into a resize.retry or resize.failed record,
+# according to the error class. On a write failure the marker stays.
+# Args: none (uses PFCTX_ERROR_CLASS/PFCTX_ERROR_REASON and _rz_marker). Returns: 0.
+_rz_transition_failure() {
+    _rz_err_rsn="${PFCTX_ERROR_REASON:-resize_failed}"
+    if [ "${PFCTX_ERROR_CLASS:-TRANSIENT}" = "PERMANENT" ]; then
+        if pfctx_event_transition_permanent "$PFCTX_EVENT_DIR" "$_rz_marker" "$PFCTX_EVENT_TYPE" "$_rz_err_rsn" "" "" "resize." >/dev/null 2>&1; then
+            pfctx_log "ERROR" "ResizeZfs" "ERROR" 1 "Permanent resize failure (${_rz_err_rsn}); recorded resize.failed marker"
+        else
+            pfctx_log "ERROR" "ResizeZfs" "ERROR" 1 "Permanent resize failure (${_rz_err_rsn}); failed persisting resize.failed marker, retaining inflight"
+        fi
+        return 0
     fi
-    if pfctx_pkg_is_busy "$PFCTX_PKG_BUSY_FILE"; then
-        return 1
+    _pfctx_tr_state=""
+    if pfctx_event_transition_retry "$PFCTX_EVENT_DIR" "$_rz_marker" "$PFCTX_EVENT_TYPE" "$_rz_err_rsn" \
+        "$PFCTX_MAX_RETRIES" "$PFCTX_RETRY_BASE_DELAY" "$PFCTX_RETRY_MAX_DELAY" "" "resize." >/dev/null 2>&1; then
+        if [ "${_pfctx_tr_state:-}" = "PERMANENT_FAILED" ]; then
+            pfctx_log "ERROR" "ResizeZfs" "ERROR" 1 "Resize retry limit exceeded (${_rz_err_rsn}); recorded resize.failed marker"
+        else
+            pfctx_log "WARN" "ResizeZfs" "DEFERRED" 1 "Transient resize failure (${_rz_err_rsn}); queue state=${_pfctx_tr_state:-RETRY_PENDING}"
+        fi
+    else
+        pfctx_log "ERROR" "ResizeZfs" "ERROR" 1 "Transient resize failure (${_rz_err_rsn}); failed persisting resize.retry marker, retaining inflight"
     fi
-    if ! pfctx_queue_scan_actionable "$PFCTX_EVENT_DIR" "$(pfctx_now_epoch)" "" "resize." >/dev/null 2>&1; then
-        return 1
-    fi
-
-    trap 'pfctx_flock_release 6 _rz_rl keep_if_held' EXIT
-    trap '_rz_on_signal INT' INT
-    trap '_rz_on_signal TERM' TERM
-    _rlc_lrc=0
-    pfctx_flock_acquire "$PFCTX_RESIZE_LOCK" 0 6 _rz_rl 0644 || _rlc_lrc=$?
-    if [ "$_rlc_lrc" -ne 0 ]; then
-        trap - EXIT INT TERM
-        return 1
-    fi
-    if pfctx_pkg_is_busy "$PFCTX_PKG_BUSY_FILE"; then
-        pfctx_flock_release 6 _rz_rl
-        trap - EXIT INT TERM
-        return 1
-    fi
-    _rz_locked=1
     return 0
 }
 
 _rz_rc=0
-_rz_pass=0
 pfctx_log "INFO" "ResizeZfs" "OK" 0 "=== START ResizeZfs (cdev=${PFCTX_GEOM_CDEV:-none}) ==="
 
-while :; do
-    _rz_claim_rc=0
-    _rz_claim_events "$_rz_pass" || _rz_claim_rc=$?
-    if [ "$_rz_claim_rc" -ne 0 ]; then
-        if [ "$_rz_claim_rc" -eq 2 ]; then _rz_rc=75; else _rz_rc=1; fi
-        break
-    fi
-    if [ "$_rz_has_orphan" -eq 1 ]; then
-        pfctx_log "INFO" "ResizeZfs" "OK" 0 "Detected interrupted resize inflight state (prev_phase=${_rz_prev_phase:-unknown}); recovering under exclusive lock"
-    fi
-
+# One pass. Events arriving meanwhile stay queued for queue-runner.sh.
+if _rz_claim_work; then
+    [ "$_rz_resumed" -eq 0 ] \
+        || pfctx_log "INFO" "ResizeZfs" "OK" 0 "Detected an interrupted resize run; completing it under exclusive lock"
     if _rz_run_pass; then
-        _rz_rc=0
-        _rz_ack_failed=0
-        for _rz_cf in $_rz_claimed; do
-            [ -f "$_rz_cf" ] || continue
-            _rz_cgen=$(pfctx_event_read_field "$_rz_cf" "claim_gen")
-            if [ -n "$_rz_cgen" ] && [ "$_rz_cgen" != "${_rz_claim_gen:-}" ]; then
-                _rz_ack_failed=1
-                continue
-            fi
-            _rz_opid=$(pfctx_event_read_field "$_rz_cf" "owner_pid")
-            if [ -n "$_rz_opid" ] && [ "$_rz_opid" != "$$" ]; then
-                _rz_ack_failed=1
-                continue
-            fi
-            if ! rm -f "$_rz_cf" 2>/dev/null || [ -e "$_rz_cf" ] || [ -L "$_rz_cf" ]; then
-                _rz_ack_failed=1
-            fi
-        done
-        if [ "$_rz_ack_failed" -ne 0 ]; then
+        if ! rm -f "$_rz_marker" 2>/dev/null || [ -e "$_rz_marker" ] || [ -L "$_rz_marker" ]; then
             _rz_rc=1
             pfctx_log "ERROR" "ResizeZfs" "ERROR" 1 "Resize finished but an owned inflight record could not be acknowledged; retaining evidence"
-            break
         fi
-        _rz_claimed=""
-        _rz_primary_inflight=""
-        _rz_cur_phase=""
-        _rz_cur_target=""
-        # Only the claimed records were proven handled. A future retry or a
-        # previous failed record may describe a different unresolved resize.
-
-        if [ "$_rz_pass" -lt "$PFCTX_RESIZE_MAX_RERUNS" ] \
-            && ! pfctx_pkg_is_busy "$PFCTX_PKG_BUSY_FILE" \
-            && pfctx_queue_scan_actionable "$PFCTX_EVENT_DIR" "$(pfctx_now_epoch)" "" "resize." >/dev/null 2>&1; then
-            _rz_pass=$((_rz_pass + 1))
-            pfctx_log "INFO" "ResizeZfs" "OK" 0 "Queued resize event detected; coalescing into pass ${_rz_pass}/${PFCTX_RESIZE_MAX_RERUNS}"
-            continue
-        fi
-
-        if _rz_release_and_check_late "$_rz_pass"; then
-            _rz_pass=$((_rz_pass + 1))
-            pfctx_log "INFO" "ResizeZfs" "OK" 0 "Late resize event detected after lock release; starting pass ${_rz_pass}/${PFCTX_RESIZE_MAX_RERUNS}"
-            continue
-        fi
-        break
     else
         _rz_rc=1
-        _rz_err_rsn="${PFCTX_ERROR_REASON:-resize_failed}"
-        if [ "${PFCTX_ERROR_CLASS:-TRANSIENT}" = "PERMANENT" ]; then
-            if pfctx_event_transition_permanent "$PFCTX_EVENT_DIR" "$_rz_claimed" "$PFCTX_EVENT_TYPE" "$_rz_err_rsn" "" "" "resize." "${_rz_cur_phase:-}" "${_rz_cur_target:-}" >/dev/null 2>&1; then
-                _rz_claimed=""
-                _rz_primary_inflight=""
-                pfctx_log "ERROR" "ResizeZfs" "ERROR" 1 "Permanent resize failure (${_rz_err_rsn}); recorded resize.failed marker"
-            else
-                pfctx_log "ERROR" "ResizeZfs" "ERROR" 1 "Permanent resize failure (${_rz_err_rsn}); failed persisting resize.failed marker, retaining inflight"
-            fi
-        else
-            _pfctx_tr_state=""
-            if pfctx_event_transition_retry "$PFCTX_EVENT_DIR" "$_rz_claimed" "$PFCTX_EVENT_TYPE" "$_rz_err_rsn" \
-                "$PFCTX_MAX_RETRIES" "$PFCTX_RETRY_BASE_DELAY" "$PFCTX_RETRY_MAX_DELAY" "" "resize." "${_rz_cur_phase:-}" "${_rz_cur_target:-}" >/dev/null 2>&1; then
-                _rz_claimed=""
-                _rz_primary_inflight=""
-                if [ "${_pfctx_tr_state:-}" = "PERMANENT_FAILED" ]; then
-                    pfctx_log "ERROR" "ResizeZfs" "ERROR" 1 "Resize retry limit exceeded (${_rz_err_rsn}); recorded resize.failed marker"
-                else
-                    pfctx_log "WARN" "ResizeZfs" "DEFERRED" 1 "Transient resize failure (${_rz_err_rsn}); queue state=${_pfctx_tr_state:-RETRY_PENDING}"
-                fi
-            else
-                pfctx_log "ERROR" "ResizeZfs" "ERROR" 1 "Transient resize failure (${_rz_err_rsn}); failed persisting resize.retry marker, retaining inflight"
-            fi
-        fi
-        break
+        _rz_transition_failure
     fi
-done
+else
+    _rz_rc=1
+fi
 
 if [ "$_rz_rc" -eq 0 ]; then
     pfctx_log "INFO" "ResizeZfs" "OK" 0 "=== END ResizeZfs ==="
-elif [ "$_rz_rc" -eq 75 ]; then
-    pfctx_log "INFO" "ResizeZfs" "DEFERRED" 75 "=== END ResizeZfs (retry backoff) ==="
 else
     pfctx_log "ERROR" "ResizeZfs" "ERROR" "$_rz_rc" "=== END ResizeZfs (rc=$_rz_rc) ==="
 fi
 
-if [ "$_rz_locked" -eq 1 ]; then
-    pfctx_flock_release 6 _rz_rl
-    trap - EXIT INT TERM
-fi
+pfctx_flock_release 6 _rz_rl
+trap - EXIT INT TERM
 
 exit "$_rz_rc"
