@@ -2196,10 +2196,15 @@ function mock_xml($args) { $x = getenv('REAL_XML'); $f = getenv('MOCK_XML_FILE')
 function mock_log($m) { file_put_contents(getenv('PHP_CALLS'), "$m\n", FILE_APPEND); }
 function config_read_file($a = false) {}
 function config_get_path($p, $default = null) {
+    if ($p === 'cert') { $out = array(); list($n) = mock_xml("sel -t -v " . escapeshellarg("count(/pfsense/cert)"));
+        for ($i = 1; $i <= (int)$n; $i++) { $c = array(); foreach (array('refid', 'descr', 'crt') as $k) {
+            list($v) = mock_xml("sel -t -v " . escapeshellarg("/pfsense/cert[$i]/$k")); $c[$k] = $v; } $out[] = $c; }
+        return $out; }
     list($n) = mock_xml("sel -t -v " . escapeshellarg("count(/pfsense/$p)"));
     if (trim($n) === '0') { return $default; }
     list($v) = mock_xml("sel -t -v " . escapeshellarg("/pfsense/$p")); return trim($v); }
 function config_del_path($p) { list(, $x, $f) = mock_xml("sel -t -v 1");
+    $p = preg_replace_callback('#^cert/(\d+)$#', function ($m) { return 'cert[' . ($m[1] + 1) . ']'; }, $p);
     exec(escapeshellarg($x) . " ed -L -d " . escapeshellarg("/pfsense/$p") . " " . escapeshellarg($f)); }
 function config_set_path($p, $v) { config_del_path($p); list(, $x, $f) = mock_xml("sel -t -v 1");
     $parts = explode('/', $p); $leaf = array_pop($parts); $cur = '/pfsense';
@@ -2210,17 +2215,23 @@ function config_set_path($p, $v) { config_del_path($p); list(, $x, $f) = mock_xm
     exec(escapeshellarg($x) . " ed -L -s " . escapeshellarg($cur) . " -t elem -n $leaf -v " . escapeshellarg($v) . " " . escapeshellarg($f)); }
 function write_config($m) { mock_log("write_config $m"); }
 function filter_configure() { mock_log('filter_configure'); }
+function cert_create_selfsigned() { if (getenv('MOCK_CERT_FAIL')) { return null; }
+    list(, $x, $f) = mock_xml("sel -t -v 1");
+    exec(escapeshellarg($x) . " ed -L -s /pfsense -t elem -n cert -s '/pfsense/cert[last()]' -t elem -n refid -v newref"
+        . " -s '/pfsense/cert[last()]' -t elem -n descr -v 'GUI default (newref)' -s '/pfsense/cert[last()]' -t elem -n crt -v NEWCRT " . escapeshellarg($f));
+    return array('refid' => 'newref'); }
+function cert_in_use($ref) { return $ref === getenv('MOCK_CERT_IN_USE') || config_get_path('system/webgui/ssl-certref') === $ref; }
 function services_dhcpd_configure($f = 'all') { mock_log("services_dhcpd_configure $f"); }
 function send_event($e) { mock_log("send_event $e");
     $pid = getenv('PFCTX_SSHD_PID');
     if (config_get_path('system/ssh/enable') !== null) { file_put_contents($pid, getenv('MOCK_SSHD_LIVE_PID')); }
     else { @unlink($pid); } }
 EOF
-    for _ps_f in functions.inc filter.inc services.inc; do : > "$d/inc/$_ps_f"; done
+    for _ps_f in functions.inc filter.inc services.inc certs.inc system.inc pfsense-utils.inc; do : > "$d/inc/$_ps_f"; done
     cat > "$d/bin/pfSsh.php" <<EOF
 #!/bin/sh
 case "\${2:-}" in
-    pfctxSshd|pfctxDhcpCleanup)
+    pfctxSshd|pfctxDhcpCleanup|pfctxGuiCert)
         [ -n "\${MOCK_PLAYBACK_FAIL:-}" ] && exit 0
         { printf '<?php\n'; cat "$SRC_DIR/etc/phpshellsessions/\$2"; } > "$d/inc/play.php"
         exec "$PHP_REAL" -d "include_path=$d/inc" "$d/inc/play.php" ;;
@@ -2311,6 +2322,54 @@ t45() {
         && grep -q '^services_dhcpd_configure inet' "$PHP_CALLS"
 }
 
+# ---------------------------------------------------------------- 46
+# The web GUI certificate remembered at installation is replaced once, on a later boot.
+t46_xml() {
+    # Args: certificate description.
+    "$REAL_XMLSTARLET" ed -L -d '/pfsense/cert' -d '//system/webgui' \
+        -s '//system' -t elem -n webgui -s '//system/webgui' -t elem -n ssl-certref -v oldref \
+        -s /pfsense -t elem -n cert -s '/pfsense/cert[last()]' -t elem -n refid -v oldref \
+        -s '/pfsense/cert[last()]' -t elem -n descr -v "${1:-GUI default (oldref)}" \
+        -s '/pfsense/cert[last()]' -t elem -n crt -v OLDCRT "$xml_file"
+}
+t46_run() {
+    PFCTX_CERT_STATE="$d/cert.installed" PFCTX_CERT_HOLD="$d/cert.hold" PFCTX_BOOTING_FILE="$d/booting" \
+        PFCTX_DHCP_PENDING="$d/no.dhcp" PFCTX_DEVD_RELOAD_FILE="$d/devd.reload" PFCTX_RESIZE_LOCK="$d/resize.lock" \
+        sh "$d/modules/queue-runner.sh"
+}
+t46_ref() { xsel '//system/webgui/ssl-certref' "$xml_file"; }
+t46_remember() { printf '%s' "$1" | sha256sum | awk '{print $1}' > "$d/cert.installed"; : > "$PHP_CALLS"; }
+t46() {
+    setup_sandbox t46
+    pfsense_stubs
+    unset MOCK_PLAYBACK_FAIL MOCK_CERT_FAIL MOCK_CERT_IN_USE
+    sed -i "s|^PATH=.*|PATH=$d/bin:$MOCK_BIN:/usr/bin:/bin|" "$d/modules/queue-runner.sh"
+    t46_xml; t46_remember OLDCRT
+    # Same boot as the installation, or still booting: nothing happens.
+    : > "$d/cert.hold"; t46_run && [ ! -s "$PHP_CALLS" ] && [ "$(t46_ref)" = oldref ] || return 1
+    rm -f "$d/cert.hold"; : > "$d/booting"; t46_run && [ ! -s "$PHP_CALLS" ] || return 1
+    rm -f "$d/booting"
+    # A failure keeps the request for the next tick.
+    export MOCK_CERT_FAIL=1; t46_run; [ -f "$d/cert.installed" ] && [ "$(t46_ref)" = oldref ] || return 1
+    unset MOCK_CERT_FAIL
+    # Next boot with the same certificate: replaced, old key removed, GUI restarted, once.
+    : > "$PHP_CALLS"
+    t46_run && [ "$(t46_ref)" = newref ] && [ ! -e "$d/cert.installed" ] \
+        && [ "$(xcount '/pfsense/cert' "$xml_file")" -eq 1 ] && ! grep -q OLDCRT "$xml_file" \
+        && grep -q '^send_event service restart webgui' "$PHP_CALLS" || return 1
+    : > "$PHP_CALLS"; t46_run && [ ! -s "$PHP_CALLS" ] || return 1
+    # A different or user-named certificate is kept and the request is dropped.
+    t46_xml; t46_remember OTHERCRT
+    t46_run && [ "$(t46_ref)" = oldref ] && [ ! -e "$d/cert.installed" ] && [ ! -s "$PHP_CALLS" ] || return 1
+    t46_xml "My CA certificate"; t46_remember OLDCRT
+    t46_run && [ "$(t46_ref)" = oldref ] && [ ! -e "$d/cert.installed" ] && [ ! -s "$PHP_CALLS" ] || return 1
+    # An old certificate that something else uses is not deleted.
+    t46_xml; t46_remember OLDCRT; export MOCK_CERT_IN_USE=oldref
+    t46_run && [ "$(t46_ref)" = newref ] && [ "$(xcount '/pfsense/cert' "$xml_file")" -eq 2 ] \
+        && grep -q 'still used elsewhere' "$LOG"
+}
+
+
 
 
 
@@ -2362,6 +2421,7 @@ run_case 42 "Во время загрузки pfSense запуски по соб
 run_case 43 "Пересекающиеся подсети интерфейсов отмечаются предупреждением" t43
 run_case 44 "SSH_ENABLE включает и выключает SSH штатными средствами pfSense" t44
 run_case 45 "Одноразовое отключение стандартного DHCP LAN после установки" t45
+run_case 46 "Сертификат веб-интерфейса, запомненный при установке, заменяется один раз при следующей загрузке" t46
 
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]

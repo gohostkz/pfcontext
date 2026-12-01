@@ -15,7 +15,7 @@
 #   PFCTX_CONTEXT_BIN (default /etc/context.d/ContextOnly),
 #   PFCTX_MODULES_DIR, PFCTX_LOG, PFCTX_NOW_EPOCH, PFCTX_VERSION,
 #   PFCTX_PKG_BUSY_FILE, PFCTX_DEVD_RELOAD_FILE (default /var/run/pfcontext.devd.reload),
-#   PFCTX_DHCP_PENDING, PFCTX_DHCP_DONE, PFCTX_BOOTING_FILE.
+#   PFCTX_DHCP_PENDING, PFCTX_DHCP_DONE, PFCTX_CERT_STATE, PFCTX_CERT_HOLD, PFCTX_BOOTING_FILE.
 # Outputs / Exit codes:
 #   0   - queues empty / only permanent failures or future retries / locks busy /
 #         or handlers completed (including rc=75 on concurrent race)
@@ -289,6 +289,39 @@ _qr_dhcp_cleanup() {
 }
 
 _qr_dhcp_cleanup || _qr_devd_rc=1
+
+# Replace the web GUI certificate remembered at installation, once, on a later boot: the
+# hold marker written at installation lives in /var/run, which pfSense clears at boot.
+# Args: none. Returns: 0, or 1 on failure (the request is kept and retried).
+_qr_gui_cert() {
+    _qgc_state="${PFCTX_CERT_STATE:-/etc/context.d/webgui.cert.installed}"
+    [ -f "$_qgc_state" ] && [ ! -L "$_qgc_state" ] || return 0
+    [ ! -e "${PFCTX_CERT_HOLD:-/var/run/pfcontext.cert.hold}" ] || return 0
+    [ ! -e "${PFCTX_BOOTING_FILE:-/var/run/booting}" ] || return 0
+    _qgc_sum=$(tr -cd '0-9a-f' < "$_qgc_state" 2>/dev/null || echo "")
+    _qgc_lrc=0
+    pfctx_flock_acquire "$PFCTX_RUN_LOCK" 0 9 _qr_rl 0644 || _qgc_lrc=$?
+    [ "$_qgc_lrc" -eq 0 ] || return 0
+    _qgc_rc=0
+    _qgc_out=$(PFCTX_CERT_SHA256="$_qgc_sum" pfSsh.php playback pfctxGuiCert 9>&- 2>&1) || _qgc_rc=$?
+    _qgc_lvl="INFO"
+    case "$_qgc_out" in
+        *PFCTX_CERT:replaced_old_in_use*) _qgc_lvl="WARN"; _qgc_res="CHANGED"; _qgc_msg="replaced; the old certificate is still used elsewhere and was kept" ;;
+        *PFCTX_CERT:replaced*) _qgc_res="CHANGED"; _qgc_msg="replaced the certificate present at installation" ;;
+        *PFCTX_CERT:kept*) _qgc_res="UNCHANGED"; _qgc_msg="the certificate differs from the installation one or is user-defined; kept" ;;
+        *) _qgc_msg="" ;;
+    esac
+    if [ -n "$_qgc_msg" ] && rm -f "$_qgc_state"; then
+        pfctx_log "$_qgc_lvl" "queue-runner.sh" "$_qgc_res" 0 "Web GUI certificate: $_qgc_msg"
+        pfctx_flock_release 9 _qr_rl
+        return 0
+    fi
+    pfctx_log "ERROR" "queue-runner.sh" "ERROR" "$_qgc_rc" "Web GUI certificate replacement failed; it will be retried"
+    pfctx_flock_release 9 _qr_rl
+    return 1
+}
+
+_qr_gui_cert || _qr_devd_rc=1
 
 if [ -L "$PFCTX_EVENT_DIR" ]; then
     pfctx_log "ERROR" "queue-runner.sh" "ERROR" 1 "Refusing symlink event queue dir $PFCTX_EVENT_DIR"

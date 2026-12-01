@@ -281,7 +281,7 @@ t03() {
 }
 
 # ---------------------------------------------------------------- 4
-# Real pkg create output + --no-repo option: manifest, ABI, xmlstarlet, 20 files, valid SHA256SUMS
+# Real pkg create output + --no-repo option: manifest, ABI, xmlstarlet, 21 files, valid SHA256SUMS
 t04() {
     [ -s "$SHARED_PKG" ] && [ -s "${SHARED_PKG}.sha256" ] \
         && [ -s "$SHARED_PKG_29" ] && [ -s "${SHARED_PKG_29}.sha256" ] \
@@ -297,7 +297,7 @@ t04() {
     printf '%s\n' "$_info" | grep -qE "^Architecture[[:space:]]*:[[:space:]]*${PKG_ABI}$" || return 1
     "$PKG_REAL" info -d -F "$SHARED_PKG" | grep -q 'xmlstarlet' || return 1
     _cnt=$("$PKG_REAL" info -l -F "$SHARED_PKG" | grep -cE '^[[:space:]]*/' || true)
-    [ "$_cnt" -eq 20 ] || return 1
+    [ "$_cnt" -eq 21 ] || return 1
 
     # Also verify --target custom --no-repo builds flat .pkg + .sha256 without creating repo/
     _nr="$TMPDIR_ROOT/t04_norepo"
@@ -306,7 +306,7 @@ t04() {
 }
 
 # ---------------------------------------------------------------- 5
-# Archive & manifest inspection: root:wheel ownership, all 20 file modes, only 2 owned dirs
+# Archive & manifest inspection: root:wheel ownership, all 21 file modes, only 2 owned dirs
 t05() {
     [ -s "$SHARED_PKG" ] || return 1
     _tv=$("$BSDTAR_BIN" -tvf "$SHARED_PKG") || return 1
@@ -319,6 +319,7 @@ t05() {
         /etc/context\.d/modules/queue-runner\.sh \
         /etc/phpshellsessions/ChangePassTool \
         /etc/phpshellsessions/pfctxDhcpCleanup \
+        /etc/phpshellsessions/pfctxGuiCert \
         /etc/phpshellsessions/pfctxSshd; do
         printf '%s\n' "$_tv" | grep -qE "^-rwxr-xr-x .* root[[:space:]]+wheel .*${_f755}\$" || return 1
     done
@@ -379,7 +380,7 @@ t07() {
 }
 
 # ---------------------------------------------------------------- 8
-# GREEN install from local pkg repo (with xmlstarlet 1.6.1_1): all 20 files installed, config/SSH/rc.initial untouched
+# GREEN install from local pkg repo (with xmlstarlet 1.6.1_1): all 21 files installed, config/SSH/rc.initial untouched
 t08() {
     _d="$TMPDIR_ROOT/t08"
     mkdir -p "$_d/repo"
@@ -1556,13 +1557,32 @@ t28() {
     _t28_post "" && [ ! -e "$_t28_p" ] && [ -f "$_d/root/etc/context.d/dhcp.cleanup.done" ]
 }
 
+# ---------------------------------------------------------------- 29
+# A fresh installation remembers the web GUI certificate and holds it until the next boot.
+t29() {
+    command -v xml >/dev/null 2>&1 || command -v "${XMLSTARLET_BINARY:-xmlstarlet}" >/dev/null 2>&1 || return 1
+    _d="$TMPDIR_ROOT/t29"
+    mkdir -p "$_d/root/etc/context.d" "$_d/root/var/run" "$_d/root/cf/conf" "$_d/bin"
+    ln -s "$(command -v xml || command -v "${XMLSTARLET_BINARY:-xmlstarlet}")" "$_d/bin/xml"
+    printf '<pfsense><system><webgui><ssl-certref>abc</ssl-certref></webgui></system><cert><refid>abc</refid><crt>CRTDATA</crt></cert></pfsense>\n' > "$_d/root/cf/conf/config.xml"
+    _t29_s="$_d/root/etc/context.d/webgui.cert.installed"
+    _t29_h="$_d/root/var/run/pfcontext.cert.hold"
+    _t29_post() { PATH="$_d/bin:$PATH" PKG_ROOTDIR="$_d/root" PKG_UPGRADE="$1" PFCTX_PKG_NO_SERVICE_RELOAD=1 sh "$SRC_DIR/pkg/pkg-post-install" >/dev/null 2>&1; }
+    _t29_cfg=$(sha256_file "$_d/root/cf/conf/config.xml")
+    _t29_post true && [ ! -e "$_t29_s" ] || return 1
+    _t29_post "" && [ -f "$_t29_h" ] && [ "$(cat "$_t29_s")" = "$(printf 'CRTDATA' | sha256sum | awk '{print $1}')" ] \
+        && [ "$(sha256_file "$_d/root/cf/conf/config.xml")" = "$_t29_cfg" ] || return 1
+    PKG_ROOTDIR="$_d/root" PKG_UPGRADE="" sh "$SRC_DIR/pkg/pkg-pre-deinstall" >/dev/null 2>&1 && [ ! -e "$_t29_s" ]
+}
+
+
 
 
 run_case 1  "Контракт сборки: build-package.sh, pkg/*, отсутствие rc.initial, актуальный INSTALL" t01
 run_case 2  "Отказ сборки при отсутствии совместимого pkg (без имитации)" t02
 run_case 3  "Отказ сборки при невалидной VERSION, наличии etc/rc.initial и инъекции ABI" t03
-run_case 4  "Реальная сборка pkg create (--target all и custom --no-repo): ABI, xmlstarlet, 20 файлов, SHA256SUMS" t04
-run_case 5  "Проверка архива и +MANIFEST: root:wheel, права 0755/0644 на все 20 файлов, без захвата системных каталогов" t05
+run_case 4  "Реальная сборка pkg create (--target all и custom --no-repo): ABI, xmlstarlet, 21 файлов, SHA256SUMS" t04
+run_case 5  "Проверка архива и +MANIFEST: root:wheel, права 0755/0644 на все 21 файлов, без захвата системных каталогов" t05
 run_case 6  "Создание локальных репозиториев pkg repo для CE 2.8 (FreeBSD 15) и CE 2.9 (FreeBSD 16)" t06
 run_case 7  "RED: pkg install без зависимости xmlstarlet в репозитории завершается отказом" t07
 run_case 8  "GREEN: установка из локального репозитория (xmlstarlet 1.6.1_1) сохраняет config.xml, SSH и rc.initial" t08
@@ -1586,6 +1606,7 @@ run_case 25 "D-20: проверка процесса и времени стар�
 run_case 26 "ND-03: devd после отложенного перезапуска не наследует идентификатор запуска queue-runner" t26
 run_case 27 "1.6: загрузочный хук rc.custom_boot_early устанавливается и удаляется без потери пользовательского содержимого" t27
 run_case 28 "Одноразовая очистка DHCP запрашивается только при новой установке" t28
+run_case 29 "Новая установка запоминает сертификат веб-интерфейса" t29
 
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]

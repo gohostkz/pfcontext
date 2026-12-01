@@ -1,0 +1,49 @@
+/*
+ * pfctxGuiCert
+ *
+ * pfcontext: replace the web GUI certificate that was present when the package was
+ * installed (typically copied into every VM deployed from one image). Its SHA-256 over the
+ * stored <crt> text comes from the PFCTX_CERT_SHA256 environment variable. Only a pfSense
+ * generated "GUI default" certificate is replaced; the old one is deleted when unused.
+ * Prints "PFCTX_CERT:replaced", "PFCTX_CERT:replaced_old_in_use", "PFCTX_CERT:kept" or
+ * "PFCTX_CERT:failed".
+ */
+
+require_once("config.inc");
+require_once("certs.inc");
+require_once("system.inc");
+require_once("pfsense-utils.inc");
+
+config_read_file(true);
+$want = (string)getenv('PFCTX_CERT_SHA256');
+$oldref = config_get_path('system/webgui/ssl-certref');
+$old = null;
+foreach (config_get_path('cert', []) as $cert) {
+	if ($cert['refid'] === $oldref) {
+		$old = $cert;
+	}
+}
+if ($old === null || hash('sha256', $old['crt']) !== $want || strpos($old['descr'], 'GUI default') !== 0) {
+	echo "PFCTX_CERT:kept\n";
+	return;
+}
+$new = cert_create_selfsigned();
+if (!is_array($new) || empty($new['refid'])) {
+	echo "PFCTX_CERT:failed\n";
+	return;
+}
+config_set_path('system/webgui/ssl-certref', $new['refid']);
+$result = "replaced";
+if (cert_in_use($oldref)) {
+	$result = "replaced_old_in_use";
+} else {
+	foreach (config_get_path('cert', []) as $i => $cert) {
+		if ($cert['refid'] === $oldref) {
+			config_del_path("cert/{$i}");
+			break;
+		}
+	}
+}
+write_config("pfcontext: replaced the web GUI certificate present at installation");
+send_event("service restart webgui");
+echo "PFCTX_CERT:{$result}\n";

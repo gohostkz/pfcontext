@@ -2,9 +2,14 @@
 
 Short history of pfcontext. Versions 0.4.02–0.4.26 were experimental development builds without customer installations; upgrade compatibility is guaranteed only starting from the first published stable release. "Not tested" means no run on a real pfSense system.
 
+## [0.4.40] - 2026-12-01
+- A fresh installation remembers the web GUI certificate and replaces it once after the next boot, so VMs deployed from one image get their own certificate and key. Only a pfSense `GUI default` certificate is replaced.
+- The package now contains 21 files.
+- 475 automated test cases passed in a full run. On pfSense CE 2.9.2: upgrade and replacement with a simulated installation record passed; a real install-then-reboot run is not tested.
+
 ## [0.4.39] - 2026-12-01
 - The one-time cleanup of a fresh installation also removes the installer default LAN DHCPv6 server (pool `::1000`–`::2000`) and disables its `assist` router advertisements. DHCP and DHCPv6 are checked separately; other settings are kept.
-- 473 automated test cases passed in a full run. The DHCPv6 cleanup is not tested on a real system.
+- 473 automated test cases passed in a full run. The DHCPv6 cleanup was not tested before the release; it passed later on a fresh installation on pfSense CE 2.9.2.
 
 ## [0.4.38] - 2026-12-01
 - New context variable `SSH_ENABLE` (`YES`/`NO`) turns Secure Shell on or off; unset leaves it unchanged.

@@ -563,7 +563,40 @@ _ppi_request_dhcp_cleanup() {
     return 0
 }
 
+# On a fresh installation remember the web GUI certificate (SHA-256 of its stored text), so
+# queue-runner.sh replaces it on a later boot, e.g. in every VM deployed from this image.
+# config.xml is only read. Args: none. Returns: 0.
+_ppi_remember_gui_cert() {
+    [ "${PKG_UPGRADE:-}" != "true" ] || return 0
+    _prc_dir="${_root}/etc/context.d"
+    _prc_xml="${_root}/cf/conf/config.xml"
+    _prc_state="${_prc_dir}/webgui.cert.installed"
+    _prc_hold="${_root}/var/run/pfcontext.cert.hold"
+    [ -d "$_prc_dir" ] && [ ! -L "$_prc_dir" ] && [ -f "$_prc_xml" ] && [ ! -L "$_prc_state" ] || return 0
+    _prc_crt=""
+    _prc_ref=$(xml sel -t -v /pfsense/system/webgui/ssl-certref "$_prc_xml" 2>/dev/null) || _prc_ref=""
+    case "$_prc_ref" in
+        ''|*[!A-Za-z0-9]*) ;;
+        *) _prc_crt=$(xml sel -t -v "/pfsense/cert[refid='${_prc_ref}']/crt" "$_prc_xml" 2>/dev/null) || _prc_crt="" ;;
+    esac
+    if [ -n "$_prc_crt" ] && mkdir -p "${_root}/var/run" 2>/dev/null && [ ! -L "$_prc_hold" ] && : > "$_prc_hold"; then
+        _prc_sum=""
+        if command -v sha256 >/dev/null 2>&1; then
+            _prc_sum=$(printf '%s' "$_prc_crt" | sha256 -q 2>/dev/null)
+        elif command -v sha256sum >/dev/null 2>&1; then
+            _prc_sum=$(printf '%s' "$_prc_crt" | sha256sum 2>/dev/null | awk '{print $1}')
+        fi
+        if [ -n "$_prc_sum" ] && ( umask 077 && printf '%s\n' "$_prc_sum" > "$_prc_state" ) 2>/dev/null; then
+            echo "pfcontext: the current web GUI certificate will be replaced after the next boot."
+            return 0
+        fi
+    fi
+    printf '%s\n' "pfcontext: WARNING: could not remember the web GUI certificate; it will not be replaced automatically." >&2
+    return 0
+}
+
 _daemon_err=0
+_ppi_remember_gui_cert
 _ppi_request_dhcp_cleanup
 _ppi_install_boot_hook
 _ppi_sync_newsyslog || _daemon_err=1

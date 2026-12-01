@@ -244,6 +244,11 @@ if [ "${PKG_UPGRADE:-}" != "true" ]; then
         rm -f "$_dhcp_pending" 2>/dev/null || true
     fi
 
+    _cert_state="${_root}/etc/context.d/webgui.cert.installed"
+    if [ -f "$_cert_state" ] && [ ! -L "$_cert_state" ]; then
+        rm -f "$_cert_state" 2>/dev/null || true
+    fi
+
     _pf_pid="${_varrun}/pfctlcontext.pid"
     if [ -f "$_pf_pid" ] && [ ! -L "$_pf_pid" ]; then
         printf '%s\n' "pfcontext: WARNING: PFCTL=NO marker (${_pf_pid}) was active during package removal." >&2

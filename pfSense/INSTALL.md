@@ -15,7 +15,7 @@ CE 2.8.x is not supported. `build-package.sh` can still produce `dist/pfsense-2.
 ```mermaid
 flowchart LR
     A["pkg install / upgrade"] --> B["pkg-pre-install\nSet pfcontext.pkg.busy\nWait for active locks"]
-    B --> C["Install 20 files\n(root:wheel)"]
+    B --> C["Install 21 files\n(root:wheel)"]
     C --> D["pkg-post-install\nSync newsyslog, migrate legacy cron.pkgsave\nRefresh cron, schedule devd reload"]
     D --> E["queue-runner.sh (via cron)\nRestart devd outside pkg reaper"]
 ```
@@ -29,6 +29,7 @@ flowchart LR
 | Legacy `context.pkgsave` | Purely legacy `/etc/cron.d/context.pkgsave` is archived to `/var/backups/pfcontext/`; mixed files are backed up there and legacy lines commented out (do not edit concurrently with `pkg`). |
 | Early boot hook | `install`/`upgrade` adds one marked line to `/etc/rc.custom_boot_early` that runs `iface-remap.sh` before pfSense reads `config.xml` (it corrects device names and removes assignments of NICs removed while the VM was off, see [README](../README.md)); existing content is kept, and `pkg delete` removes only that line. A disabled, non-`/bin/sh` or symlinked file is left unchanged with a warning. Persistence across pfSense upgrades is not tested. |
 | One-time DHCP cleanup | A fresh installation (not an upgrade) requests it once; within a minute after boot `queue-runner.sh` removes the LAN DHCP server if its pool is the installer default `192.168.1.100`–`192.168.1.199`, and the DHCPv6 server with its router advertisements if the pool is `::1000`–`::2000` in `assist` mode. Marker `/etc/context.d/dhcp.cleanup.done` prevents repeats, also after reinstall. |
+| Web GUI certificate | A fresh installation remembers the current certificate. After the next boot, if it is still in use and is a pfSense `GUI default` certificate, it is replaced by a new one, the old one is deleted when unused and the web GUI restarts. Prepare an image by installing the package and powering off **without rebooting**; a reboot before the snapshot renews the certificate on the image itself, and all clones then share it. |
 | Safe delete with `PFCTL=NO` | Removes `/var/run/pfctlcontext.pid` **without** calling `pfctl -e`, keeping admin access intact. Check rules before re-enabling `pf` or rebooting. |
 
 ---
@@ -52,11 +53,11 @@ Requires a real FreeBSD `pkg(8)` binary (`pkg` / `pkg-static` with `create` and 
 | `PFCTX_PKG_BIN=/path/to/pkg` | auto | Explicit path to FreeBSD `pkg` binary. |
 | `PFCTX_REPO_KEEP_OLD=1` | `0` | Keep older `.pkg` archives in `repo/` for rollback. |
 
-### Package Contents (20 files, `root:wheel`)
+### Package Contents (21 files, `root:wheel`)
 
 | Mode | Files |
 | --- | --- |
-| `0755` (9) | `/usr/local/etc/rc.d/pfcontext.sh`, `/etc/context.d/ContextOnly`, `/etc/context.d/modules/ResizeZfs`, `/etc/context.d/modules/iface-remap.sh`, `/etc/context.d/modules/pfctl_off`, `/etc/context.d/modules/queue-runner.sh`, `/etc/phpshellsessions/ChangePassTool`, `/etc/phpshellsessions/pfctxDhcpCleanup`, `/etc/phpshellsessions/pfctxSshd` |
+| `0755` (10) | `/usr/local/etc/rc.d/pfcontext.sh`, `/etc/context.d/ContextOnly`, `/etc/context.d/modules/ResizeZfs`, `/etc/context.d/modules/iface-remap.sh`, `/etc/context.d/modules/pfctl_off`, `/etc/context.d/modules/queue-runner.sh`, `/etc/phpshellsessions/ChangePassTool`, `/etc/phpshellsessions/pfctxDhcpCleanup`, `/etc/phpshellsessions/pfctxGuiCert`, `/etc/phpshellsessions/pfctxSshd` |
 | `0644` (11) | `/etc/context.d/VERSION`, `/etc/context.d/modules/{lock,net-state,pfctl,sync-conf,reload-iface,addsshkey,sshd}.sh`, `/etc/cron.d/context`, `/etc/devd/context.conf`, `/usr/local/etc/newsyslog.conf.d/pfcontext.conf` |
 
 Verify before publishing:
@@ -77,8 +78,8 @@ pkg info -l -F dist/pfsense-2.9-freebsd16/pfcontext-<VERSION>.pkg
 | --- | --- |
 | Install (local repo) | `pkg update -f -r pfcontext-local && pkg install -y pfcontext` |
 | Install (direct `.pkg`, `xmlstarlet` present) | `pkg add /root/pfcontext-repo/pfcontext-<VERSION>.pkg` |
-| Upgrade (e.g. `0.4.29` → `0.4.37`) | `pkg update -f -r pfcontext-local && pkg upgrade -y pfcontext` |
-| Reinstall (restore 20 files) | `pkg install -f -y pfcontext` |
+| Upgrade (e.g. `0.4.29` → `0.4.40`) | `pkg update -f -r pfcontext-local && pkg upgrade -y pfcontext` |
+| Reinstall (restore 21 files) | `pkg install -f -y pfcontext` |
 | Remove | `pkg delete -y pfcontext` |
 | Rollback (archive, same ABI) | `pkg add -f /path/to/pfcontext-<OLD_VERSION>.pkg` |
 | Rollback (local repo) | `pkg update -f -r pfcontext-local && pkg install -f -y -r pfcontext-local pfcontext-<OLD_VERSION>` |

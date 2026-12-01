@@ -235,6 +235,7 @@ _bp_stage_tree() {
         etc/context.d/modules/queue-runner.sh \
         etc/phpshellsessions/ChangePassTool \
         etc/phpshellsessions/pfctxDhcpCleanup \
+        etc/phpshellsessions/pfctxGuiCert \
         etc/phpshellsessions/pfctxSshd; do
         _bst_s="${_bst_src}/${_bst_rel}"
         _bst_d="${_bst_stage}/${_bst_rel}"
@@ -316,7 +317,7 @@ EOF
     done
 }
 
-# Verify built .pkg archive metadata, dependencies, and exact 20 packaged files via pkg info -F.
+# Verify built .pkg archive metadata, dependencies, and exact 21 packaged files via pkg info -F.
 # Args: $1 - pkg binary, $2 - .pkg path, $3 - expected version, $4 - expected ABI.
 # Returns: 0 or exits 1.
 _bp_verify_pkg() {
@@ -339,7 +340,7 @@ _bp_verify_pkg() {
 
     _bvp_files=$("$_bvp_bin" info -l -F "$_bvp_pkg" 2>/dev/null | sed -n 's/^[[:space:]]*\(\/.*\)$/\1/p')
     _bvp_cnt=$(printf '%s\n' "$_bvp_files" | grep -c '^/' || true)
-    [ "$_bvp_cnt" -eq 20 ] || _bp_die "Expected 20 packaged files, got $_bvp_cnt"
+    [ "$_bvp_cnt" -eq 21 ] || _bp_die "Expected 21 packaged files, got $_bvp_cnt"
     if printf '%s\n' "$_bvp_files" | grep -qE '^/etc/rc\.initial$'; then
         _bp_die "Forbidden /etc/rc.initial found inside package"
     fi
