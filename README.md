@@ -81,7 +81,7 @@ Before pfSense checks interfaces at boot, an early script updates device names i
 | `RC_RELOAD_ALL` | `YES`, `NO` | `NO` | `YES` forces a full service reload. |
 | `FIRST_BOOT` | `YES`, `NO` | `NO` | Reserved: forces the first-boot block, which currently performs no extra actions. |
 
-**Web GUI certificate:** pfcontext remembers the certificate present when it is installed and replaces it once after the next boot, so VMs deployed from one image do not share a private key. Take the image after installing the package and powering off, without a reboot in between. A certificate that is not the pfSense `GUI default` one is kept. SSH host keys are not changed; take the image before Secure Shell is first enabled.
+**Web GUI certificate:** pfcontext remembers the certificate present when it is installed and replaces it once after the next boot, so VMs deployed from one image do not share a private key. Take the image after installing the package and powering off, without a reboot in between. A certificate that is not the pfSense `GUI default` one is kept. pfcontext does not change SSH host keys; remove them before taking the image. Steps: [golden image](pfSense/INSTALL.md#golden-image-vm-template).
 
 **LAN DHCP:** on a fresh installation pfcontext once removes the installer defaults: the DHCP server with pool `192.168.1.100`–`192.168.1.199`, and the DHCPv6 server with pool `::1000`–`::2000` together with its router advertisements. Other settings are kept. After that DHCP is yours to configure.
 

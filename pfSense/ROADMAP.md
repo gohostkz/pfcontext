@@ -195,10 +195,11 @@ D5 is resolved (2026-11-29): an invalid `TYPE` logs a warning and gets a free OP
 
 ## 9. Next steps
 
-1. Done on 2026-11-30: clean installation and first reboot on a new CE 2.9.x VM.
-2. Make the project CE 2.9.x only: remove the CE 2.8.x target from `build-package.sh`, its tests and `INSTALL.md`.
-3. Fix bridge references (1.6) and run the native checks for 1.2–1.4.
-4. Start stage 2 with baseline measurements.
+1. Fix access after hot-adding a NIC (stage 1) and verify it on CE 2.9.2.
+2. Verify an image end to end with `0.4.40`: install, power off, deploy, boot; check certificate and SSH host keys.
+3. Make the project CE 2.9.x only: remove the CE 2.8.x target from `build-package.sh`, its tests and `INSTALL.md`.
+4. Fix bridge references (1.6), run the native checks for 1.2–1.4 and for disabling SSH.
+5. Start stage 2 with baseline measurements.
 
 ## 10. Verification log
 

@@ -6,7 +6,7 @@ Native FreeBSD `pkg(8)` package and local `pkg repo` for OpenNebula contextualiz
 
 | pfSense | ABI | Build directory | Status |
 | --- | --- | --- | --- |
-| CE 2.9.x | `FreeBSD:16:amd64` | `dist/pfsense-2.9-freebsd16/` | 0.4.33–0.4.37 checked on CE 2.9.2 (clean installation, upgrade, NIC changes, reboot) |
+| CE 2.9.x | `FreeBSD:16:amd64` | `dist/pfsense-2.9-freebsd16/` | Checked on CE 2.9.2: NIC changes and reboot (0.4.33–0.4.37), clean installation (0.4.37, 0.4.39), upgrade (up to 0.4.40) |
 
 CE 2.8.x is not supported. `build-package.sh` can still produce `dist/pfsense-2.8-freebsd15/` (`--target all` is its default), but that package is not published or tested on pfSense.
 
@@ -63,7 +63,7 @@ Requires a real FreeBSD `pkg(8)` binary (`pkg` / `pkg-static` with `create` and 
 Verify before publishing:
 
 ```sh
-(cd dist && sha256sum -c SHA256SUMS)
+(cd dist/pfsense-2.9-freebsd16 && sha256sum -c pfcontext-<VERSION>.pkg.sha256)
 pkg info -F dist/pfsense-2.9-freebsd16/pfcontext-<VERSION>.pkg
 pkg info -l -F dist/pfsense-2.9-freebsd16/pfcontext-<VERSION>.pkg
 ```
@@ -120,10 +120,24 @@ ssh root@host "pkg update -f -r pfcontext-local && pkg install -y pfcontext"
 
 - **Disable local repo:** `rm -f /usr/local/etc/pkg/repos/pfcontext-local.conf`.
 - **Verify after rollback/upgrade:** `pkg info pfcontext && cat /etc/context.d/VERSION`.
-- **Golden image (VM template):** never mass-delete `/var/log/*` or `/cf/conf/backup/*`. Rotate only `context.log` and remove `firstboot` before shutdown:
-  ```sh
-  ssh root@host "newsyslog -F /var/log/context.log && rm -f /etc/context.d/firstboot && shutdown -p now"
-  ```
+### Golden image (VM template)
+
+On the template VM, as `root`, from the console or SSH:
+
+```sh
+pkg delete -y pfcontext     # skip if not installed; an upgrade does not record the certificate
+pkg install -y xmlstarlet
+pkg add https://raw.githubusercontent.com/gohostkz/pfcontext/builds/packages/pfcontext-<VERSION>-freebsd16.pkg
+newsyslog -F /var/log/context.log
+rm -f /etc/context.d/firstboot
+rm -f /etc/ssh/ssh_host_*   # each clone generates its own SSH host keys
+shutdown -p now
+```
+
+- Take the image after the power-off. **Do not boot the template again** before that: the first boot replaces the web GUI certificate, and all clones would share the new one. If it was booted, repeat the steps.
+- Never mass-delete `/var/log/*` or `/cf/conf/backup/*`. Backups made earlier can still contain the old certificate key and password hashes.
+- Check a deployed VM: its web GUI certificate and `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` must differ from the template and from other clones.
+- A real install, power-off and deploy run with `0.4.40` is not verified yet.
 
 ---
 
