@@ -9,7 +9,7 @@ Plan for developing and stabilizing `pfcontext` for pfSense CE 2.9.x (FreeBSD 16
 | Version | `0.4.41`, pre-release, branch `builds` (`main` has `0.4.36`) |
 | Automated tests | `FAIL_ON_SKIP=1 REQUIRE_REAL_XMLSTARLET=1 sh tests/run.sh`: 477 passed, 0 failed, 0 skipped (Linux, mocked FreeBSD tools) |
 | Checked on pfSense CE 2.9.2 | 0.4.33–0.4.37: upgrade, repeated runs, interface write without touching other XML nodes, NIC hot add and removal, filling a freed `optN`, reboot, device renaming at boot, boot after removing a NIC while powered off; 0.4.39: DHCP/DHCPv6 cleanup of a fresh installation, `SSH_ENABLE=YES`; 0.4.40: certificate replacement after a fresh installation, power-off and start, disabling and enabling SSH, NIC hot add as OPT |
-| Not checked on a real system | SSH host key replacement (0.4.41), access through a hot-added NIC, deployment from a saved image with new MACs, DNS change, `TYPE` validation, shared-MAC virtual interfaces, duplicated roles, recovery after an interrupted operation |
+| Not checked on a real system | SSH host key replacement (0.4.41), access through a hot-added NIC, DNS change, `TYPE` validation, shared-MAC virtual interfaces, duplicated roles, recovery after an interrupted operation |
 | Static analysis (0.4.36) | ShellCheck: 29 findings in 17 shell files (see `CODE-9`) |
 
 ## 2. Principles

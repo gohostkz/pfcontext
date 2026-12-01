@@ -33,12 +33,12 @@
 - pfSense CE 2.9.2, across versions 0.4.33–0.4.37: package upgrades, repeated runs without changes, NIC hot add and removal, filling a freed OPT number, reboot, device renaming at boot (including Realtek to VirtIO), boot after removing or replacing a NIC while powered off, and replacing a NIC with one in the LAN subnet without losing LAN access.
 - SSH keys, password change, online ZFS expansion and configuration persistence after a hard reset were last verified separately with 0.4.28.
 - A new CE 2.9.2 VM with 0.4.37: installation from `packages/`, first contextualization and reboot, including GPT repair and disk expansion.
-- Not verified: deployment from a saved image with new MAC addresses, changing DNS on a configured VM, recovery after interrupting a running operation.
+- Not verified: changing DNS on a configured VM, recovery after interrupting a running operation.
 - Covered by automated tests only: `TYPE` validation, shared-MAC virtual interfaces, duplicated roles.
 - pfSense CE 2.8.x is no longer supported; no package is published for it.
 
 ## Known limitations
-- If a VM is deployed from a saved image and gets other MAC addresses, the context may not be applied (reproduced in automated sandbox only).
+- If a VM is deployed from a saved image and gets other MAC addresses, the context is not applied to the interfaces that keep the image MAC addresses, without a warning; the clone then uses the addresses of the image (reproduced on pfSense CE 2.9.2).
 - Two interfaces in overlapping subnets are an invalid design: routing is ambiguous and access can be lost.
 - A NIC added while the VM was off is configured at the end of the boot.
 - A LAN or OPT NIC added to a running VM may stay unreachable until a reboot (reported once, not reproduced). A new OPT interface has no firewall rules, as usual in pfSense.
@@ -48,4 +48,4 @@
 - When upgrading from old experimental builds, one form of the legacy `@reboot` job in `/etc/cron.d/context.pkgsave` is not recognized.
 
 ## Files
-In [`packages/`](packages/): `pfcontext-0.4.40-freebsd16.pkg` (CE 2.9.x), `SHA256SUMS`. Full history: `pfSense/CHANGELOG.md`.
+In [`packages/`](packages/): `pfcontext-0.4.41-freebsd16.pkg` (CE 2.9.x), `SHA256SUMS`. Full history: `pfSense/CHANGELOG.md`.
