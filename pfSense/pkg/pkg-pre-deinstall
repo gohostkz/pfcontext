@@ -244,10 +244,11 @@ if [ "${PKG_UPGRADE:-}" != "true" ]; then
         rm -f "$_dhcp_pending" 2>/dev/null || true
     fi
 
-    _cert_state="${_root}/etc/context.d/webgui.cert.installed"
-    if [ -f "$_cert_state" ] && [ ! -L "$_cert_state" ]; then
-        rm -f "$_cert_state" 2>/dev/null || true
-    fi
+    for _secret_state in "${_root}/etc/context.d/webgui.cert.installed" "${_root}/etc/context.d/sshkeys.installed"; do
+        if [ -f "$_secret_state" ] && [ ! -L "$_secret_state" ]; then
+            rm -f "$_secret_state" 2>/dev/null || true
+        fi
+    done
 
     _pf_pid="${_varrun}/pfctlcontext.pid"
     if [ -f "$_pf_pid" ] && [ ! -L "$_pf_pid" ]; then

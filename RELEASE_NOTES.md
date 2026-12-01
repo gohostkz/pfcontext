@@ -1,4 +1,4 @@
-# pfcontext 0.4.40 (pre-release)
+# pfcontext 0.4.41 (pre-release)
 
 ## Behaviour changes since 0.4.29
 - **Automatic OPT roles are bound to the NIC MAC address.** A new NIC takes the lowest free number, including one freed by a removed NIC, and OPT numbers can differ from earlier versions.
@@ -8,6 +8,7 @@
 - Only `wan`, `lan` and `opt1`–`opt9999` are recognized as `TYPE`; other values log a warning and get a free OPT role.
 
 ## New since 0.4.29
+- SSH host keys present at installation are replaced after the next boot (0.4.41).
 - The web GUI certificate present at installation is replaced after the next boot (0.4.40).
 - `SSH_ENABLE` context variable (0.4.38).
 - A fresh installation once removes the installer default LAN DHCP and DHCPv6 settings, including router advertisements (0.4.38–0.4.39).
@@ -22,11 +23,13 @@
 - An existing role such as `opt08` no longer breaks OPT numbering; the early error log shows the real version (0.4.33).
 
 ## Verification
+- Automated tests on 0.4.41: 477 passed, 0 failed, 0 skipped. The SSH host key replacement is not verified on pfSense.
+- pfSense CE 2.9.2 with 0.4.40, clone of an image with new MAC addresses: the certificate was replaced; the SSH host keys came from the image; the context was not applied to the interfaces that kept the image MAC addresses.
 - Automated tests on 0.4.40: 475 passed, 0 failed, 0 skipped.
 - pfSense CE 2.9.2 with 0.4.40: upgrade (no certificate recorded, as expected). With an installation record created by hand, the certificate was kept while the current boot marker existed and replaced after it was removed, as a reboot does: new certificate and key served, old one deleted, web GUI reachable, SSH keys and admin password unchanged.
 - pfSense CE 2.9.2 with 0.4.39: a fresh installation removed the installer default DHCP and DHCPv6 settings once; `SSH_ENABLE=YES` switched SSH on.
 - pfSense CE 2.9.2 with 0.4.40: after a fresh installation, power-off and start the certificate was replaced within a minute of the boot service starting; new certificate served, old one deleted, web GUI reachable, no errors logged.
-- Not verified on pfSense: clones deployed from an image, and switching SSH off with `SSH_ENABLE`.
+- pfSense CE 2.9.2 with 0.4.40: `SSH_ENABLE=NO` and then `YES` switched Secure Shell off and on (confirmed by the log).
 - pfSense CE 2.9.2, across versions 0.4.33–0.4.37: package upgrades, repeated runs without changes, NIC hot add and removal, filling a freed OPT number, reboot, device renaming at boot (including Realtek to VirtIO), boot after removing or replacing a NIC while powered off, and replacing a NIC with one in the LAN subnet without losing LAN access.
 - SSH keys, password change, online ZFS expansion and configuration persistence after a hard reset were last verified separately with 0.4.28.
 - A new CE 2.9.2 VM with 0.4.37: installation from `packages/`, first contextualization and reboot, including GPT repair and disk expansion.
@@ -38,8 +41,8 @@
 - If a VM is deployed from a saved image and gets other MAC addresses, the context may not be applied (reproduced in automated sandbox only).
 - Two interfaces in overlapping subnets are an invalid design: routing is ambiguous and access can be lost.
 - A NIC added while the VM was off is configured at the end of the boot.
-- A LAN or OPT NIC added to a running VM may stay unreachable until a reboot.
-- Before taking a VM image: install the package and power off without a reboot, otherwise clones share the renewed certificate. An upgrade does not record the certificate. SSH host keys of an image taken after SSH was enabled stay shared.
+- A LAN or OPT NIC added to a running VM may stay unreachable until a reboot (reported once, not reproduced). A new OPT interface has no firewall rules, as usual in pfSense.
+- Before taking a VM image: install the package and power off without a reboot, otherwise clones share the renewed certificate and SSH host keys. An upgrade records neither.
 - The console assignment prompt can still appear if WAN or LAN lost its NIC, the context cannot be read, a removed NIC's assignment has a custom description, or a VLAN, QinQ, LAGG or PPP entry uses an affected device.
 - It is not tested whether `/etc/rc.custom_boot_early` survives a pfSense upgrade.
 - When upgrading from old experimental builds, one form of the legacy `@reboot` job in `/etc/cron.d/context.pkgsave` is not recognized.

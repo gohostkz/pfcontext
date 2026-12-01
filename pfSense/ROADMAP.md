@@ -6,10 +6,10 @@ Plan for developing and stabilizing `pfcontext` for pfSense CE 2.9.x (FreeBSD 16
 
 | Item | State |
 | --- | --- |
-| Version | `0.4.40`, pre-release, branch `builds` (`main` has `0.4.36`) |
-| Automated tests | `FAIL_ON_SKIP=1 REQUIRE_REAL_XMLSTARLET=1 sh tests/run.sh`: 475 passed, 0 failed, 0 skipped (Linux, mocked FreeBSD tools) |
-| Checked on pfSense CE 2.9.2 | 0.4.33–0.4.37: upgrade, repeated runs, interface write without touching other XML nodes, NIC hot add and removal, filling a freed `optN`, reboot, device renaming at boot, boot after removing a NIC while powered off; 0.4.39: DHCP/DHCPv6 cleanup of a fresh installation, `SSH_ENABLE=YES`; 0.4.40: certificate replacement after a fresh installation, power-off and start |
-| Not checked on a real system | clones from an image with 0.4.40, disabling SSH, deployment from a saved image with new MACs, DNS change, `TYPE` validation, shared-MAC virtual interfaces, duplicated roles, recovery after an interrupted operation |
+| Version | `0.4.41`, pre-release, branch `builds` (`main` has `0.4.36`) |
+| Automated tests | `FAIL_ON_SKIP=1 REQUIRE_REAL_XMLSTARLET=1 sh tests/run.sh`: 477 passed, 0 failed, 0 skipped (Linux, mocked FreeBSD tools) |
+| Checked on pfSense CE 2.9.2 | 0.4.33–0.4.37: upgrade, repeated runs, interface write without touching other XML nodes, NIC hot add and removal, filling a freed `optN`, reboot, device renaming at boot, boot after removing a NIC while powered off; 0.4.39: DHCP/DHCPv6 cleanup of a fresh installation, `SSH_ENABLE=YES`; 0.4.40: certificate replacement after a fresh installation, power-off and start, disabling and enabling SSH, NIC hot add as OPT |
+| Not checked on a real system | SSH host key replacement (0.4.41), access through a hot-added NIC, deployment from a saved image with new MACs, DNS change, `TYPE` validation, shared-MAC virtual interfaces, duplicated roles, recovery after an interrupted operation |
 | Static analysis (0.4.36) | ShellCheck: 29 findings in 17 shell files (see `CODE-9`) |
 
 ## 2. Principles
@@ -60,16 +60,16 @@ Plan for developing and stabilizing `pfcontext` for pfSense CE 2.9.x (FreeBSD 16
 - [ ] **1.6 follow-up verification:** persistence of the hook file across a pfSense upgrade.
 - [ ] **Overlapping subnets (`0.4.37` passed on CE 2.9.2; first boot open):** on CE 2.9.2, replacing a NIC with one in the LAN subnet moved the connected route to the new OPT interface and cut LAN access while `pf` was enabled. Likely cause: an event run reconfigured NICs while `rc.bootup` was still setting them up from the previously read `config.xml`. `0.4.37` queues event runs while `/var/run/booting` exists and warns about overlapping subnets. The same replacement on the stand kept the route on LAN and access working. First reboot after a clean installation with unchanged addresses also passed. Two interfaces in one subnet remain an invalid design.
 - [ ] **1.6 known limits (decide whether to keep):** the prompt can still appear if WAN or LAN lost its NIC, the context is unreadable, a removed NIC's role was renamed, or a VLAN, QinQ, LAGG or PPP entry uses an affected device. Firewall rules and other references to a removed `optN` stay and apply to the NIC that takes the number later.
-- [ ] **MAC matching (reproduced in a sandbox, not on a VM; native test postponed on 2026-11-30):** `ContextOnly` matches on the current `ether` address, while pfSense applies the saved `spoofmac` at boot. If a VM is deployed from a saved image and gets other MACs, including new WAN/LAN MACs, the context is not applied and the run ends with exit code 0 without a warning. The early script already prefers `hwaddr`. Since `0.4.37` event runs no longer happen before pfSense sets up the interfaces, which may make this more likely. Earlier native tests replaced only OPT NICs.
+- [ ] **MAC matching (reproduced on CE 2.9.2 with 0.4.40 on 2026-12-01):** `ContextOnly` matches on the current `ether` address, while pfSense applies the saved `spoofmac` at boot. A clone with new MACs kept the image MACs and addresses on WAN and LAN, the context was not applied to them and the run ended with exit code 0 without a warning; a NIC added in addition was configured. Planned: replace an inherited `spoofmac` early at boot, also match by `hwaddr`, warn when nothing matches. The early script already prefers `hwaddr`.
 - [ ] **Virtual interface list (to verify):** `pfctx_net_is_virtual_iface` does not include `pppoe`, `ppp`, `l2tp`, `pptp`, `vxlan`, `epair` or `*_wlan`.
 - [ ] **CODE-8:** `pkg-post-install` recognizes one legacy `@reboot` form; another one is reported but no sample is available. Not blocking: builds 0.4.02–0.4.26 have no customer installations.
 - [ ] **CODE-9:** triage 29 ShellCheck findings (`SC2317` 9, `SC2016` 8, `SC2329` 5, `SC2015` 3, `SC2012`, `SC2086`, `SC2129`, `SC2154` 1 each) and justify every suppression. `SC2154` on `_cc_src_hash` in `ContextOnly` is expected: `sync-conf.sh` sets it.
 - [ ] Native checks for 1.2, 1.3 and 1.4.
 
-- [ ] **`SSH_ENABLE` (native check):** the DHCP/DHCPv6 cleanup (0.4.39, fresh installation) and enabling SSH passed on CE 2.9.2; disabling SSH is not checked.
+- [x] **`SSH_ENABLE` (native check):** the DHCP/DHCPv6 cleanup (0.4.39, fresh installation), enabling SSH (0.4.39) and disabling and enabling it (0.4.40, by the log) passed on CE 2.9.2.
 
-- [ ] **Access after hot-adding a NIC:** `restartallwan` restarts only gateway interfaces and pfcontext does not reload the firewall, so a hot-added LAN or OPT interface stays blocked until reboot (reported on a new CE 2.9.2 VM, cause read from its scripts, not reproduced).
-- [ ] **Images (`0.4.40`, native check):** on CE 2.9.2 replacement passed after a real fresh installation, power-off and start; deploy two clones from one image and compare certificates and SSH host keys. SSH host keys of an image taken after SSH was enabled stay shared.
+- [x] **Access after hot-adding a NIC (accepted as done on 2026-12-01, no code change):** on CE 2.9.2 with 0.4.40 a hot-added NIC became OPT1 and LAN access was kept. Access through the new NIC was not confirmed: it shared the LAN subnet and had no firewall rules. Reopen if a LAN NIC in its own subnet stays blocked until reboot (earlier report: `restartallwan` restarts only gateway interfaces).
+- [ ] **Images (`0.4.41`, native check):** the certificate replacement passed on CE 2.9.2, including a clone; verify the SSH host key replacement and compare two clones of one image.
 
 ## 5. Stage 2: optimization and test maintenance
 
@@ -195,11 +195,11 @@ D5 is resolved (2026-11-29): an invalid `TYPE` logs a warning and gets a free OP
 
 ## 9. Next steps
 
-1. Fix access after hot-adding a NIC (stage 1) and verify it on CE 2.9.2.
-2. Verify an image with `0.4.40`: deploy clones and compare certificates and SSH host keys.
-3. Make the project CE 2.9.x only: remove the CE 2.8.x target from `build-package.sh`, its tests and `INSTALL.md`.
-4. Fix bridge references (1.6), run the native checks for 1.2–1.4 and for disabling SSH.
-5. Start stage 2 with baseline measurements.
+1. Verify an image with `0.4.41`: deploy clones and compare certificates and SSH host keys.
+   Then fix MAC matching for clones (reproduced on CE 2.9.2).
+2. Make the project CE 2.9.x only: remove the CE 2.8.x target from `build-package.sh`, its tests and `INSTALL.md`.
+3. Fix bridge references (1.6) and run the native checks for 1.2–1.4.
+4. Start stage 2 with baseline measurements.
 
 ## 10. Verification log
 
@@ -217,3 +217,6 @@ D5 is resolved (2026-11-29): an invalid `TYPE` logs a warning and gets a free OP
 | 2026-12-01 | 0.4.39 | CE 2.9.2: fresh installation removed the default DHCP and DHCPv6 settings; `SSH_ENABLE=YES` enabled SSH. An image redeploy got new SSH host keys (taken before SSH was enabled) but kept the web GUI certificate and key |
 | 2026-12-01 | 0.4.40 | 475 passed. CE 2.9.2: upgrade recorded nothing; with a simulated installation record the certificate was held until the boot marker was removed, then replaced |
 | 2026-12-01 | 0.4.40 | CE 2.9.2: fresh installation, power-off, start: certificate replaced 23 s after boot, served by the web GUI, old one deleted, no errors; SSH host keys unchanged |
+| 2026-12-01 | 0.4.40 | CE 2.9.2: `SSH_ENABLE` `NO` then `YES` switched SSH (log); a hot-added NIC in the LAN subnet became OPT1, the LAN route and access were kept; access through it not confirmed, accepted as done |
+| 2026-12-01 | 0.4.40 | CE 2.9.2, clone of an image with new MACs: certificate replaced after boot; SSH host keys came from the image; context not applied to WAN and LAN (inherited `spoofmac`) |
+| 2026-12-01 | 0.4.41 | 477 passed (automated only) |

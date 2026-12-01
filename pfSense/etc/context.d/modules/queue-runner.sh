@@ -15,7 +15,8 @@
 #   PFCTX_CONTEXT_BIN (default /etc/context.d/ContextOnly),
 #   PFCTX_MODULES_DIR, PFCTX_LOG, PFCTX_NOW_EPOCH, PFCTX_VERSION,
 #   PFCTX_PKG_BUSY_FILE, PFCTX_DEVD_RELOAD_FILE (default /var/run/pfcontext.devd.reload),
-#   PFCTX_DHCP_PENDING, PFCTX_DHCP_DONE, PFCTX_CERT_STATE, PFCTX_CERT_HOLD, PFCTX_BOOTING_FILE.
+#   PFCTX_DHCP_PENDING, PFCTX_DHCP_DONE, PFCTX_CERT_STATE, PFCTX_CERT_HOLD, PFCTX_BOOTING_FILE,
+#   PFCTX_SSHKEY_STATE, PFCTX_SSH_DIR, PFCTX_BOOT_EPOCH.
 # Outputs / Exit codes:
 #   0   - queues empty / only permanent failures or future retries / locks busy /
 #         or handlers completed (including rc=75 on concurrent race)
@@ -322,6 +323,102 @@ _qr_gui_cert() {
 }
 
 _qr_gui_cert || _qr_devd_rc=1
+
+# Args: file. Output: its SHA-256 in hex, empty on failure.
+_qr_file_sha256() {
+    if command -v sha256 >/dev/null 2>&1; then
+        sha256 -q < "$1" 2>/dev/null
+    else
+        sha256sum < "$1" 2>/dev/null | awk '{print $1}'
+    fi
+}
+
+# Args: file. Output: modification time in epoch seconds (GNU stat, then FreeBSD stat).
+_qr_file_mtime() {
+    stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null
+}
+
+# Replace the SSH host keys that came with the installation, once, on a later boot (same
+# hold marker as the web GUI certificate). A key is replaced if its public part equals the
+# one remembered at installation, or if no key of that type existed then and it predates
+# the current boot (created afterwards on the image). Other keys are kept. All new keys
+# are generated before any old one is overwritten. Args: none. Returns: 0, or 1 on failure.
+_qr_ssh_keys() {
+    _qsk_state="${PFCTX_SSHKEY_STATE:-/etc/context.d/sshkeys.installed}"
+    [ -f "$_qsk_state" ] && [ ! -L "$_qsk_state" ] || return 0
+    [ ! -e "${PFCTX_CERT_HOLD:-/var/run/pfcontext.cert.hold}" ] || return 0
+    [ ! -e "${PFCTX_BOOTING_FILE:-/var/run/booting}" ] || return 0
+    _qsk_dir="${PFCTX_SSH_DIR:-/etc/ssh}"
+    _qsk_boot="${PFCTX_BOOT_EPOCH:-$(sysctl -n kern.boottime 2>/dev/null | sed -n 's/^{ sec = \([0-9][0-9]*\),.*/\1/p')}"
+    case "$_qsk_boot" in
+        ''|*[!0-9]*)
+            pfctx_log "ERROR" "queue-runner.sh" "ERROR" 1 "SSH host keys: boot time is unknown; it will be retried"
+            return 1 ;;
+    esac
+    _qsk_lrc=0
+    pfctx_flock_acquire "$PFCTX_RUN_LOCK" 0 9 _qr_rl 0644 || _qsk_lrc=$?
+    [ "$_qsk_lrc" -eq 0 ] || return 0
+    # Leftovers of an interrupted run hold private keys.
+    for _qsk_old in "$_qsk_dir"/.pfctx.*; do
+        [ -d "$_qsk_old" ] && [ ! -L "$_qsk_old" ] || continue
+        rm -f "$_qsk_old"/ssh_host_* 2>/dev/null
+        rmdir "$_qsk_old" 2>/dev/null
+    done
+    _qsk_list=""
+    for _qsk_t in rsa ecdsa ed25519; do
+        _qsk_key="${_qsk_dir}/ssh_host_${_qsk_t}_key"
+        [ -f "$_qsk_key" ] && [ ! -L "$_qsk_key" ] && [ -f "$_qsk_key.pub" ] && [ ! -L "$_qsk_key.pub" ] || continue
+        _qsk_rec=$(awk -v t="$_qsk_t" '$1 == t {print $2; exit}' "$_qsk_state" 2>/dev/null)
+        if [ -n "$_qsk_rec" ]; then
+            [ "$(_qr_file_sha256 "$_qsk_key.pub")" = "$_qsk_rec" ] || continue
+        else
+            _qsk_mt=$(_qr_file_mtime "$_qsk_key.pub")
+            case "$_qsk_mt" in ''|*[!0-9]*) continue ;; esac
+            [ "$_qsk_mt" -lt "$_qsk_boot" ] || continue
+        fi
+        _qsk_list="${_qsk_list}${_qsk_list:+ }${_qsk_t}"
+    done
+    _qsk_rc=0
+    _qsk_tmp=""
+    if [ -n "$_qsk_list" ]; then
+        _qsk_tmp=$(mktemp -d "${_qsk_dir}/.pfctx.XXXXXX" 2>/dev/null) || _qsk_rc=1
+        for _qsk_t in $_qsk_list; do
+            [ "$_qsk_rc" -eq 0 ] || break
+            _qsk_bits=""
+            [ "$_qsk_t" != "rsa" ] || _qsk_bits="-b 4096"
+            # shellcheck disable=SC2086
+            ssh-keygen -q -t "$_qsk_t" $_qsk_bits -N '' -f "${_qsk_tmp}/ssh_host_${_qsk_t}_key" </dev/null >/dev/null 2>&1 9>&- || _qsk_rc=$?
+        done
+        # The public part is moved last: until then a retry still recognizes the old key.
+        for _qsk_t in $_qsk_list; do
+            [ "$_qsk_rc" -eq 0 ] || break
+            _qsk_f="ssh_host_${_qsk_t}_key"
+            mv -f "${_qsk_tmp}/${_qsk_f}" "${_qsk_dir}/${_qsk_f}" \
+                && mv -f "${_qsk_tmp}/${_qsk_f}.pub" "${_qsk_dir}/${_qsk_f}.pub" || _qsk_rc=1
+        done
+        if [ -n "$_qsk_tmp" ]; then
+            rm -f "$_qsk_tmp"/ssh_host_* 2>/dev/null
+            rmdir "$_qsk_tmp" 2>/dev/null
+        fi
+    fi
+    if [ "$_qsk_rc" -eq 0 ] && rm -f "$_qsk_state"; then
+        if [ -n "$_qsk_list" ]; then
+            pfctx_log "INFO" "queue-runner.sh" "CHANGED" 0 "SSH host keys: replaced those present at installation ($_qsk_list)"
+            # pfSense restarts the listener with the new keys; it does nothing if SSH is off.
+            pfSctl -c 'service reload sshd' >/dev/null 2>&1 9>&- \
+                || pfctx_log "WARN" "queue-runner.sh" "PARTIAL" 1 "SSH host keys replaced, but Secure Shell was not restarted; restart it or reboot"
+        else
+            pfctx_log "INFO" "queue-runner.sh" "UNCHANGED" 0 "SSH host keys: none to replace; kept"
+        fi
+        pfctx_flock_release 9 _qr_rl
+        return 0
+    fi
+    pfctx_log "ERROR" "queue-runner.sh" "ERROR" "$_qsk_rc" "SSH host key replacement failed; it will be retried"
+    pfctx_flock_release 9 _qr_rl
+    return 1
+}
+
+_qr_ssh_keys || _qr_devd_rc=1
 
 if [ -L "$PFCTX_EVENT_DIR" ]; then
     pfctx_log "ERROR" "queue-runner.sh" "ERROR" 1 "Refusing symlink event queue dir $PFCTX_EVENT_DIR"

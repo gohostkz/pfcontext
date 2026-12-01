@@ -2,6 +2,10 @@
 
 Short history of pfcontext. Versions 0.4.02–0.4.26 were experimental development builds without customer installations; upgrade compatibility is guaranteed only starting from the first published stable release. "Not tested" means no run on a real pfSense system.
 
+## [0.4.41] - 2026-12-01
+- A fresh installation also remembers the SSH host keys and replaces them once after the next boot, together with the web GUI certificate. Keys created on the image after the installation are replaced too; keys changed after it are kept.
+- 477 automated test cases passed in a full run. Not tested on pfSense.
+
 ## [0.4.40] - 2026-12-01
 - A fresh installation remembers the web GUI certificate and replaces it once after the next boot, so VMs deployed from one image get their own certificate and key. Only a pfSense `GUI default` certificate is replaced.
 - The package now contains 21 files.

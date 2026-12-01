@@ -2376,6 +2376,64 @@ t46() {
 
 
 
+# ---------------------------------------------------------------- 47
+# SSH host keys present at installation (or created on the image afterwards) are replaced
+# once, on a later boot; other keys are kept and a failed generation changes nothing.
+t47_run() {
+    PFCTX_SSHKEY_STATE="$d/sshkeys.installed" PFCTX_SSH_DIR="$d/ssh" PFCTX_BOOT_EPOCH="$t47_boot" \
+        PFCTX_CERT_STATE="$d/no.cert" PFCTX_CERT_HOLD="$d/cert.hold" PFCTX_BOOTING_FILE="$d/booting" \
+        PFCTX_DHCP_PENDING="$d/no.dhcp" PFCTX_DEVD_RELOAD_FILE="$d/devd.reload" PFCTX_RESIZE_LOCK="$d/resize.lock" \
+        sh "$d/modules/queue-runner.sh"
+}
+t47_key() { printf 'old-priv-%s\n' "$1" > "$d/ssh/ssh_host_$1_key"; printf 'old-pub-%s\n' "$1" > "$d/ssh/ssh_host_$1_key.pub"; touch -d '2020-01-01' "$d/ssh/ssh_host_$1_key.pub"; }
+t47_old() { grep -q "^old-priv-$1\$" "$d/ssh/ssh_host_$1_key" && grep -q "^old-pub-$1\$" "$d/ssh/ssh_host_$1_key.pub"; }
+t47_new() { grep -q "^new-priv-$1\$" "$d/ssh/ssh_host_$1_key" && grep -q "^new-pub-$1\$" "$d/ssh/ssh_host_$1_key.pub"; }
+t47_rec() { printf '%s %s\n' "$1" "$(sha256sum < "$d/ssh/ssh_host_$1_key.pub" | awk '{print $1}')" >> "$d/sshkeys.installed"; }
+t47() {
+    setup_sandbox t47
+    pfsense_stubs
+    unset MOCK_KEYGEN_FAIL
+    mkdir -p "$d/ssh"
+    cat > "$d/bin/ssh-keygen" <<'EOS'
+#!/bin/sh
+type=""; out=""
+while [ $# -gt 0 ]; do
+    case "$1" in -t) type=$2; shift ;; -f) out=$2; shift ;; esac
+    shift
+done
+[ "${MOCK_KEYGEN_FAIL:-}" != "$type" ] || exit 1
+printf 'new-priv-%s\n' "$type" > "$out"; printf 'new-pub-%s\n' "$type" > "$out.pub"
+EOS
+    printf '#!/bin/sh\necho "pfSctl $*" >> "%s"\n' "$PHP_CALLS" > "$d/bin/pfSctl"
+    chmod +x "$d/bin/ssh-keygen" "$d/bin/pfSctl"
+    sed -i "s|^PATH=.*|PATH=$d/bin:$MOCK_BIN:/usr/bin:/bin|" "$d/modules/queue-runner.sh"
+    t47_boot=$(($(date +%s) - 60))
+    t47_key rsa; t47_key ed25519; : > "$d/sshkeys.installed"; t47_rec rsa; t47_rec ed25519; : > "$PHP_CALLS"
+    # Same boot as the installation, or still booting: nothing happens.
+    : > "$d/cert.hold"; t47_run && t47_old rsa && [ -f "$d/sshkeys.installed" ] || return 1
+    rm -f "$d/cert.hold"; : > "$d/booting"; t47_run && t47_old rsa || return 1
+    rm -f "$d/booting"
+    # One failed generation leaves every old key and the request.
+    export MOCK_KEYGEN_FAIL=ed25519; t47_run
+    t47_old rsa && t47_old ed25519 && [ -f "$d/sshkeys.installed" ] && [ ! -s "$PHP_CALLS" ] || return 1
+    unset MOCK_KEYGEN_FAIL
+    [ -z "$(find "$d/ssh" -name '.pfctx.*')" ] || return 1
+    # Next boot: both replaced once, no leftovers, Secure Shell reloaded.
+    mkdir "$d/ssh/.pfctx.stale"; : > "$d/ssh/.pfctx.stale/ssh_host_rsa_key"
+    t47_run && t47_new rsa && t47_new ed25519 && [ ! -e "$d/sshkeys.installed" ] \
+        && [ -z "$(find "$d/ssh" -name '.pfctx.*')" ] \
+        && grep -q '^pfSctl -c service reload sshd' "$PHP_CALLS" || return 1
+    : > "$PHP_CALLS"; t47_run && [ ! -s "$PHP_CALLS" ] || return 1
+    # A key changed after installation is kept.
+    t47_key rsa; : > "$d/sshkeys.installed"; t47_rec rsa; printf 'old-pub-rsa\nimported\n' > "$d/ssh/ssh_host_rsa_key.pub"
+    rm -f "$d/ssh/ssh_host_ed25519_key" "$d/ssh/ssh_host_ed25519_key.pub"
+    t47_run && grep -q '^old-priv-rsa$' "$d/ssh/ssh_host_rsa_key" && [ ! -e "$d/sshkeys.installed" ] && [ ! -s "$PHP_CALLS" ] || return 1
+    # No keys at installation: one created on the image is replaced, one of this boot is kept.
+    t47_key rsa; t47_key ed25519; touch "$d/ssh/ssh_host_ed25519_key.pub"; : > "$d/sshkeys.installed"
+    t47_run && t47_new rsa && t47_old ed25519 && [ ! -e "$d/sshkeys.installed" ]
+}
+
+
 run_case 1  "Полная идемпотентность повторного неизменённого контекста" t01
 run_case 2  "Идемпотентность с WebGUI-форматированием и дополнительными тегами XML" t02
 run_case 3  "Неизменный контекст при наличии net.pid без пересборки и рестарта" t03
@@ -2422,6 +2480,7 @@ run_case 43 "Пересекающиеся подсети интерфейсов 
 run_case 44 "SSH_ENABLE включает и выключает SSH штатными средствами pfSense" t44
 run_case 45 "Одноразовое отключение стандартного DHCP LAN после установки" t45
 run_case 46 "Сертификат веб-интерфейса, запомненный при установке, заменяется один раз при следующей загрузке" t46
+run_case 47 "SSH-ключи хоста, имевшиеся при установке, заменяются один раз при следующей загрузке" t47
 
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]

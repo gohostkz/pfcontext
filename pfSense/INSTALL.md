@@ -30,6 +30,7 @@ flowchart LR
 | Early boot hook | `install`/`upgrade` adds one marked line to `/etc/rc.custom_boot_early` that runs `iface-remap.sh` before pfSense reads `config.xml` (it corrects device names and removes assignments of NICs removed while the VM was off, see [README](../README.md)); existing content is kept, and `pkg delete` removes only that line. A disabled, non-`/bin/sh` or symlinked file is left unchanged with a warning. Persistence across pfSense upgrades is not tested. |
 | One-time DHCP cleanup | A fresh installation (not an upgrade) requests it once; within a minute after boot `queue-runner.sh` removes the LAN DHCP server if its pool is the installer default `192.168.1.100`–`192.168.1.199`, and the DHCPv6 server with its router advertisements if the pool is `::1000`–`::2000` in `assist` mode. Marker `/etc/context.d/dhcp.cleanup.done` prevents repeats, also after reinstall. |
 | Web GUI certificate | A fresh installation remembers the current certificate. After the next boot, if it is still in use and is a pfSense `GUI default` certificate, it is replaced by a new one, the old one is deleted when unused and the web GUI restarts. Prepare an image by installing the package and powering off **without rebooting**; a reboot before the snapshot renews the certificate on the image itself, and all clones then share it. |
+| SSH host keys | Remembered by a fresh installation and replaced in the same run after the next boot: keys unchanged since the installation, and keys of a type that did not exist then but was created before that boot. All new keys are generated before an old one is overwritten; Secure Shell is reloaded. Marker `/etc/context.d/sshkeys.installed`. |
 | Safe delete with `PFCTL=NO` | Removes `/var/run/pfctlcontext.pid` **without** calling `pfctl -e`, keeping admin access intact. Check rules before re-enabling `pf` or rebooting. |
 
 ---
@@ -130,39 +131,40 @@ pkg install -y xmlstarlet
 pkg add https://raw.githubusercontent.com/gohostkz/pfcontext/builds/packages/pfcontext-<VERSION>-freebsd16.pkg
 newsyslog -F /var/log/context.log
 rm -f /etc/context.d/firstboot
-rm -f /etc/ssh/ssh_host_*   # each clone generates its own SSH host keys
 shutdown -p now
 ```
 
-- Take the image after the power-off. **Do not boot the template again** before that: the first boot replaces the web GUI certificate, and all clones would share the new one. If it was booted, repeat the steps.
+- Take the image after the power-off. **Do not boot the template again** before that: the first boot replaces the web GUI certificate and the SSH host keys, and all clones would share the new ones. If it was booted, repeat the steps.
 - Never mass-delete `/var/log/*` or `/cf/conf/backup/*`. Backups made earlier can still contain the old certificate key and password hashes.
 - Check a deployed VM: its web GUI certificate and `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` must differ from the template and from other clones.
-- With `0.4.40` on CE 2.9.2, replacement after a fresh installation, power-off and start passed; deploying clones from an image is not verified.
+- On CE 2.9.2 the certificate replacement passed (`0.4.40`); the SSH host key replacement (`0.4.41`) is not verified.
 
-### Keep the current web GUI certificate (one-time)
+### Keep the current certificate and SSH host keys (one-time)
 
-A fresh installation replaces the web GUI certificate after the next boot. To keep it on a particular VM, delete the installation record **before that boot**:
+A fresh installation replaces the web GUI certificate and the SSH host keys after the next boot. To keep them on a particular VM, delete the installation records **before that boot** (delete only one record to keep only that item):
 
 ```sh
 pkg install -y xmlstarlet
 pkg add https://raw.githubusercontent.com/gohostkz/pfcontext/builds/packages/pfcontext-<VERSION>-freebsd16.pkg
-rm /etc/context.d/webgui.cert.installed
-ls /etc/context.d/webgui.cert.installed   # expected: No such file or directory
+rm /etc/context.d/webgui.cert.installed /etc/context.d/sshkeys.installed
+ls /etc/context.d/*.installed   # expected: No such file or directory
 ```
 
-To confirm, run before and after the reboot; the fingerprints must match and `/var/log/context.log` must get no new `Web GUI certificate` line:
+To confirm, run before and after the reboot; the fingerprints must match and `/var/log/context.log` must get no new `Web GUI certificate` or `SSH host keys` line:
 
 ```sh
 openssl x509 -in /var/etc/cert.crt -noout -fingerprint -sha256
+ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
 ```
 
 - Until the reboot nothing is replaced: `/var/run/pfcontext.cert.hold` blocks it and is cleared at boot; leave it in place.
-- The effect lasts until pfcontext is removed and installed again; after a new installation delete the record again.
-- The DHCP cleanup and context settings are not affected, and SSH host keys are never changed by pfcontext.
-- **Do not do this on a template VM:** all clones would share one certificate and private key.
+- The effect lasts until pfcontext is removed and installed again; after a new installation delete the records again.
+- The DHCP cleanup and context settings are not affected.
+- **Do not do this on a template VM:** all clones would share the same private keys.
 - A certificate whose description does not start with `GUI default` is kept without these steps.
 - Already replaced: the previous certificate can be returned from **Diagnostics > Backup & Restore > Config History**. This restores the **whole configuration** of that revision, so review the other changes first. Not verified.
 - Skipping the replacement this way has not been tested on pfSense.
+- Replaced SSH host keys cannot be returned from the configuration history.
 
 ---
 

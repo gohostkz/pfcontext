@@ -1575,6 +1575,22 @@ t29() {
     PKG_ROOTDIR="$_d/root" PKG_UPGRADE="" sh "$SRC_DIR/pkg/pkg-pre-deinstall" >/dev/null 2>&1 && [ ! -e "$_t29_s" ]
 }
 
+# ---------------------------------------------------------------- 30
+# A fresh installation remembers the SSH host keys, also when there are none yet.
+t30() {
+    _d="$TMPDIR_ROOT/t30"
+    mkdir -p "$_d/root/etc/context.d" "$_d/root/etc/ssh" "$_d/root/var/run"
+    _t30_s="$_d/root/etc/context.d/sshkeys.installed"
+    _t30_h="$_d/root/var/run/pfcontext.cert.hold"
+    _t30_post() { PKG_ROOTDIR="$_d/root" PKG_UPGRADE="$1" PFCTX_PKG_NO_SERVICE_RELOAD=1 sh "$SRC_DIR/pkg/pkg-post-install" >/dev/null 2>&1; }
+    _t30_post true && [ ! -e "$_t30_s" ] || return 1
+    _t30_post "" && [ -f "$_t30_s" ] && [ ! -s "$_t30_s" ] && [ -f "$_t30_h" ] || return 1
+    printf 'PUBKEY\n' > "$_d/root/etc/ssh/ssh_host_ed25519_key.pub"
+    _t30_post "" && [ "$(cat "$_t30_s")" = "ed25519 $(printf 'PUBKEY\n' | sha256sum | awk '{print $1}')" ] \
+        && [ "$(cat "$_d/root/etc/ssh/ssh_host_ed25519_key.pub")" = PUBKEY ] || return 1
+    PKG_ROOTDIR="$_d/root" PKG_UPGRADE="" sh "$SRC_DIR/pkg/pkg-pre-deinstall" >/dev/null 2>&1 && [ ! -e "$_t30_s" ]
+}
+
 
 
 
@@ -1607,6 +1623,7 @@ run_case 26 "ND-03: devd после отложенного перезапуск�
 run_case 27 "1.6: загрузочный хук rc.custom_boot_early устанавливается и удаляется без потери пользовательского содержимого" t27
 run_case 28 "Одноразовая очистка DHCP запрашивается только при новой установке" t28
 run_case 29 "Новая установка запоминает сертификат веб-интерфейса" t29
+run_case 30 "Новая установка запоминает SSH-ключи хоста" t30
 
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]
