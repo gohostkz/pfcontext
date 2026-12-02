@@ -533,7 +533,7 @@ EOF
         PFCTX_DNS_PENDING_FILE="$d/var/run/pfcontext.dns.pending" AUTHORIZED_KEYS_FILE="$d/root_ssh/authorized_keys" \
         PFCTX_BOOT_ID="boot-72" PFCTX_RESIZE_BIN="$MODDIR/ResizeZfs" PFCTX_CONTEXT_BIN="$d/ContextOnly" \
         PFCTX_MAX_RETRIES=3 PFCTX_RETRY_BASE_DELAY=60 PFCTX_RETRY_MAX_DELAY=300 \
-        PFCTX_NOW_EPOCH=1000 PFCTX_NO_ENQUEUE_ON_BUSY=0 PFCTX_RESIZE_MAX_RERUNS=3
+        PFCTX_NOW_EPOCH=1000 PFCTX_NO_ENQUEUE_ON_BUSY=0
     unset MOCK_MOUNT_P_FAIL MOCK_GLABEL_FAIL MOCK_RECOVER_FAIL MOCK_RECOVER_NO_EFFECT \
           MOCK_RESIZE_FAIL MOCK_RESIZE_ENOSPC MOCK_RESIZE_NO_EFFECT MOCK_RESIZE_HOOK \
           MOCK_GPART_SHOW_HOOK MOCK_KILL_AFTER_RESIZE MOCK_ZPOOL_FAIL MOCK_ZPOOL_NO_EFFECT \
@@ -850,7 +850,7 @@ t04() {
 }
 
 # ---------------------------------------------------------------- 5
-# Strict idempotency on ZFS: 0 mutating calls, RES:UNCHANGED, rc=0
+# Idempotency on ZFS: only the repeatable zpool online -e runs (no gpart, no queue records), RES:UNCHANGED, rc=0
 t05() {
     setup_sandbox t05
     init_zfs_single vtbd0 pfSense 4 0 0 20000000000 20000000000
@@ -1001,7 +1001,7 @@ t12() {
 }
 
 # ---------------------------------------------------------------- 13
-# SIGTERM / SIGINT while holding PFCTX_RESIZE_LOCK persists resize.ev.*, releases fd 6, recovers via queue-runner
+# SIGTERM while holding PFCTX_RESIZE_LOCK keeps the resize.inflight.* marker, releases fd 6, recovers via queue-runner
 t13() {
     setup_sandbox t13
     init_zfs_single vtbd0 pfSense 4 20971520 0 20000000000 30000000000
@@ -1033,7 +1033,7 @@ EOF
 }
 
 # ---------------------------------------------------------------- 14
-# Concurrent GEOM SIZECHANGE events: #2 returns 75 + enqueues resize.ev.*, #1 coalesces to 40G immediately
+# Concurrent GEOM SIZECHANGE events: #2 returns 75 + enqueues resize.ev.*, queue-runner then grows the pool to 40G
 t14() {
     setup_sandbox t14
     init_zfs_single vtbd0 pfSense 4 20971520 0 20000000000 30000000000
@@ -1065,7 +1065,7 @@ EOF
 }
 
 # ---------------------------------------------------------------- 15
-# Bounded coalescing (PFCTX_RESIZE_MAX_RERUNS=1): leftover resize.ev.* is finished by queue-runner.sh
+# One pass per run: an event that arrives during it stays queued and is finished by queue-runner.sh
 t15() {
     setup_sandbox t15
     init_zfs_single vtbd0 pfSense 4 20971520 0 20000000000 30000000000
@@ -1470,7 +1470,7 @@ t23() {
 }
 
 # ---------------------------------------------------------------- 24
-# D-16 & D-17 RED/GREEN: gpart [MODIFIED] commit, _rz_mark_phase fail-closed on write error,
+# D-16 & D-17 RED/GREEN: refusal to commit a [MODIFIED] GPT, fail-closed handling of marker write errors,
 # gpart resize "unchanged" readback with remaining free space, and growfs -N rc=3 handling.
 t24() {
     # (a) Ambiguous [MODIFIED] state must be left untouched for an operator.
@@ -1747,8 +1747,8 @@ EOF
     [ "$_held" -eq 1 ] && [ "$_holder_alive" -eq 1 ] && [ "$_freed" -eq 1 ] && [ ! -d "$_hdir" ]
 }
 
-# A failed pool expansion after GPT growth must retain both recovery phase and
-# device through retry, and a retry for another device must fail closed.
+# A failed pool expansion after GPT growth is retried from the queue and completes on the repeat;
+# a retry record from an older version (with phase/target) is absorbed by the current root.
 t27() {
     setup_sandbox t27a
     init_zfs_single vtbd0 pfSense 4 20971520 0 20000000000 30000000000
@@ -1796,8 +1796,8 @@ t28() {
     [ "$live_busy" -eq 1 ] && [ "$tz_busy" -eq 1 ] && [ "$reused_busy" -eq 0 ]
 }
 
-# Terminate between claiming two records: the first claimed phase must survive
-# even though the in-memory aggregate has not yet been initialized.
+# Terminate between claiming two records: the marker already carries the highest
+# attempt count of the records being replaced.
 t29() {
     setup_sandbox t29
     init_zfs_single vtbd0 pfSense 4 0 0 20000000000 30000000000
@@ -1841,7 +1841,7 @@ t30() {
     [ "$(state_get POOL_pfSense_SIZE)" = 30000000000 ]
 }
 
-# An unrelated new event cannot acknowledge a retry still waiting for backoff.
+# A new event claims a retry still waiting for backoff too: one pass completes both.
 t31() {
     setup_sandbox t31
     init_zfs_single vtbd0 pfSense 4 0 0 20000000000 30000000000
@@ -1913,7 +1913,7 @@ EOF
         && ! grep -q '^gpart resize\|^gpart commit\|^zpool online' "$d/cmds.log"
 }
 
-# A failed partial expansion cannot be hidden by a later GEOM event.
+# A later GEOM event neither hides nor removes an earlier permanent failure record.
 t35() {
     setup_sandbox t35
     init_zfs_single vtbd0 pfSense 4 0 0 20000000000 30000000000
@@ -1941,12 +1941,11 @@ EOF
         && grep -q '\[RES:CHANGED\]' "$LOG" && [ "$(ev_count -name 'resize.inflight.*')" -ge 1 ]
 }
 
-# A signal in a later pass must not carry the prior successful phase forward.
+# A signal before anything is claimed queues the work as a deferred event; queue-runner completes it.
 t37() {
     setup_sandbox t37
     init_zfs_single vtbd0 pfSense 4 20971520 0 20000000000 30000000000
-    sed "s|^if _rz_claim_work; then|: > '$d/claim.ready'; while [ ! -e '$d/claim.go' ]; do sleep 0.05; done\nif _rz_claim_work; then|" "$MODDIR/ResizeZfs" > "$d/ResizeZfs.signal"
-    cp "$d/ResizeZfs.signal" "$MODDIR/ResizeZfs.signal"
+    sed "s|^if _rz_claim_work; then|: > '$d/claim.ready'; while [ ! -e '$d/claim.go' ]; do sleep 0.05; done\nif _rz_claim_work; then|" "$MODDIR/ResizeZfs" > "$MODDIR/ResizeZfs.signal"
     python3 -c 'import os,signal,sys; signal.signal(signal.SIGTERM, signal.SIG_DFL); os.execvp("sh", ["sh", sys.argv[1]])' "$MODDIR/ResizeZfs.signal" & child=$!
     wait_for_file "$d/claim.ready" || { : > "$d/claim.go"; kill "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; return 1; }
     kill -TERM "$child"; : > "$d/claim.go"; wait "$child" 2>/dev/null || true
@@ -1956,7 +1955,7 @@ t37() {
     [ "$(state_get POOL_pfSense_SIZE)" = 30000000000 ]
 }
 
-# A rescue/NFS root cannot acknowledge another device's interrupted expansion.
+# A rescue/NFS root is skipped without disk commands and clears the queued resize records.
 t38() {
     setup_sandbox t38
     printf 'server:/root / nfs rw 0 0\n' > "$d/mount.lines"
@@ -1964,6 +1963,36 @@ t38() {
     PATH="$BIN:$PATH" sh "$MODDIR/ResizeZfs" || return 1
     [ "$(mutating_calls_count)" -eq 0 ] && grep -q '\[RES:SKIPPED\]' "$LOG" \
         && [ "$(ev_count -name 'resize.*')" -eq 0 ]
+}
+
+# A resumed run whose partition is already grown but whose pool still lags is retried
+# from the queue, on every attempt; a resumed run on a pool that is simply full (trailing
+# its partition by less than a metaslab) ends UNCHANGED.
+t39() {
+    setup_sandbox t39a
+    init_zfs_single vtbd0 pfSense 4 0 0 18000000000 30000000000
+    state_set POOL_pfSense_EXPAND 0
+    printf 'state=INFLIGHT\ntype=devd_geom\npid=99999\nattempts=0\n' > "$PFCTX_EVENT_DIR/resize.inflight.old"
+    export MOCK_ZPOOL_NO_EFFECT=1 PFCTX_RETRY_BASE_DELAY=0
+    rc=0; PATH="$BIN:$PATH" sh "$MODDIR/ResizeZfs" || rc=$?
+    [ "$rc" -ne 0 ] && ! grep -q '\[RES:UNCHANGED\]' "$LOG" \
+        && [ "$(ev_count -name 'resize.retry.*')" -eq 1 ] \
+        && [ "$(ev_count -name 'resize.inflight.*')" -eq 0 ] \
+        && grep -q '^attempts=1$' "$PFCTX_EVENT_DIR"/resize.retry.* || return 1
+    # The lag persists: the retried run is also a resumed one and fails again.
+    rc=0; PATH="$BIN:$PATH" sh "$MODDIR/ResizeZfs" || rc=$?
+    unset MOCK_ZPOOL_NO_EFFECT
+    [ "$rc" -ne 0 ] && ! grep -q '\[RES:UNCHANGED\]' "$LOG" \
+        && [ "$(ev_count -name 'resize.retry.*')" -eq 1 ] \
+        && grep -q '^attempts=2$' "$PFCTX_EVENT_DIR"/resize.retry.* || return 1
+    PATH="$BIN:$PATH" sh "$MODDIR/queue-runner.sh" || return 1
+    [ "$(state_get POOL_pfSense_SIZE)" = 30000000000 ] && [ "$(ev_count -name 'resize.*')" -eq 0 ] || return 1
+
+    setup_sandbox t39b
+    init_zfs_single vtbd0 pfSense 4 0 0 20000000000 20000000000
+    printf 'state=INFLIGHT\ntype=devd_geom\npid=99999\nattempts=0\n' > "$PFCTX_EVENT_DIR/resize.inflight.old"
+    PATH="$BIN:$PATH" sh "$MODDIR/ResizeZfs" || return 1
+    grep -q '\[ResizeZfs\] \[RES:UNCHANGED\] \[RC:0\]' "$LOG" && [ "$(ev_count -name 'resize.*')" -eq 0 ]
 }
 
 run_case() {
@@ -2014,6 +2043,7 @@ run_case 35 "Прежняя запись resize.failed сохраняется и
 run_case 36 "D-15: ошибка ACK inflight не выдаётся за успех" t36
 run_case 37 "SIGTERM до записи отметки ставит работу в очередь без команд над диском" t37
 run_case 38 "Нерасширяемый корень: SKIPPED без команд, прежняя отметка закрывается" t38
+run_case 39 "Возобновлённый прогон: отставание пула -> повтор из очереди, полный пул -> UNCHANGED" t39
 
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]

@@ -667,8 +667,7 @@ _pfctx_event_max_attempts() {
 # Transition a failed run's claimed events (or create a direct failure record) into PERMANENT_FAILED (<ns>failed.*).
 # Retains at most the 5 newest <ns>failed.* diagnostic files and deletes superseded claimed inflight.* files.
 # Args: $1 - dir, $2 - claimed list, $3 - event type, $4 - error reason, $5 - attempts (0/empty computes max+1),
-#       $6 - optional epoch, $7 - optional namespace prefix (e.g. "resize."),
-#       $8 - optional phase, $9 - optional target device.
+#       $6 - optional epoch, $7 - optional namespace prefix (e.g. "resize.").
 # Output: created failed.* path on stdout; sets _pfctx_tr_state="PERMANENT_FAILED" and _pfctx_tr_file. Returns: 0 on success, 1 on error.
 pfctx_event_transition_permanent() {
     _ptp_dir="$1"
@@ -678,8 +677,6 @@ pfctx_event_transition_permanent() {
     _ptp_att="${5:-}"
     _ptp_now="${6:-}"
     _ptp_ns="${7:-}"
-    _ptp_phase="${8:-}"
-    _ptp_target="${9:-}"
     _ptp_apply_run=""
     if [ -z "$_ptp_ns" ] && [ -n "${PFCTX_APPLY_PENDING_FILE:-}" ]; then
         _ptp_apply_run=$(pfctx_event_read_field "$PFCTX_APPLY_PENDING_FILE" run_id)
@@ -689,8 +686,8 @@ pfctx_event_transition_permanent() {
         ''|0|*[!0-9]*) _ptp_att=$(($(_pfctx_event_max_attempts "$_ptp_claimed") + 1)) ;;
     esac
 
-    _ptp_body=$(printf 'state=PERMANENT_FAILED\ntype=%s\npid=%s\nattempts=%s\nfailed_at=%s\nerror_class=PERMANENT\nerror_reason=%s\nrun_id=%s\nphase=%s\ntarget=%s\napply_run_id=%s' \
-        "$_ptp_type" "$$" "$_ptp_att" "$_ptp_now" "$_ptp_reason" "${PFCTX_RUN_ID:-$$}" "$_ptp_phase" "$_ptp_target" "$_ptp_apply_run")
+    _ptp_body=$(printf 'state=PERMANENT_FAILED\ntype=%s\npid=%s\nattempts=%s\nfailed_at=%s\nerror_class=PERMANENT\nerror_reason=%s\nrun_id=%s\napply_run_id=%s' \
+        "$_ptp_type" "$$" "$_ptp_att" "$_ptp_now" "$_ptp_reason" "${PFCTX_RUN_ID:-$$}" "$_ptp_apply_run")
     _ptp_dst=""
     _ptp_dst=$(_pfctx_event_unique_write "$_ptp_dir" "${_ptp_ns}failed" "$_ptp_body") || return 1
 
@@ -722,7 +719,7 @@ pfctx_event_transition_permanent() {
 # Args:
 #   $1 - event dir, $2 - claimed list, $3 - event type, $4 - error reason,
 #   $5 - max_retries, $6 - base_delay (sec), $7 - max_delay (sec), $8 - optional epoch,
-#   $9 - optional namespace prefix, $10 - optional phase, $11 - optional target.
+#   $9 - optional namespace prefix.
 # Output: created retry.* or failed.* path on stdout; sets _pfctx_tr_state and _pfctx_tr_file. Returns: 0 on success, 1 on error.
 pfctx_event_transition_retry() {
     _ptr_dir="$1"
@@ -734,8 +731,6 @@ pfctx_event_transition_retry() {
     _ptr_cap="${7:-300}"
     _ptr_now="${8:-}"
     _ptr_ns="${9:-}"
-    _ptr_phase="${10:-}"
-    _ptr_target="${11:-}"
     _ptr_apply_run=""
     if [ -z "$_ptr_ns" ] && [ -n "${PFCTX_APPLY_PENDING_FILE:-}" ]; then
         _ptr_apply_run=$(pfctx_event_read_field "$PFCTX_APPLY_PENDING_FILE" run_id)
@@ -751,7 +746,7 @@ pfctx_event_transition_retry() {
     _ptr_new_att=$((_ptr_max_att + 1))
 
     if [ "$_ptr_new_att" -ge "$_ptr_max_ret" ]; then
-        pfctx_event_transition_permanent "$_ptr_dir" "$_ptr_claimed" "$_ptr_type" "max_retries_exceeded:${_ptr_reason}" "$_ptr_new_att" "$_ptr_now" "$_ptr_ns" "$_ptr_phase" "$_ptr_target"
+        pfctx_event_transition_permanent "$_ptr_dir" "$_ptr_claimed" "$_ptr_type" "max_retries_exceeded:${_ptr_reason}" "$_ptr_new_att" "$_ptr_now" "$_ptr_ns"
         return $?
     fi
 
@@ -759,8 +754,8 @@ pfctx_event_transition_retry() {
     [ "$_ptr_delay" -gt "$_ptr_cap" ] && _ptr_delay="$_ptr_cap"
     _ptr_next=$((_ptr_now + _ptr_delay))
 
-    _ptr_body=$(printf 'state=RETRY_PENDING\ntype=%s\npid=%s\nattempts=%s\nnext_retry_at=%s\nlast_error_class=TRANSIENT\nlast_error_reason=%s\nupdated_at=%s\nrun_id=%s\nphase=%s\ntarget=%s\napply_run_id=%s' \
-        "$_ptr_type" "$$" "$_ptr_new_att" "$_ptr_next" "$_ptr_reason" "$_ptr_now" "${PFCTX_RUN_ID:-$$}" "$_ptr_phase" "$_ptr_target" "$_ptr_apply_run")
+    _ptr_body=$(printf 'state=RETRY_PENDING\ntype=%s\npid=%s\nattempts=%s\nnext_retry_at=%s\nlast_error_class=TRANSIENT\nlast_error_reason=%s\nupdated_at=%s\nrun_id=%s\napply_run_id=%s' \
+        "$_ptr_type" "$$" "$_ptr_new_att" "$_ptr_next" "$_ptr_reason" "$_ptr_now" "${PFCTX_RUN_ID:-$$}" "$_ptr_apply_run")
     _ptr_dst=""
     _ptr_dst=$(_pfctx_event_unique_write "$_ptr_dir" "${_ptr_ns}retry" "$_ptr_body") || return 1
 

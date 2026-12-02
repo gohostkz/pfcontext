@@ -79,7 +79,7 @@ pkg info -l -F dist/pfsense-2.9-freebsd16/pfcontext-<VERSION>.pkg
 | --- | --- |
 | Install (local repo) | `pkg update -f -r pfcontext-local && pkg install -y pfcontext` |
 | Install (direct `.pkg`, `xmlstarlet` present) | `pkg add /root/pfcontext-repo/pfcontext-<VERSION>.pkg` |
-| Upgrade (e.g. `0.4.29` → `0.4.43`) | `pkg update -f -r pfcontext-local && pkg upgrade -y pfcontext` |
+| Upgrade (e.g. `0.4.29` → `0.4.44`) | `pkg update -f -r pfcontext-local && pkg upgrade -y pfcontext` |
 | Reinstall (restore 21 files) | `pkg install -f -y pfcontext` |
 | Remove | `pkg delete -y pfcontext` |
 | Rollback (archive, same ABI) | `pkg add -f /path/to/pfcontext-<OLD_VERSION>.pkg` |

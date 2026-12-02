@@ -2,6 +2,11 @@
 
 Short history of pfcontext. Versions 0.4.02–0.4.26 were experimental development builds without customer installations; upgrade compatibility is guaranteed only starting from the first published stable release. "Not tested" means no run on a real pfSense system.
 
+## [0.4.44] - 2026-12-02
+- `ResizeZfs`: a run that resumes an interrupted one waits briefly and repeats `zpool online -e` once. If the pool is still smaller than its partition by more than max(1 GiB, 1/32 of the partition) (a full pool trails by less: ZFS rounds its size down to whole metaslabs), the run fails transiently and the queue retries it, instead of reporting "unchanged" and dropping the marker. Retried runs count as resumed too, so the check repeats on every attempt. A full pool is still reported as unchanged.
+- The unused `phase` and `target` fields are no longer written to retry and failure records; a new test covers a resumed run; comments of the rewritten tests were corrected.
+- 478 automated test cases passed in a full run. Not tested on pfSense.
+
 ## [0.4.43] - 2026-12-02
 - Behaviour change in `ResizeZfs`: persisted phases and in-process repeat passes are removed. One marker, written before any disk command, keeps unfinished work; every run re-reads the disk and, for ZFS, always runs `zpool online -e`.
 - Earlier failures no longer block new events; a new event runs at once and covers a scheduled retry; events arriving during a run are processed by `queue-runner.sh`. `PFCTX_RESIZE_MAX_RERUNS` is no longer used.

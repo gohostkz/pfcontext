@@ -2,15 +2,15 @@
 
 Plan for developing and stabilizing `pfcontext` for pfSense CE 2.9.x (FreeBSD 16 amd64). CE 2.8.x support ended on 2026-11-30. Work follows [AGENTS.md](AGENTS.md): small verifiable stages, with defect fixes and refactoring kept apart. Released changes are listed in [CHANGELOG.md](CHANGELOG.md).
 
-## 1. Current state (2026-12-01)
+## 1. Current state (2026-12-02)
 
 | Item | State |
 | --- | --- |
-| Version | `0.4.43`, pre-release, branch `builds` (`main` has `0.4.36`) |
-| Automated tests | `FAIL_ON_SKIP=1 REQUIRE_REAL_XMLSTARLET=1 sh tests/run.sh`: 477 passed, 0 failed, 0 skipped (Linux, mocked FreeBSD tools) |
+| Version | `0.4.44`, pre-release, branch `builds` (`main` has `0.4.36`) |
+| Automated tests | `FAIL_ON_SKIP=1 REQUIRE_REAL_XMLSTARLET=1 sh tests/run.sh`: 478 passed, 0 failed, 0 skipped (Linux, mocked FreeBSD tools) |
 | Checked on pfSense CE 2.9.2 | 0.4.33–0.4.37: upgrade, repeated runs, interface write without touching other XML nodes, NIC hot add and removal, filling a freed `optN`, reboot, device renaming at boot, boot after removing a NIC while powered off; 0.4.39: DHCP/DHCPv6 cleanup of a fresh installation, `SSH_ENABLE=YES`; 0.4.40: certificate replacement after a fresh installation, power-off and start, disabling and enabling SSH, NIC hot add as OPT |
-| Not checked on a real system | SSH host key replacement (0.4.41), disk expansion with the reworked `ResizeZfs` (0.4.42–0.4.43), access through a hot-added NIC, DNS change, `TYPE` validation, shared-MAC virtual interfaces, duplicated roles, recovery after an interrupted operation |
-| Static analysis (0.4.36) | ShellCheck: 29 findings in 17 shell files (see `CODE-9`) |
+| Not checked on a real system | SSH host key replacement (0.4.41), disk expansion with the reworked `ResizeZfs` (0.4.42–0.4.44), access through a hot-added NIC, DNS change, `TYPE` validation, shared-MAC virtual interfaces, duplicated roles, recovery after an interrupted operation |
+| Static analysis (0.4.44) | `shellcheck -s sh` on `build-package.sh`, `ContextOnly`, `modules/*`, `pkg/*` and `rc.d/pfcontext.sh` (18 files): 27 findings (see `CODE-9`) |
 
 ## 2. Principles
 
@@ -30,7 +30,7 @@ Plan for developing and stabilizing `pfcontext` for pfSense CE 2.9.x (FreeBSD 16
 | --- | --- | --- | --- | --- |
 | 0 | Baseline and draft contracts | P0 | – | done |
 | 1 | Confirmed defects and interface stability | P0 | 0 | in progress |
-| 2 | Optimization, duplication, test maintenance | P2 | 1 | planned |
+| 2 | Optimization, duplication, test maintenance | P2 | 1 | in progress |
 | 3 | Execution policy and `PF_CONTEXT` (C1) | P1 | 1; D1, D2, D4 | planned |
 | 4 | Log level `PF_CONTEXT_LOG_LEVEL` (C2) | P1 | 3; D3 | planned |
 | 5 | Bridge design and validation (C3) | P1 | 1, 3, 4; D6, D8 | planned |
@@ -46,7 +46,7 @@ Plan for developing and stabilizing `pfcontext` for pfSense CE 2.9.x (FreeBSD 16
 | 1.1 | Writing an interface no longer rewrites other `<enable>`/`<descr>` values; `<enable/>` is written directly | 0.4.30 | CE 2.9.2 passed |
 | 1.2 | Only `wan`, `lan`, `opt1`–`opt9999` accepted; explicit `optN` reserved; other values warn and get a free role (D5) | 0.4.31 | not done |
 | 1.3 | Virtual interfaces are not claimed by `spoofmac`; a duplicated role rejects the run before changes | 0.4.32 | not done |
-| 1.4 (partial) | Hardcoded `0.4.20` removed; comments and `AGENTS.md` cleaned; third-party `opt08` handled | 0.4.33 | not done |
+| 1.4 | Hardcoded `0.4.20` removed; comments and `AGENTS.md` cleaned; third-party `opt08` handled (the remaining `CODE-8` and `CODE-9` are listed below) | 0.4.33 | not done |
 | 1.5 | `optN` bound to the NIC MAC; a new NIC takes the lowest free number; explicit `TYPE` wins | 0.4.34 | CE 2.9.2 passed |
 | 1.6 | Early boot script fixes device names by hardware MAC and drops assignments of NICs removed while powered off | 0.4.35–0.4.36 | CE 2.9.2 passed (hot removal, driver change, powered-off removal and replacement); accepted 2026-11-30 |
 
@@ -58,12 +58,12 @@ Plan for developing and stabilizing `pfcontext` for pfSense CE 2.9.x (FreeBSD 16
 
 - [ ] **1.6 bridge references (P1, before stage 6):** removal does not check `bridges/bridged/members`, which refers to logical `optN` names; a removed role leaves a dangling member.
 - [ ] **1.6 follow-up verification:** persistence of the hook file across a pfSense upgrade.
-- [ ] **Overlapping subnets (`0.4.37` passed on CE 2.9.2; first boot open):** on CE 2.9.2, replacing a NIC with one in the LAN subnet moved the connected route to the new OPT interface and cut LAN access while `pf` was enabled. Likely cause: an event run reconfigured NICs while `rc.bootup` was still setting them up from the previously read `config.xml`. `0.4.37` queues event runs while `/var/run/booting` exists and warns about overlapping subnets. The same replacement on the stand kept the route on LAN and access working. First reboot after a clean installation with unchanged addresses also passed. Two interfaces in one subnet remain an invalid design.
+- [x] **Overlapping subnets (`0.4.37` passed on CE 2.9.2, including the first boot and reboot of a new VM):** on CE 2.9.2, replacing a NIC with one in the LAN subnet moved the connected route to the new OPT interface and cut LAN access while `pf` was enabled. Likely cause: an event run reconfigured NICs while `rc.bootup` was still setting them up from the previously read `config.xml`. `0.4.37` queues event runs while `/var/run/booting` exists and warns about overlapping subnets. The same replacement on the stand kept the route on LAN and access working. First reboot after a clean installation with unchanged addresses also passed. Two interfaces in one subnet remain an invalid design.
 - [ ] **1.6 known limits (decide whether to keep):** the prompt can still appear if WAN or LAN lost its NIC, the context is unreadable, a removed NIC's role was renamed, or a VLAN, QinQ, LAGG or PPP entry uses an affected device. Firewall rules and other references to a removed `optN` stay and apply to the NIC that takes the number later.
 - [ ] **MAC matching (reproduced on CE 2.9.2 with 0.4.40 on 2026-12-01):** `ContextOnly` matches on the current `ether` address, while pfSense applies the saved `spoofmac` at boot. A clone with new MACs kept the image MACs and addresses on WAN and LAN, the context was not applied to them and the run ended with exit code 0 without a warning; a NIC added in addition was configured. Planned: replace an inherited `spoofmac` early at boot, also match by `hwaddr`, warn when nothing matches. The early script already prefers `hwaddr`.
 - [ ] **Virtual interface list (to verify):** `pfctx_net_is_virtual_iface` does not include `pppoe`, `ppp`, `l2tp`, `pptp`, `vxlan`, `epair` or `*_wlan`.
 - [ ] **CODE-8:** `pkg-post-install` recognizes one legacy `@reboot` form; another one is reported but no sample is available. Not blocking: builds 0.4.02–0.4.26 have no customer installations.
-- [ ] **CODE-9:** triage 29 ShellCheck findings (`SC2317` 9, `SC2016` 8, `SC2329` 5, `SC2015` 3, `SC2012`, `SC2086`, `SC2129`, `SC2154` 1 each) and justify every suppression. `SC2154` on `_cc_src_hash` in `ContextOnly` is expected: `sync-conf.sh` sets it.
+- [ ] **CODE-9:** triage 27 ShellCheck findings as of 0.4.44 (`SC2317` 9, `SC2016` 8, `SC2329` 4, `SC2015` 3, `SC2012`, `SC2086`, `SC2129` 1 each; 14 files) and justify every suppression. When `ContextOnly` is checked on its own, `SC2154` on `_cc_src_hash` appears: it is expected, `sync-conf.sh` sets it. The count depends on the set of files and options; record the command next to the number.
 - [ ] Native checks for 1.2, 1.3 and 1.4.
 
 - [x] **`SSH_ENABLE` (native check):** the DHCP/DHCPv6 cleanup (0.4.39, fresh installation), enabling SSH (0.4.39) and disabling and enabling it (0.4.40, by the log) passed on CE 2.9.2.
@@ -85,8 +85,9 @@ Goal: fewer processes, reads and `xml` calls with equivalent behaviour.
 - [ ] Test maintenance: fix assertions that pass by accident or skip silently, align `tests/README.md` with the suites, and retire checks of removed behaviour together with the code they cover.
 
 - [x] **`ResizeZfs` simplification (0.4.42, ahead of the stage on request):** 45 failure blocks, 3 deferrals, phase lists, "nothing to grow" reporting, queue acknowledgement/failure handling and label resolution. Before/after: code lines 1114 → 1082, all lines 1337 → 1340, bytes 60633 → 58505, functions 19 → 27, ShellCheck 1 → 0; label resolution runs one `awk` instead of up to two plus two `sed` per hop and reads `glabel` once.
-- [x] **`ResizeZfs` recovery model (0.4.43, on request):** phases, target tracking and repeat passes removed; `zpool online -e` runs on every pass. File 1340 → 1058 lines. Accepted loss: after an interruption, a pool that does not yet report the new size can be reported as unchanged until the next run.
-- [ ] **`ResizeZfs` native check (0.4.43, before publication to `main`):** on CE 2.9.2 with a snapshot: `zpool online -e` on a full pool succeeds and changes nothing; grow the disk online and at boot; read `autoexpand`.
+- [x] **`ResizeZfs` recovery model (0.4.43, on request):** phases, target tracking and repeat passes removed; `zpool online -e` runs on every pass. File 1340 → 1058 lines (0.4.43: 843 code lines, 45 998 bytes, 22 functions, nesting depth 6; 0.4.44: 1073 lines, 851 code lines, 47 019 bytes, 22 functions). The loss of the repeat after an interruption was reduced in 0.4.44.
+- [x] **Resumed run after an interruption (0.4.44, on review):** one short repeat of `zpool online -e` when resuming; every retried run counts as resumed; a pool smaller than its partition by more than max(1 GiB, 1/32 of the partition) is retried through the queue instead of reported as unchanged (a full pool trails its partition by up to one metaslab, 512 MiB on vdevs below ~100 GiB). Removed the unused `phase`/`target` fields of the queue records and `PFCTX_RESIZE_MAX_RERUNS` in tests; comments of rewritten tests corrected.
+- [ ] **`ResizeZfs` native check (0.4.44, before publication to `main`):** on CE 2.9.2 with a snapshot: `zpool online -e` on a full pool succeeds and changes nothing; grow the disk online and at boot; read `autoexpand`.
 - [ ] **`growfs` message patterns (decide):** after a failed `growfs -y` without partition growth, "is equal to the current" is reported as `growfs_failed`; after a successful run, "we are not growing" is not treated as "already full". Confirm the FreeBSD 16 messages before changing either.
 
 Acceptance: `ContextOnly` remains one file; no safety check weakened; tests pass without weaker assertions; before/after table recorded.
@@ -173,7 +174,7 @@ Acceptance: bridges survive reboot, an unchanged context changes nothing, runtim
 ### 8. Integration tests (CE 2.9.x, isolated VMs with snapshots)
 
 - [ ] Clean install, DNS change, recovery after interruption, hard reset, event bursts, missing ISO.
-- [ ] Early boot: on CE 2.9.2 `devd` runs `ContextOnly` and restarts services during boot, and the default gateway is briefly lost and then restored. Find the cause and decide whether to wait for boot completion (Q8).
+- [ ] Early boot (Q8): since 0.4.37 `ContextOnly` queues `devd` event runs while `/var/run/booting` exists (`ContextOnly`, `queue-runner.sh`). Still to do: confirm on CE 2.9.2 that the default gateway is no longer lost during boot, and decide whether the boot service `usr/local/etc/rc.d/pfcontext.sh`, which does not check `/var/run/booting`, needs it.
 - [ ] All `PF_CONTEXT` modes and log levels; confirm that a reboot clears `/var/run`, including `pfcontext.policy.verified`.
 - [ ] Bridges in OpenNebula, including allowed and blocked transit traffic with VNet anti-spoofing and security groups recorded.
 
@@ -193,14 +194,15 @@ Acceptance: bridges survive reboot, an unchanged context changes nothing, runtim
 | D6 | Single-member bridge | Reject |
 | D7 | `NETWORK="YES"` values for bridge members | Verify; reject members with L3 settings |
 | D8 | Invalid `BRIDGEn` | Decide: block the whole run, or only the network part and keep password/SSH access |
-| Q8 | Early boot contextualization | See stage 8 |
+| Q8 | Early boot contextualization | Event runs wait for the end of boot (0.4.37); the rest is in stage 8 |
 | Q9 | Bridge API in CE 2.9.x | Compare sources in stage 5 |
 
 D5 is resolved (2026-11-29): an invalid `TYPE` logs a warning and gets a free OPT role.
 
 ## 9. Next steps
 
-1. Verify an image with `0.4.41`: deploy clones and compare certificates and SSH host keys.
+1. Rebuild the golden image with the current package (`packages/`, 0.4.44), deploy clones and compare certificates and SSH host keys (0.4.41).
+   Check `ResizeZfs` (0.4.42–0.4.44) on a CE 2.9.2 VM with a snapshot and console: required before publication to `main`.
    Then fix MAC matching for clones (reproduced on CE 2.9.2).
 2. Make the project CE 2.9.x only: remove the CE 2.8.x target from `build-package.sh`, its tests and `INSTALL.md`.
 3. Fix bridge references (1.6) and run the native checks for 1.2–1.4.
@@ -227,3 +229,4 @@ D5 is resolved (2026-11-29): an invalid `TYPE` logs a warning and gets a free OP
 | 2026-12-01 | 0.4.41 | 477 passed (automated only) |
 | 2026-12-01 | 0.4.42 | 477 passed (automated only). Phase ordering matched the previous code in 128 comparisons, label resolution in 576 |
 | 2026-12-02 | 0.4.43 | 477 passed (automated only) |
+| 2026-12-02 | 0.4.44 | 478 passed (automated only); a resumed run with a lagging pool is retried through the queue |

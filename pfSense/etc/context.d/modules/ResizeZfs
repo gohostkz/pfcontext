@@ -195,7 +195,7 @@ _rz_claim_work() {
     for _rcw_f in "$PFCTX_EVENT_DIR"/resize.ev.* "$PFCTX_EVENT_DIR"/resize.retry.* "$PFCTX_EVENT_DIR"/resize.inflight.*; do
         [ -f "$_rcw_f" ] || continue
         case "$_rcw_f" in
-            "$PFCTX_EVENT_DIR"/resize.inflight.*) _rz_resumed=1 ;;
+            "$PFCTX_EVENT_DIR"/resize.inflight.*|"$PFCTX_EVENT_DIR"/resize.retry.*) _rz_resumed=1 ;;
         esac
         _rcw_n=$(pfctx_event_read_field "$_rcw_f" "attempts")
         case "$_rcw_n" in ''|*[!0-9]*) _rcw_n=0 ;; esac
@@ -859,8 +859,10 @@ _rz_handle_zfs() {
             return 0
         fi
 
-        # Bounded single retry for GEOM/vdev retaste lag after gpart resize (D-15).
-        if [ "$_rz_ztry" -eq 0 ] && [ "$_rz_part_grew" -eq 1 ] && [ "$_rz_delta_sec" -ge "$_rz_min_align_sectors" ]; then
+        # Bounded single retry for GEOM/vdev retaste lag after gpart resize (D-15), also
+        # when resuming a run that was interrupted after gpart resize (_rz_resumed).
+        if [ "$_rz_ztry" -eq 0 ] \
+            && { [ "$_rz_resumed" -eq 1 ] || { [ "$_rz_part_grew" -eq 1 ] && [ "$_rz_delta_sec" -ge "$_rz_min_align_sectors" ]; }; }; then
             _rz_ztry=1
             pfctx_sleep_short
             continue
@@ -868,8 +870,21 @@ _rz_handle_zfs() {
         break
     done
 
+    # A resumed run (interrupted or retried) whose partition is far larger than the pool saw
+    # no growth because the pool still lags, not because it is full: fail transiently so the
+    # queue retries. ZFS rounds the pool size down to whole metaslabs (up to 512 MiB on
+    # vdevs below ~100 GiB, more on larger ones), so a full pool can trail its partition
+    # by that much; the gap must exceed max(1 GiB, 1/32 of the partition).
+    _rz_lag=0
+    if [ "$_rz_resumed" -eq 1 ] && [ "$_rz_part_grew" -eq 0 ]; then
+        _rz_part_bytes=$((_rz_part_sectors_after * _rz_sectorsize))
+        _rz_lag_min=$((_rz_part_bytes / 32))
+        [ "$_rz_lag_min" -ge 1073741824 ] || _rz_lag_min=1073741824
+        [ $((_rz_part_bytes - _rz_pool_size_after)) -le "$_rz_lag_min" ] || _rz_lag=1
+    fi
+
     # Nothing was expandable: no growth, or one too small to be allocated (<1 MiB).
-    if [ "$_rz_pool_expandsz_after" -eq 0 ] && [ "$_rz_pool_expandsz_before" -eq 0 ] && [ "$_rz_delta_sec" -lt "$_rz_min_align_sectors" ]; then
+    if [ "$_rz_lag" -eq 0 ] && [ "$_rz_pool_expandsz_after" -eq 0 ] && [ "$_rz_pool_expandsz_before" -eq 0 ] && [ "$_rz_delta_sec" -lt "$_rz_min_align_sectors" ]; then
         if [ "$_rz_part_grew" -eq 0 ]; then
             _rz_log_blocked_or_full "ZFS" "Root ZFS pool $_rz_pool on /dev/${_rz_phys_part} already at full size (bytes=${_rz_pool_size_before})"
             return 0
@@ -1032,7 +1047,7 @@ pfctx_log "INFO" "ResizeZfs" "OK" 0 "=== START ResizeZfs (cdev=${PFCTX_GEOM_CDEV
 # One pass. Events arriving meanwhile stay queued for queue-runner.sh.
 if _rz_claim_work; then
     [ "$_rz_resumed" -eq 0 ] \
-        || pfctx_log "INFO" "ResizeZfs" "OK" 0 "Detected an interrupted resize run; completing it under exclusive lock"
+        || pfctx_log "INFO" "ResizeZfs" "OK" 0 "Resuming unfinished resize work (interrupted or retried run); completing it under exclusive lock"
     if _rz_run_pass; then
         if ! rm -f "$_rz_marker" 2>/dev/null || [ -e "$_rz_marker" ] || [ -L "$_rz_marker" ]; then
             _rz_rc=1
