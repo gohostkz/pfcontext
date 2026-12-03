@@ -26,7 +26,8 @@
 - An existing role such as `opt08` no longer breaks OPT numbering; the early error log shows the real version (0.4.33).
 
 ## Verification
-- Automated tests on 0.4.45: 495 passed, 0 failed, 0 skipped. `WAN_IF`/`LAN_IF` and the matching by permanent MAC are not verified on pfSense.
+- Automated tests on 0.4.45: 495 passed, 0 failed, 0 skipped. The matching by permanent MAC is not verified on pfSense.
+- pfSense CE 2.9.2 with 0.4.45 (one VM, snapshot taken): `WAN_IF`/`LAN_IF` equal to the existing roles caused no change and no errors; `WAN_IF='ETH51'` and `LAN_IF='ETH4'` without `ETH4_MAC` were rejected before any change (permanent error), the WAN, LAN, route and `pf` stayed as they were, and the next run after the corrected context was clean. Not verified on pfSense: moving or swapping a role, Realtek ↔ VirtIO, a changed NIC order, `ETH0`/`ETH50` as values, a clone of an image.
 - Automated tests on 0.4.44: 478 passed, 0 failed, 0 skipped. The new disk expansion behaviour is not verified on pfSense.
 - Automated tests on 0.4.42: 477 passed, 0 failed, 0 skipped. `ResizeZfs` was restructured without an intended behaviour change; it is not verified on pfSense.
 - Automated tests on 0.4.41: 477 passed, 0 failed, 0 skipped. The SSH host key replacement is not verified on pfSense.
