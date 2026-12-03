@@ -2,6 +2,11 @@
 
 Short history of pfcontext. Versions 0.4.02–0.4.26 were experimental development builds without customer installations; upgrade compatibility is guaranteed only starting from the first published stable release. "Not tested" means no run on a real pfSense system.
 
+## [0.4.45] - 2026-12-03
+- New context variables `WAN_IF` and `LAN_IF` (`ETH0`–`ETH50`, upper case) give the `wan` and `lan` roles to the NIC whose MAC is in `ETHx_MAC`. Both are optional and have no default: without them `ETHx_TYPE` works as before. Set values are checked before any change: a value outside `ETH0`–`ETH50` (also an empty one), a missing or malformed `ETHx_MAC`, one NIC or MAC for both roles, or a MAC declared for another index rejects the run (permanent error); a NIC that is not present yet is retried; a role held by an unmanaged entry (VLAN, bridge) is not taken over. A contradicting `wan`/`lan` `TYPE` on another NIC is ignored with a warning and no longer costs a NIC its old role or reserves an `optN`. The role moves to a NIC only with `IP` and `MASK` set or when `config.xml` already binds it there. The DNS servers of the `WAN_IF` NIC come first. The WAN gateway is taken from the WAN named in `config.xml`.
+- NICs are matched to `ETHx_MAC` by the permanent address (`hwaddr`), with `ether` as fallback, and an active `ether` that differs from the context MAC (an inherited `spoofmac`) is set to it. The WAN_IF/LAN_IF names are cleared when a run restarts itself.
+- 495 automated test cases passed in a full run (17 new). Not tested on pfSense.
+
 ## [0.4.44] - 2026-12-02
 - `ResizeZfs`: a run that resumes an interrupted one waits briefly and repeats `zpool online -e` once. If the pool is still smaller than its partition by more than max(1 GiB, 1/32 of the partition) (a full pool trails by less: ZFS rounds its size down to whole metaslabs), the run fails transiently and the queue retries it, instead of reporting "unchanged" and dropping the marker. Retried runs count as resumed too, so the check repeats on every attempt. A full pool is still reported as unchanged.
 - The unused `phase` and `target` fields are no longer written to retry and failure records; a new test covers a resumed run; comments of the rewritten tests were corrected.

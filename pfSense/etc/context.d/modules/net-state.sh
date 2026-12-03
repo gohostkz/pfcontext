@@ -195,10 +195,17 @@ pfctx_net_iface_exists() {
     return 1
 }
 
-# Read lowercase Ethernet MAC address of interface $1.
+# Read lowercase hardware MAC address of interface $1 ("hwaddr" when a spoofmac is applied,
+# otherwise "ether"), the same identity ContextOnly matches ETHx_MAC against.
 # Args: $1 - interface name. Output: lowercase MAC on stdout. Returns: 0.
 pfctx_net_iface_mac() {
-    ifconfig "${1:-}" 2>/dev/null | awk '/ether/{print tolower($2); exit}'
+    ifconfig "${1:-}" 2>/dev/null | awk '$1=="hwaddr"{h=$2} $1=="ether"{e=$2} END{print tolower(h!="" ? h : e)}'
+}
+
+# Read the lowercase address currently active on interface $1 (a spoofmac shows up here only).
+# Args: $1 - interface name. Output: lowercase MAC on stdout. Returns: 0.
+pfctx_net_iface_ether() {
+    ifconfig "${1:-}" 2>/dev/null | awk '$1=="ether"{print tolower($2); exit}'
 }
 
 # Read current interface description string from `ifconfig <if>`.
@@ -525,7 +532,7 @@ pfctx_net_apply_iface() {
     _pai_cur_flags=$(pfctx_net_iface_flags "$_pai_if")
 
     if _pfctx_net_iface_has_ip "$_pai_if" "$_pai_ip" "$_pai_mask" \
-        && { [ -z "$_pai_mac" ] || [ "$_pai_cur_mac" = "$_pai_mac" ]; } \
+        && { [ -z "$_pai_mac" ] || [ "$(pfctx_net_iface_ether "$_pai_if")" = "$_pai_mac" ]; } \
         && [ "$_pai_cur_flags" = "UP" ]; then
         if [ "$_pai_cur_descr" = "$_pai_descr" ]; then
             return 2
@@ -589,7 +596,7 @@ pfctx_net_apply_iface() {
         fi
     fi
 
-    if [ -n "$_pai_mac" ] && [ "$(pfctx_net_iface_mac "$_pai_if")" != "$_pai_mac" ]; then
+    if [ -n "$_pai_mac" ] && [ "$(pfctx_net_iface_ether "$_pai_if")" != "$_pai_mac" ]; then
         if ! ifconfig "$_pai_if" ether "$_pai_mac" >/dev/null 2>&1; then
             pfctx_log "ERROR" "net-state.sh" "ERROR" 1 "ifconfig failed setting ether $_pai_mac on $_pai_if"
             return 1
@@ -1201,7 +1208,9 @@ pfctx_dns_collect() {
         else
             _pdc_type=$(_pfctx_dns_trim "$_pdc_t2" | tr '[:upper:]' '[:lower:]')
         fi
-        if [ "$_pdc_type" = "wan" ]; then
+        # WAN_IF (validated by ContextOnly) names the WAN NIC; without it ETHx_TYPE=wan does.
+        if { [ -n "${PFCTX_DNS_WAN_IDX:-}" ] && [ "$_pdc_i" = "$PFCTX_DNS_WAN_IDX" ]; } \
+            || { [ -z "${PFCTX_DNS_WAN_IDX:-}" ] && [ "$_pdc_type" = "wan" ]; }; then
             _pdc_wan_idxs="${_pdc_wan_idxs}${_pdc_wan_idxs:+ }${_pdc_i}"
         else
             _pdc_other_idxs="${_pdc_other_idxs}${_pdc_other_idxs:+ }${_pdc_i}"

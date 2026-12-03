@@ -2433,6 +2433,356 @@ EOS
     t47_run && t47_new rsa && t47_old ed25519 && [ ! -e "$d/sshkeys.installed" ]
 }
 
+# ---------------------------------------------------------------- 48-60
+# WAN_IF / LAN_IF: the role is assigned to the NIC picked by ETHx_MAC.
+t4x_nics() {
+    add_iface vtnet0 "02:00:00:00:00:11" UP "" "" ""
+    add_iface vtnet1 "02:00:00:00:00:22" UP "" "" ""
+    add_iface vtnet2 "02:00:00:00:00:33" UP "" "" ""
+}
+# Context with three NICs (ETH0..ETH2); $1 holds extra lines placed before them.
+t4x_ctx() {
+    {
+        printf '%s\n' "${1:-}"
+        printf 'ETH0_MAC="02:00:00:00:00:11"\nETH0_IP="10.1.0.1"\nETH0_MASK="255.255.255.0"\n'
+        printf 'ETH1_MAC="02:00:00:00:00:22"\nETH1_IP="10.1.1.1"\nETH1_MASK="255.255.255.0"\n'
+        printf 'ETH2_MAC="02:00:00:00:00:33"\nETH2_IP="198.51.100.5"\nETH2_MASK="255.255.255.0"\n'
+    } > "$d/mnt/context.sh"
+}
+# A rejected run changes neither config.xml nor any interface.
+t4x_rejected() {
+    _t4x_md5=$(file_md5 "$xml_file")
+    if run_sandbox; then return 1; fi
+    [ "$(file_md5 "$xml_file")" = "$_t4x_md5" ] && [ "$(count_lines "$IFACE_LOG")" -eq 0 ] \
+        && grep -q "$1" "$LOG"
+}
+
+t48() {
+    setup_sandbox t48
+    t4x_nics
+    t4x_ctx 'WAN_IF="ETH0"
+LAN_IF="ETH1"'
+    run_sandbox || return 1
+    [ "$(xsel '//interfaces/wan/if' "$xml_file")" = "vtnet0" ] \
+        && [ "$(xsel '//interfaces/lan/if' "$xml_file")" = "vtnet1" ] \
+        && [ "$(xsel '//interfaces/opt1/if' "$xml_file")" = "vtnet2" ] \
+        && [ "$(xsel '//interfaces/wan/spoofmac' "$xml_file")" = "02:00:00:00:00:11" ] || return 1
+    # A second unchanged run does nothing.
+    _t48_md5=$(file_md5 "$xml_file"); reset_counters
+    run_sandbox || return 1
+    [ "$(count_lines "$IFACE_LOG")" -eq 0 ] && [ "$(file_md5 "$xml_file")" = "$_t48_md5" ]
+}
+
+t49() {
+    setup_sandbox t49
+    t4x_nics
+    t4x_ctx 'WAN_IF="ETH2"
+LAN_IF="ETH0"'
+    run_sandbox || return 1
+    [ "$(xsel '//interfaces/wan/if' "$xml_file")" = "vtnet2" ] \
+        && [ "$(xsel '//interfaces/lan/if' "$xml_file")" = "vtnet0" ] \
+        && [ "$(xsel '//interfaces/opt1/if' "$xml_file")" = "vtnet1" ] || return 1
+    # Swapping the variables swaps the roles; no role is lost or duplicated.
+    t4x_ctx 'WAN_IF="ETH0"
+LAN_IF="ETH2"'
+    run_sandbox || return 1
+    [ "$(xsel '//interfaces/wan/if' "$xml_file")" = "vtnet0" ] \
+        && [ "$(xsel '//interfaces/lan/if' "$xml_file")" = "vtnet2" ] \
+        && [ "$(xcount '//interfaces/wan' "$xml_file")" -eq 1 ] \
+        && [ "$(xcount '//interfaces/lan' "$xml_file")" -eq 1 ]
+}
+
+t50() {
+    setup_sandbox t50
+    t4x_nics
+    # ETH50 is the highest accepted index, ETH51 is rejected.
+    {
+        printf 'WAN_IF="ETH50"\nLAN_IF="ETH0"\n'
+        printf 'ETH0_MAC="02:00:00:00:00:11"\nETH0_IP="10.1.0.1"\nETH0_MASK="255.255.255.0"\n'
+        printf 'ETH50_MAC="02:00:00:00:00:33"\nETH50_IP="198.51.100.5"\nETH50_MASK="255.255.255.0"\n'
+    } > "$d/mnt/context.sh"
+    run_sandbox || return 1
+    [ "$(xsel '//interfaces/wan/if' "$xml_file")" = "vtnet2" ] \
+        && [ "$(xsel '//interfaces/lan/if' "$xml_file")" = "vtnet0" ] || return 1
+    setup_sandbox t50b
+    t4x_nics
+    {
+        printf 'WAN_IF="ETH51"\nLAN_IF="ETH0"\n'
+        printf 'ETH0_MAC="02:00:00:00:00:11"\nETH0_IP="10.1.0.1"\nETH0_MASK="255.255.255.0"\n'
+        printf 'ETH51_MAC="02:00:00:00:00:33"\nETH51_IP="198.51.100.5"\nETH51_MASK="255.255.255.0"\n'
+    } > "$d/mnt/context.sh"
+    t4x_rejected "Invalid WAN_IF 'ETH51'"
+}
+
+t51() {
+    for _t51_v in '' eth1 ETH-1 ETH01 ETH051 ETH1.5 'ETH1;x' 'x$(id)' ETH ETH100; do
+        setup_sandbox t51
+        t4x_nics
+        t4x_ctx "LAN_IF='$_t51_v'"
+        t4x_rejected "Invalid LAN_IF" || return 1
+    done
+}
+
+t52() {
+    # WAN_IF without ETHx_MAC.
+    setup_sandbox t52a; t4x_nics
+    t4x_ctx 'WAN_IF="ETH3"'
+    t4x_rejected "ETH3_MAC is not set" || return 1
+    # WAN_IF and LAN_IF select one NIC.
+    setup_sandbox t52b; t4x_nics
+    t4x_ctx 'WAN_IF="ETH1"
+LAN_IF="ETH1"'
+    t4x_rejected "both select ETH1" || return 1
+    # The MAC of the selected NIC is declared twice in the context.
+    setup_sandbox t52c; t4x_nics
+    t4x_ctx 'WAN_IF="ETH2"
+ETH3_MAC="02:00:00:00:00:33"'
+    t4x_rejected "also declared for ETH3" || return 1
+    # The NIC is not present (it may still be attaching: retry later).
+    setup_sandbox t52d; t4x_nics
+    t4x_ctx 'LAN_IF="ETH4"
+ETH4_MAC="02:00:00:00:00:99"'
+    t4x_rejected "no interface has MAC 02:00:00:00:00:99" || return 1
+    # A valid WAN_IF next to a broken LAN_IF: nothing is changed, not even the WAN.
+    setup_sandbox t52e; t4x_nics
+    t4x_ctx 'WAN_IF="ETH0"
+LAN_IF="ETH77"'
+    t4x_rejected "Invalid LAN_IF" && [ "$(xcount '//interfaces/wan' "$xml_file")" -eq 0 ]
+}
+
+t53() {
+    # A TYPE that contradicts WAN_IF is ignored with a warning.
+    setup_sandbox t53; t4x_nics
+    t4x_ctx 'WAN_IF="ETH1"
+ETH0_TYPE="wan"'
+    run_sandbox || return 1
+    [ "$(xsel '//interfaces/wan/if' "$xml_file")" = "vtnet1" ] \
+        && [ "$(xcount '//interfaces/wan' "$xml_file")" -eq 1 ] \
+        && grep -q "TYPE 'wan' of vtnet0.*ignored" "$LOG" || return 1
+    # Without WAN_IF/LAN_IF the TYPE keeps its previous meaning.
+    setup_sandbox t53b; t4x_nics
+    t4x_ctx 'ETH0_TYPE="wan"
+ETH1_TYPE="lan"'
+    run_sandbox || return 1
+    [ "$(xsel '//interfaces/wan/if' "$xml_file")" = "vtnet0" ] \
+        && [ "$(xsel '//interfaces/lan/if' "$xml_file")" = "vtnet1" ] \
+        && ! grep -q "ignored" "$LOG"
+}
+
+t54() {
+    # Realtek <-> VirtIO and a different NIC order keep the roles bound to the MAC.
+    setup_sandbox t54
+    add_iface re0 "02:00:00:00:00:11" UP "" "" ""
+    add_iface re1 "02:00:00:00:00:22" UP "" "" ""
+    t4x_ctx 'WAN_IF="ETH0"
+LAN_IF="ETH1"'
+    run_sandbox || return 1
+    [ "$(xsel '//interfaces/wan/if' "$xml_file")" = "re0" ] || return 1
+    rm -f "$MOCK_NET_DIR"/ifaces/*; : > "$MOCK_NET_DIR/if_order"
+    add_iface vtnet0 "02:00:00:00:00:22" UP "" "" ""
+    add_iface vtnet1 "02:00:00:00:00:11" UP "" "" ""
+    run_sandbox || return 1
+    [ "$(xsel '//interfaces/wan/if' "$xml_file")" = "vtnet1" ] \
+        && [ "$(xsel '//interfaces/lan/if' "$xml_file")" = "vtnet0" ] \
+        && [ "$(xsel '//interfaces/wan/spoofmac' "$xml_file")" = "02:00:00:00:00:11" ] \
+        && [ "$(xcount '//interfaces/wan' "$xml_file")" -eq 1 ] \
+        && [ "$(xcount '//interfaces/lan' "$xml_file")" -eq 1 ]
+}
+
+t55() {
+    # A third adapter is added, then removed: WAN and LAN stay where they are.
+    setup_sandbox t55
+    add_iface vtnet0 "02:00:00:00:00:11" UP "" "" ""
+    add_iface vtnet1 "02:00:00:00:00:22" UP "" "" ""
+    {
+        printf 'WAN_IF="ETH0"\nLAN_IF="ETH1"\n'
+        printf 'ETH0_MAC="02:00:00:00:00:11"\nETH0_IP="198.51.100.5"\nETH0_MASK="255.255.255.0"\n'
+        printf 'ETH1_MAC="02:00:00:00:00:22"\nETH1_IP="10.1.1.1"\nETH1_MASK="255.255.255.0"\n'
+    } > "$d/mnt/context.sh"
+    run_sandbox || return 1
+    add_iface vtnet2 "02:00:00:00:00:33" UP "" "" ""
+    printf 'ETH2_MAC="02:00:00:00:00:33"\nETH2_IP="10.1.2.1"\nETH2_MASK="255.255.255.0"\n' >> "$d/mnt/context.sh"
+    run_sandbox || return 1
+    [ "$(xsel '//interfaces/opt1/if' "$xml_file")" = "vtnet2" ] \
+        && [ "$(xsel '//interfaces/wan/if' "$xml_file")" = "vtnet0" ] \
+        && [ "$(xsel '//interfaces/lan/if' "$xml_file")" = "vtnet1" ] || return 1
+    rm -f "$MOCK_NET_DIR/ifaces/vtnet2"; sed -i '/^vtnet2$/d' "$MOCK_NET_DIR/if_order"
+    sed -i '/^ETH2_/d' "$d/mnt/context.sh"
+    run_sandbox || return 1
+    [ "$(xsel '//interfaces/wan/if' "$xml_file")" = "vtnet0" ] \
+        && [ "$(xsel '//interfaces/lan/if' "$xml_file")" = "vtnet1" ]
+}
+
+t56() {
+    # With an applied spoofmac "ether" shows it and "hwaddr" keeps the real MAC: match the real one.
+    setup_sandbox t56
+    add_iface vtnet0 "02:00:00:00:00:aa" UP "" "" ""
+    printf 'HW=02:00:00:00:00:11\n' >> "$MOCK_NET_DIR/ifaces/vtnet0"
+    add_iface vtnet1 "02:00:00:00:00:22" UP "" "" ""
+    t4x_ctx 'WAN_IF="ETH0"
+LAN_IF="ETH1"'
+    run_sandbox || return 1
+    [ "$(xsel '//interfaces/wan/if' "$xml_file")" = "vtnet0" ] \
+        && [ "$(xsel '//interfaces/wan/spoofmac' "$xml_file")" = "02:00:00:00:00:11" ] \
+        && [ "$(sed -n 's/^MAC=//p' "$MOCK_NET_DIR/ifaces/vtnet0")" = "02:00:00:00:00:11" ] || return 1
+    # The active address is already right: the next run touches nothing.
+    reset_counters
+    run_sandbox || return 1
+    [ "$(count_lines "$IFACE_LOG")" -eq 0 ]
+}
+
+t57() {
+    # A role cannot move to a NIC without IP/MASK; if config.xml already binds it there it is kept.
+    setup_sandbox t57; t4x_nics
+    "$REAL_XMLSTARLET" ed -L \
+        -s "//interfaces" -t elem -n wan -v "" \
+        -s "//interfaces/wan" -t elem -n if -v "vtnet0" \
+        -s "//interfaces/wan" -t elem -n spoofmac -v "02:00:00:00:00:11" \
+        -s "//interfaces/wan" -t elem -n ipaddr -v "10.1.0.1" \
+        "$xml_file"
+    {
+        printf 'WAN_IF="ETH1"\nETH0_MAC="02:00:00:00:00:11"\nETH0_IP="10.1.0.1"\nETH0_MASK="255.255.255.0"\n'
+        printf 'ETH1_MAC="02:00:00:00:00:22"\n'
+    } > "$d/mnt/context.sh"
+    t4x_rejected "has no IP/MASK" || return 1
+    "$REAL_XMLSTARLET" ed -L -u "//interfaces/wan/if" -v vtnet1 -u "//interfaces/wan/spoofmac" -v "02:00:00:00:00:22" "$xml_file"
+    run_sandbox || return 1
+    [ "$(xsel '//interfaces/wan/if' "$xml_file")" = "vtnet1" ]
+}
+
+t58() {
+    # A role held by a VLAN entry is not taken over.
+    setup_sandbox t58; t4x_nics
+    add_iface vlan0 "02:00:00:00:00:11" UP "VLAN10" "172.16.10.1" "255.255.255.0"
+    "$REAL_XMLSTARLET" ed -L \
+        -s "//interfaces" -t elem -n wan -v "" \
+        -s "//interfaces/wan" -t elem -n if -v "vlan0" \
+        -s "//interfaces/wan" -t elem -n ipaddr -v "172.16.10.1" \
+        "$xml_file"
+    t4x_ctx 'WAN_IF="ETH0"'
+    t4x_rejected "held by an unmanaged interface entry"
+}
+
+t59() {
+    # DNS servers of the NIC chosen by WAN_IF come first.
+    setup_sandbox t59; t4x_nics
+    t4x_ctx 'WAN_IF="ETH2"
+ETH0_DNS="9.9.9.9"
+ETH2_DNS="1.1.1.2"'
+    run_sandbox || return 1
+    [ "$(xsel '(//system/dnsserver)[1]' "$xml_file")" = "1.1.1.2" ]
+}
+
+t60() {
+    _t60_c="$SRC_DIR/etc/context.d/ContextOnly"
+    # No eval in the WAN_IF / LAN_IF helpers, all 51 indices spelled out.
+    ! awk '/^_ctx_ifvar_index\(\)/,/^_ctx_if_fail\(\)/' "$_t60_c" | grep -v '^[[:space:]]*#' | grep -q 'eval' || return 1
+    [ "$(awk '/^_ctx_eth_mac_of\(\)/,/^}/' "$_t60_c" | grep -c '^        [0-9][0-9]*) _cem_v=')" -eq 51 ] || return 1
+    # A re-executed run must not inherit the previous context's WAN_IF / LAN_IF.
+    grep -q 'for _cer_v in WAN_GATEWAY WAN_IF LAN_IF ' "$_t60_c"
+}
+
+t61() {
+    # A TYPE that WAN_IF overrides must not cost the old LAN its role (and the mirror case).
+    setup_sandbox t61; t4x_nics
+    "$REAL_XMLSTARLET" ed -L \
+        -s "//interfaces" -t elem -n lan -v "" \
+        -s "//interfaces/lan" -t elem -n if -v "vtnet1" \
+        -s "//interfaces/lan" -t elem -n spoofmac -v "02:00:00:00:00:22" \
+        -s "//interfaces/lan" -t elem -n ipaddr -v "10.1.1.1" \
+        "$xml_file"
+    t4x_ctx 'WAN_IF="ETH0"
+ETH0_TYPE="lan"'
+    run_sandbox || return 1
+    [ "$(xsel '//interfaces/wan/if' "$xml_file")" = "vtnet0" ] \
+        && [ "$(xsel '//interfaces/lan/if' "$xml_file")" = "vtnet1" ] \
+        && [ "$(xcount '//interfaces/lan' "$xml_file")" -eq 1 ] || return 1
+    setup_sandbox t61b; t4x_nics
+    "$REAL_XMLSTARLET" ed -L \
+        -s "//interfaces" -t elem -n wan -v "" \
+        -s "//interfaces/wan" -t elem -n if -v "vtnet0" \
+        -s "//interfaces/wan" -t elem -n spoofmac -v "02:00:00:00:00:11" \
+        -s "//interfaces/wan" -t elem -n ipaddr -v "10.1.0.1" \
+        "$xml_file"
+    t4x_ctx 'LAN_IF="ETH1"
+ETH1_TYPE="wan"'
+    run_sandbox || return 1
+    [ "$(xsel '//interfaces/lan/if' "$xml_file")" = "vtnet1" ] \
+        && [ "$(xsel '//interfaces/wan/if' "$xml_file")" = "vtnet0" ] \
+        && [ "$(xcount '//interfaces/wan' "$xml_file")" -eq 1 ]
+}
+
+t62() {
+    # The OPT number of a NIC that takes wan/lan from WAN_IF is not kept back: the displaced NIC gets opt1.
+    setup_sandbox t62; t4x_nics
+    t4x_ctx 'WAN_IF="ETH2"
+ETH2_TYPE="opt1"'
+    run_sandbox || return 1
+    [ "$(xsel '//interfaces/wan/if' "$xml_file")" = "vtnet2" ] \
+        && [ "$(xsel '//interfaces/opt1/if' "$xml_file")" = "vtnet0" ] \
+        && [ "$(xcount '//interfaces/opt2' "$xml_file")" -eq 1 ] || return 1
+    # The same for an OPT role the NIC held in config.xml before.
+    setup_sandbox t62b; t4x_nics
+    t4x_ctx 'ETH0_TYPE="wan"
+ETH1_TYPE="lan"'
+    run_sandbox || return 1
+    [ "$(xsel '//interfaces/opt1/if' "$xml_file")" = "vtnet2" ] || return 1
+    t4x_ctx 'WAN_IF="ETH2"
+LAN_IF="ETH1"'
+    run_sandbox || return 1
+    [ "$(xsel '//interfaces/wan/if' "$xml_file")" = "vtnet2" ] \
+        && [ "$(xsel '//interfaces/opt1/if' "$xml_file")" = "vtnet0" ] \
+        && [ "$(xcount '//interfaces/opt2' "$xml_file")" -eq 0 ]
+}
+
+t63() {
+    # Error classes: broken context values are PERMANENT, an absent NIC is retried.
+    setup_sandbox t63a; t4x_nics
+    t4x_ctx 'WAN_IF="ETH3"
+ETH3_MAC="not-a-mac"'
+    t4x_rejected "is not a MAC address" && grep -rq 'error_class=PERMANENT' "$PFCTX_EVENT_DIR" || return 1
+    setup_sandbox t63b; t4x_nics
+    t4x_ctx 'LAN_IF="ETH4"
+ETH4_MAC="02:00:00:00:00:99"'
+    t4x_rejected "no interface has MAC" && grep -rq 'error_class=TRANSIENT' "$PFCTX_EVENT_DIR" || return 1
+    # A valid WAN_IF next to a LAN_IF without NIC: still nothing changes.
+    setup_sandbox t63c; t4x_nics
+    t4x_ctx 'WAN_IF="ETH0"
+LAN_IF="ETH4"
+ETH4_MAC="02:00:00:00:00:99"'
+    t4x_rejected "no interface has MAC" && [ "$(xcount '//interfaces/wan' "$xml_file")" -eq 0 ] || return 1
+    # ETHERNETx_MAC is accepted when ETHx_MAC is not set.
+    setup_sandbox t63d; t4x_nics
+    {
+        printf 'WAN_IF="ETH1"\nLAN_IF="ETH0"\n'
+        printf 'ETHERNET0_MAC="02:00:00:00:00:11"\nETHERNET0_IP="10.1.0.1"\nETHERNET0_MASK="255.255.255.0"\n'
+        printf 'ETHERNET1_MAC="02:00:00:00:00:22"\nETHERNET1_IP="198.51.100.5"\nETHERNET1_MASK="255.255.255.0"\n'
+    } > "$d/mnt/context.sh"
+    run_sandbox || return 1
+    [ "$(xsel '//interfaces/wan/if' "$xml_file")" = "vtnet1" ] \
+        && [ "$(xsel '//interfaces/lan/if' "$xml_file")" = "vtnet0" ]
+}
+
+t64() {
+    # After WAN_IF moves the WAN, the gateway comes from the new WAN, not from the NIC still described as WAN.
+    setup_sandbox t64
+    add_iface vtnet0 "02:00:00:00:00:11" UP "WAN" "10.1.0.1" "255.255.255.0"
+    add_iface vtnet1 "02:00:00:00:00:22" UP "" "" ""
+    add_iface vtnet2 "02:00:00:00:00:33" UP "" "" ""
+    "$REAL_XMLSTARLET" ed -L \
+        -s "//interfaces" -t elem -n wan -v "" \
+        -s "//interfaces/wan" -t elem -n if -v "vtnet0" \
+        -s "//interfaces/wan" -t elem -n spoofmac -v "02:00:00:00:00:11" \
+        -s "//interfaces/wan" -t elem -n ipaddr -v "10.1.0.1" \
+        "$xml_file"
+    t4x_ctx 'WAN_IF="ETH2"
+ETH0_GATEWAY="10.1.0.254"
+ETH2_GATEWAY="198.51.100.254"'
+    run_sandbox || return 1
+    [ "$(xsel '//interfaces/wan/if' "$xml_file")" = "vtnet2" ] \
+        && [ "$(cur_default_gw)" = "198.51.100.254" ]
+}
+
 
 run_case 1  "Полная идемпотентность повторного неизменённого контекста" t01
 run_case 2  "Идемпотентность с WebGUI-форматированием и дополнительными тегами XML" t02
@@ -2481,6 +2831,23 @@ run_case 44 "SSH_ENABLE включает и выключает SSH штатны�
 run_case 45 "Одноразовое отключение стандартного DHCP LAN после установки" t45
 run_case 46 "Сертификат веб-интерфейса, запомненный при установке, заменяется один раз при следующей загрузке" t46
 run_case 47 "SSH-ключи хоста, имевшиеся при установке, заменяются один раз при следующей загрузке" t47
+run_case 48 "WAN_IF=ETH0 и LAN_IF=ETH1: роли по ETHx_MAC и идемпотентный повтор" t48
+run_case 49 "Произвольные WAN_IF/LAN_IF и обмен ролей без потери и дублей" t49
+run_case 50 "Границы WAN_IF: ETH50 принят, ETH51 отклонён до изменений" t50
+run_case 51 "Некорректные значения WAN_IF/LAN_IF отклоняют запуск до изменений" t51
+run_case 52 "WAN_IF/LAN_IF: нет MAC, одна карта на две роли, дубль MAC, нет карты, битая пара" t52
+run_case 53 "TYPE, противоречащий WAN_IF, игнорируется; без WAN_IF/LAN_IF TYPE работает как раньше" t53
+run_case 54 "Смена Realtek<->VirtIO и порядка карт сохраняет роли по MAC" t54
+run_case 55 "Добавление и удаление адаптера не сдвигает WAN/LAN" t55
+run_case 56 "Сопоставление по hwaddr при применённом spoofmac" t56
+run_case 57 "Роль на карту без IP/MASK переносится только при привязке в config.xml" t57
+run_case 58 "Роль, занятая неуправляемой записью, не перехватывается WAN_IF" t58
+run_case 59 "DNS карты из WAN_IF идёт первым" t59
+run_case 60 "Статика: без eval, 51 индекс, WAN_IF/LAN_IF сбрасываются при rerun" t60
+run_case 61 "TYPE, перекрытый WAN_IF/LAN_IF, не отнимает роль у старой карты" t61
+run_case 62 "OPT карты, ушедшей в wan/lan по WAN_IF, не бронируется: вытесненная получает opt1" t62
+run_case 63 "Классы ошибок WAN_IF/LAN_IF, формат MAC и запасной ETHERNETx_MAC" t63
+run_case 64 "Шлюз берётся с нового WAN после переназначения WAN_IF" t64
 
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]

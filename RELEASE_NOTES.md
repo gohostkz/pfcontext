@@ -1,6 +1,7 @@
-# pfcontext 0.4.44 (pre-release)
+# pfcontext 0.4.45 (pre-release)
 
 ## Behaviour changes since 0.4.29
+- **NICs are matched to `ETHx_MAC` by the permanent address (0.4.45).** `hwaddr` is used when pfSense shows one (an applied `spoofmac`), otherwise the current address. An active address that differs from the context MAC is set to it. A clone that kept the image MAC addresses is therefore found by its real MAC; this is verified only by automated tests.
 - **Disk expansion recovery is simpler (0.4.43–0.4.44).** `zpool online -e` runs on every `ResizeZfs` pass, also on a full pool. An earlier failure no longer blocks new events, and a new event runs at once even if a retry is scheduled. An event arriving during a run is handled by the queue service within a minute. If a run is interrupted after the partition grew, the repeat waits briefly and runs `zpool online -e` once more. If the pool then still lags far behind the partition (by more than 1 GiB and 1/32 of the partition), the run fails transiently and the queue retries it, checking again on every attempt; a pool that is simply full is reported as unchanged. A repeat does not start by itself after a clean "unchanged" result: it needs a boot, a GEOM size change or a manual run.
 - **Automatic OPT roles are bound to the NIC MAC address.** A new NIC takes the lowest free number, including one freed by a removed NIC, and OPT numbers can differ from earlier versions.
 - **An early boot script changes `config.xml` before pfSense checks interfaces.** The package adds one line to `/etc/rc.custom_boot_early`; `pkg delete` removes only that line.
@@ -9,6 +10,7 @@
 - Only `wan`, `lan` and `opt1`–`opt9999` are recognized as `TYPE`; other values log a warning and get a free OPT role.
 
 ## New since 0.4.29
+- `WAN_IF` and `LAN_IF` context variables (`ETH0`–`ETH50`) choose the NIC of the `wan` and `lan` roles by `ETHx_MAC`; without them `TYPE` works as before, there is no default (0.4.45). The values are checked before any change. Details, migration and a limit are in the README.
 - SSH host keys present at installation are replaced after the next boot (0.4.41).
 - The web GUI certificate present at installation is replaced after the next boot (0.4.40).
 - `SSH_ENABLE` context variable (0.4.38).
@@ -24,6 +26,7 @@
 - An existing role such as `opt08` no longer breaks OPT numbering; the early error log shows the real version (0.4.33).
 
 ## Verification
+- Automated tests on 0.4.45: 495 passed, 0 failed, 0 skipped. `WAN_IF`/`LAN_IF` and the matching by permanent MAC are not verified on pfSense.
 - Automated tests on 0.4.44: 478 passed, 0 failed, 0 skipped. The new disk expansion behaviour is not verified on pfSense.
 - Automated tests on 0.4.42: 477 passed, 0 failed, 0 skipped. `ResizeZfs` was restructured without an intended behaviour change; it is not verified on pfSense.
 - Automated tests on 0.4.41: 477 passed, 0 failed, 0 skipped. The SSH host key replacement is not verified on pfSense.
@@ -41,7 +44,7 @@
 - pfSense CE 2.8.x is no longer supported; no package is published for it.
 
 ## Known limitations
-- If a VM is deployed from a saved image and gets other MAC addresses, the context is not applied to the interfaces that keep the image MAC addresses, without a warning; the clone then uses the addresses of the image (reproduced on pfSense CE 2.9.2).
+- If a VM is deployed from a saved image and gets other MAC addresses, the context is not applied to the interfaces that keep the image MAC addresses, without a warning; the clone then uses the addresses of the image (reproduced on pfSense CE 2.9.2 with 0.4.40). 0.4.45 matches by the permanent MAC (`hwaddr`) and sets the active address to the context MAC; this is verified only by automated tests, not on pfSense.
 - Two interfaces in overlapping subnets are an invalid design: routing is ambiguous and access can be lost.
 - A NIC added while the VM was off is configured at the end of the boot.
 - A LAN or OPT NIC added to a running VM may stay unreachable until a reboot (reported once, not reproduced). A new OPT interface has no firewall rules, as usual in pfSense.
@@ -51,4 +54,4 @@
 - When upgrading from old experimental builds, one form of the legacy `@reboot` job in `/etc/cron.d/context.pkgsave` is not recognized.
 
 ## Files
-In [`packages/`](packages/): `pfcontext-0.4.43-freebsd16.pkg` (CE 2.9.x), `SHA256SUMS`. Full history: `pfSense/CHANGELOG.md`.
+In [`packages/`](packages/): `pfcontext-0.4.45-freebsd16.pkg` (CE 2.9.x), `SHA256SUMS`. Full history: `pfSense/CHANGELOG.md`.

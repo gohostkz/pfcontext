@@ -6,10 +6,10 @@ Plan for developing and stabilizing `pfcontext` for pfSense CE 2.9.x (FreeBSD 16
 
 | Item | State |
 | --- | --- |
-| Version | `0.4.44`, pre-release, branch `builds` (`main` has `0.4.36`) |
-| Automated tests | `FAIL_ON_SKIP=1 REQUIRE_REAL_XMLSTARLET=1 sh tests/run.sh`: 478 passed, 0 failed, 0 skipped (Linux, mocked FreeBSD tools) |
+| Version | `0.4.45`, pre-release, branch `builds` (`main` has `0.4.36`) |
+| Automated tests | `FAIL_ON_SKIP=1 REQUIRE_REAL_XMLSTARLET=1 sh tests/run.sh`: 495 passed, 0 failed, 0 skipped (Linux, mocked FreeBSD tools) |
 | Checked on pfSense CE 2.9.2 | 0.4.33–0.4.37: upgrade, repeated runs, interface write without touching other XML nodes, NIC hot add and removal, filling a freed `optN`, reboot, device renaming at boot, boot after removing a NIC while powered off; 0.4.39: DHCP/DHCPv6 cleanup of a fresh installation, `SSH_ENABLE=YES`; 0.4.40: certificate replacement after a fresh installation, power-off and start, disabling and enabling SSH, NIC hot add as OPT |
-| Not checked on a real system | SSH host key replacement (0.4.41), disk expansion with the reworked `ResizeZfs` (0.4.42–0.4.44), access through a hot-added NIC, DNS change, `TYPE` validation, shared-MAC virtual interfaces, duplicated roles, recovery after an interrupted operation |
+| Not checked on a real system | `WAN_IF`/`LAN_IF` and matching by the permanent MAC with a `spoofmac` (0.4.45), SSH host key replacement (0.4.41), disk expansion with the reworked `ResizeZfs` (0.4.42–0.4.44), access through a hot-added NIC, DNS change, `TYPE` validation, shared-MAC virtual interfaces, duplicated roles, recovery after an interrupted operation |
 | Static analysis (0.4.44) | `shellcheck -s sh` on `build-package.sh`, `ContextOnly`, `modules/*`, `pkg/*` and `rc.d/pfcontext.sh` (18 files): 27 findings (see `CODE-9`) |
 
 ## 2. Principles
@@ -60,7 +60,9 @@ Plan for developing and stabilizing `pfcontext` for pfSense CE 2.9.x (FreeBSD 16
 - [ ] **1.6 follow-up verification:** persistence of the hook file across a pfSense upgrade.
 - [x] **Overlapping subnets (`0.4.37` passed on CE 2.9.2, including the first boot and reboot of a new VM):** on CE 2.9.2, replacing a NIC with one in the LAN subnet moved the connected route to the new OPT interface and cut LAN access while `pf` was enabled. Likely cause: an event run reconfigured NICs while `rc.bootup` was still setting them up from the previously read `config.xml`. `0.4.37` queues event runs while `/var/run/booting` exists and warns about overlapping subnets. The same replacement on the stand kept the route on LAN and access working. First reboot after a clean installation with unchanged addresses also passed. Two interfaces in one subnet remain an invalid design.
 - [ ] **1.6 known limits (decide whether to keep):** the prompt can still appear if WAN or LAN lost its NIC, the context is unreadable, a removed NIC's role was renamed, or a VLAN, QinQ, LAGG or PPP entry uses an affected device. Firewall rules and other references to a removed `optN` stay and apply to the NIC that takes the number later.
-- [ ] **MAC matching (reproduced on CE 2.9.2 with 0.4.40 on 2026-12-01):** `ContextOnly` matches on the current `ether` address, while pfSense applies the saved `spoofmac` at boot. A clone with new MACs kept the image MACs and addresses on WAN and LAN, the context was not applied to them and the run ended with exit code 0 without a warning; a NIC added in addition was configured. Planned: replace an inherited `spoofmac` early at boot, also match by `hwaddr`, warn when nothing matches. The early script already prefers `hwaddr`.
+- [ ] **MAC matching (reproduced on CE 2.9.2 with 0.4.40 on 2026-12-01):** `ContextOnly` matches on the current `ether` address, while pfSense applies the saved `spoofmac` at boot. A clone with new MACs kept the image MACs and addresses on WAN and LAN, the context was not applied to them and the run ended with exit code 0 without a warning; a NIC added in addition was configured. `0.4.45` matches by `hwaddr` first and sets the active `ether` to the context MAC (automated tests only, to be checked on a clone). Still planned: replace an inherited `spoofmac` early at boot, warn when nothing matches. The early script already prefers `hwaddr`.
+- [ ] **`WAN_IF`/`LAN_IF` (0.4.45, native check):** on CE 2.9.2 with a snapshot: explicit `WAN_IF`/`LAN_IF`, swapping the roles, Realtek ↔ VirtIO and a changed NIC order, a hot-added and removed adapter, a rejected value (nothing changes). Known limit: replacing a WAN or LAN NIC while the VM is off together with a `WAN_IF`/`LAN_IF` change can stop the boot at the assignment prompt (`iface-remap.sh` does not read these variables; same as without them).
+- [ ] **`eval` in context lookups:** the new `WAN_IF`/`LAN_IF` code has none; `get_ctx_var`, the gateway block of `ContextOnly` and `pfctx_dns_collect` still use it with a numeric-only index. Replace only on request.
 - [ ] **Virtual interface list (to verify):** `pfctx_net_is_virtual_iface` does not include `pppoe`, `ppp`, `l2tp`, `pptp`, `vxlan`, `epair` or `*_wlan`.
 - [ ] **CODE-8:** `pkg-post-install` recognizes one legacy `@reboot` form; another one is reported but no sample is available. Not blocking: builds 0.4.02–0.4.26 have no customer installations.
 - [ ] **CODE-9:** triage 27 ShellCheck findings as of 0.4.44 (`SC2317` 9, `SC2016` 8, `SC2329` 4, `SC2015` 3, `SC2012`, `SC2086`, `SC2129` 1 each; 14 files) and justify every suppression. When `ContextOnly` is checked on its own, `SC2154` on `_cc_src_hash` appears: it is expected, `sync-conf.sh` sets it. The count depends on the set of files and options; record the command next to the number.
@@ -201,9 +203,9 @@ D5 is resolved (2026-11-29): an invalid `TYPE` logs a warning and gets a free OP
 
 ## 9. Next steps
 
-1. Rebuild the golden image with the current package (`packages/`, 0.4.44), deploy clones and compare certificates and SSH host keys (0.4.41).
+1. Rebuild the golden image with the current package (`packages/`, 0.4.45), deploy clones and compare certificates and SSH host keys (0.4.41).
    Check `ResizeZfs` (0.4.42–0.4.44) on a CE 2.9.2 VM with a snapshot and console: required before publication to `main`.
-   Then fix MAC matching for clones (reproduced on CE 2.9.2).
+   Then finish MAC matching for clones (reproduced on CE 2.9.2 with 0.4.40): the `ContextOnly` part (matching by `hwaddr`, setting the active address) is in 0.4.45 and waits for a check on a clone; replacing an inherited `spoofmac` early at boot is still open.
 2. Make the project CE 2.9.x only: remove the CE 2.8.x target from `build-package.sh`, its tests and `INSTALL.md`.
 3. Fix bridge references (1.6) and run the native checks for 1.2–1.4.
 4. Start stage 2 with baseline measurements.
@@ -230,3 +232,4 @@ D5 is resolved (2026-11-29): an invalid `TYPE` logs a warning and gets a free OP
 | 2026-12-01 | 0.4.42 | 477 passed (automated only). Phase ordering matched the previous code in 128 comparisons, label resolution in 576 |
 | 2026-12-02 | 0.4.43 | 477 passed (automated only) |
 | 2026-12-02 | 0.4.44 | 478 passed (automated only); a resumed run with a lagging pool is retried through the queue |
+| 2026-12-03 | 0.4.45 | 495 passed (automated only); `WAN_IF`/`LAN_IF` (17 new cases) and matching by the permanent MAC. Reviewed by a second reviewer: plan and code, one blocker and one major finding fixed |

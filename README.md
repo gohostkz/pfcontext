@@ -8,14 +8,14 @@ On pfSense CE 2.9.x, as `root`:
 
 ```sh
 pkg install -y xmlstarlet
-pkg add https://raw.githubusercontent.com/gohostkz/pfcontext/builds/packages/pfcontext-0.4.44-freebsd16.pkg
+pkg add https://raw.githubusercontent.com/gohostkz/pfcontext/builds/packages/pfcontext-0.4.45-freebsd16.pkg
 ```
 
 Contextualization runs at the next boot; to run it now: `/etc/context.d/ContextOnly`.
 
 [Packages](packages/) · [Checksums](packages/SHA256SUMS) · [What changed](RELEASE_NOTES.md) · [History](pfSense/CHANGELOG.md) · [Upgrade, removal, rollback](pfSense/INSTALL.md) · [Roadmap](pfSense/ROADMAP.md)
 
-> Status: 0.4.44 is a pre-release; the SSH host key replacement (0.4.41) and the reworked disk expansion (0.4.42–0.4.44) are not verified on pfSense. On pfSense CE 2.9.2: interface changes and reboots were checked with 0.4.33–0.4.37, the DHCP/DHCPv6 cleanup of a fresh installation and enabling SSH with 0.4.39. The certificate replacement of 0.4.40 passed after a fresh installation, power-off and start. Switching SSH off and on with `SSH_ENABLE` passed with 0.4.40 (checked in the log). On a clone with new MAC addresses (0.4.40) the context was not applied to the inherited interfaces.
+> Status: 0.4.45 is a pre-release; `WAN_IF`/`LAN_IF` and matching by the permanent MAC (0.4.45), the SSH host key replacement (0.4.41) and the reworked disk expansion (0.4.42–0.4.44) are not verified on pfSense. On pfSense CE 2.9.2: interface changes and reboots were checked with 0.4.33–0.4.37, the DHCP/DHCPv6 cleanup of a fresh installation and enabling SSH with 0.4.39. The certificate replacement of 0.4.40 passed after a fresh installation, power-off and start. Switching SSH off and on with `SSH_ENABLE` passed with 0.4.40 (checked in the log). On a clone with new MAC addresses (0.4.40) the context was not applied to the inherited interfaces.
 
 ## Purpose
 
@@ -52,6 +52,17 @@ CONTEXT = [
 | `ETHx_MASK` / `ETHERNETx_MASK` | Dotted IPv4 netmask, e.g. `255.255.255.0` | Set together with `IP`. For a `/24` network, enter `255.255.255.0`. |
 | `ETHx_GATEWAY` / `ETHERNETx_GATEWAY` | IPv4 address, e.g. `192.0.2.1` | Sets the default gateway for WAN. See `WAN_GATEWAY` under **System** for the fallback. |
 | `ETHx_DNS` / `ETHERNETx_DNS` | Space-separated IPv4 or IPv6 addresses | Adds servers to the system DNS list regardless of whether the MAC matches a NIC. Entries with `TYPE=wan` go first. pfcontext removes duplicates and uses up to four servers by default. An invalid address rejects the update. |
+
+**`WAN_IF` / `LAN_IF` (0.4.45)** choose the NIC of the `wan` and `lan` roles instead of `ETHx_TYPE`: `WAN_IF="ETH2"` gives `wan` to the NIC whose MAC is `ETH2_MAC` (or `ETHERNET2_MAC`). Values are `ETH0`–`ETH50` in upper case. Both are optional and have **no default**: without them `TYPE` works as before. When set, they are checked before any change:
+
+- A value outside `ETH0`–`ETH50` (also an empty one), a missing or malformed `ETHx_MAC`, the same NIC for both roles, or a MAC also declared for another index rejects the update.
+- A NIC that is not present yet is retried later. A role held by an entry pfcontext does not manage (VLAN, bridge) is not taken over.
+- A `TYPE` that contradicts them is ignored with a warning: any `TYPE` on the selected NIC, or a `wan`/`lan` `TYPE` on another NIC.
+- A role moves to another NIC only if that NIC has `IP` and `MASK`, or if `config.xml` already binds the role to it. The `ETHx_DNS` of the `WAN_IF` NIC come first.
+
+*Migration:* existing `TYPE` settings keep working, also together with `WAN_IF`/`LAN_IF`. To move over, add `WAN_IF`/`LAN_IF` that point at the same NICs, then remove the `wan`/`lan` `TYPE` lines; `TYPE` stays valid for `optN`. Removing the `wan`/`lan` `TYPE` is not planned before the first stable release. *Limit:* if a WAN or LAN NIC is replaced while the VM is off and `WAN_IF`/`LAN_IF` change at the same time, the boot can stop at the interface assignment prompt, as it already can when a WAN or LAN NIC is replaced without them.
+
+NICs are matched to `ETHx_MAC` by the permanent hardware address (`hwaddr`), or by the current address when none is shown; an active address that differs from it (an inherited `spoofmac`) is set to it.
 
 **Automatic OPT roles** are bound to the NIC MAC address saved in `config.xml`: a NIC keeps its `optN` when other NICs are added, removed or renamed. Removing a NIC leaves its number free; a new NIC gets the lowest free number. An explicit `TYPE` takes priority.
 

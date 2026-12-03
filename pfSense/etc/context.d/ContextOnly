@@ -309,7 +309,7 @@ _ctx_exec_rerun() {
     PFCTX_RERUN_COUNT=$((PFCTX_RERUN_COUNT + 1))
     PFCTX_EVENT_TYPE="$_cer_type"
     export PFCTX_RERUN_COUNT PFCTX_EVENT_TYPE PFCTX_LOCK_INHERITED _pfctx_rl_dir _pfctx_rl_pid PFCTX_RUN_ID PFCTX_CLAIMED_EVENTS PFCTX_CLAIM_GEN
-    for _cer_v in WAN_GATEWAY PASSWORD PASSWORD_ROOT _pfctx_pw _pfctx_pw_root _ctx_target_pw \
+    for _cer_v in WAN_GATEWAY WAN_IF LAN_IF PASSWORD PASSWORD_ROOT _pfctx_pw _pfctx_pw_root _ctx_target_pw \
                    BLOCK_PRIVATE_NETWORKS BLOCK_BOGON_NETWORKS \
                    RC_RELOAD_ALL RC_RELOAD_IFACE RC_RELOAD_DNS SSH_PUBLIC_KEY SSH_ENABLE PFCTL FIRST_BOOT SET_HOSTNAME \
                    PASSWORD_SYNC_FAILED XML_SYNC_FAILED CONTEXT_ERROR XML_COMMIT_STATE \
@@ -894,6 +894,88 @@ _ctx_eth_indices() {
         -e 's/^ETHERNET\([0-9][0-9]*\)_[A-Za-z0-9_]*=.*/\1/p' | sort -nu
 }
 
+# Parse a WAN_IF / LAN_IF value: only ETH0..ETH50 in upper case (quotes and blanks are dropped).
+# Args: $1 - raw value. Output: the numeric index. Returns: 0 if valid, 1 otherwise.
+_ctx_ifvar_index() {
+    _civx_v=$(printf '%s' "$1" | tr -d "\"'[:space:]")
+    case "$_civx_v" in
+        ETH[0-9]|ETH[1-9][0-9]) ;;
+        *) return 1 ;;
+    esac
+    _civx_n="${_civx_v#ETH}"
+    [ "$_civx_n" -le 50 ] || return 1
+    printf '%s' "$_civx_n"
+}
+
+# MAC variable of context NIC 0..50 (ETHn_MAC first, then ETHERNETn_MAC) without eval: the
+# names are spelled out so that no variable name is ever built from the context.
+# Args: $1 - index 0..50. Output: the raw value (empty if unset). Returns: 0.
+_ctx_eth_mac_of() {
+    case "$1" in
+        0) _cem_v="${ETH0_MAC:-}"; [ -n "$_cem_v" ] || _cem_v="${ETHERNET0_MAC:-}" ;;
+        1) _cem_v="${ETH1_MAC:-}"; [ -n "$_cem_v" ] || _cem_v="${ETHERNET1_MAC:-}" ;;
+        2) _cem_v="${ETH2_MAC:-}"; [ -n "$_cem_v" ] || _cem_v="${ETHERNET2_MAC:-}" ;;
+        3) _cem_v="${ETH3_MAC:-}"; [ -n "$_cem_v" ] || _cem_v="${ETHERNET3_MAC:-}" ;;
+        4) _cem_v="${ETH4_MAC:-}"; [ -n "$_cem_v" ] || _cem_v="${ETHERNET4_MAC:-}" ;;
+        5) _cem_v="${ETH5_MAC:-}"; [ -n "$_cem_v" ] || _cem_v="${ETHERNET5_MAC:-}" ;;
+        6) _cem_v="${ETH6_MAC:-}"; [ -n "$_cem_v" ] || _cem_v="${ETHERNET6_MAC:-}" ;;
+        7) _cem_v="${ETH7_MAC:-}"; [ -n "$_cem_v" ] || _cem_v="${ETHERNET7_MAC:-}" ;;
+        8) _cem_v="${ETH8_MAC:-}"; [ -n "$_cem_v" ] || _cem_v="${ETHERNET8_MAC:-}" ;;
+        9) _cem_v="${ETH9_MAC:-}"; [ -n "$_cem_v" ] || _cem_v="${ETHERNET9_MAC:-}" ;;
+        10) _cem_v="${ETH10_MAC:-}"; [ -n "$_cem_v" ] || _cem_v="${ETHERNET10_MAC:-}" ;;
+        11) _cem_v="${ETH11_MAC:-}"; [ -n "$_cem_v" ] || _cem_v="${ETHERNET11_MAC:-}" ;;
+        12) _cem_v="${ETH12_MAC:-}"; [ -n "$_cem_v" ] || _cem_v="${ETHERNET12_MAC:-}" ;;
+        13) _cem_v="${ETH13_MAC:-}"; [ -n "$_cem_v" ] || _cem_v="${ETHERNET13_MAC:-}" ;;
+        14) _cem_v="${ETH14_MAC:-}"; [ -n "$_cem_v" ] || _cem_v="${ETHERNET14_MAC:-}" ;;
+        15) _cem_v="${ETH15_MAC:-}"; [ -n "$_cem_v" ] || _cem_v="${ETHERNET15_MAC:-}" ;;
+        16) _cem_v="${ETH16_MAC:-}"; [ -n "$_cem_v" ] || _cem_v="${ETHERNET16_MAC:-}" ;;
+        17) _cem_v="${ETH17_MAC:-}"; [ -n "$_cem_v" ] || _cem_v="${ETHERNET17_MAC:-}" ;;
+        18) _cem_v="${ETH18_MAC:-}"; [ -n "$_cem_v" ] || _cem_v="${ETHERNET18_MAC:-}" ;;
+        19) _cem_v="${ETH19_MAC:-}"; [ -n "$_cem_v" ] || _cem_v="${ETHERNET19_MAC:-}" ;;
+        20) _cem_v="${ETH20_MAC:-}"; [ -n "$_cem_v" ] || _cem_v="${ETHERNET20_MAC:-}" ;;
+        21) _cem_v="${ETH21_MAC:-}"; [ -n "$_cem_v" ] || _cem_v="${ETHERNET21_MAC:-}" ;;
+        22) _cem_v="${ETH22_MAC:-}"; [ -n "$_cem_v" ] || _cem_v="${ETHERNET22_MAC:-}" ;;
+        23) _cem_v="${ETH23_MAC:-}"; [ -n "$_cem_v" ] || _cem_v="${ETHERNET23_MAC:-}" ;;
+        24) _cem_v="${ETH24_MAC:-}"; [ -n "$_cem_v" ] || _cem_v="${ETHERNET24_MAC:-}" ;;
+        25) _cem_v="${ETH25_MAC:-}"; [ -n "$_cem_v" ] || _cem_v="${ETHERNET25_MAC:-}" ;;
+        26) _cem_v="${ETH26_MAC:-}"; [ -n "$_cem_v" ] || _cem_v="${ETHERNET26_MAC:-}" ;;
+        27) _cem_v="${ETH27_MAC:-}"; [ -n "$_cem_v" ] || _cem_v="${ETHERNET27_MAC:-}" ;;
+        28) _cem_v="${ETH28_MAC:-}"; [ -n "$_cem_v" ] || _cem_v="${ETHERNET28_MAC:-}" ;;
+        29) _cem_v="${ETH29_MAC:-}"; [ -n "$_cem_v" ] || _cem_v="${ETHERNET29_MAC:-}" ;;
+        30) _cem_v="${ETH30_MAC:-}"; [ -n "$_cem_v" ] || _cem_v="${ETHERNET30_MAC:-}" ;;
+        31) _cem_v="${ETH31_MAC:-}"; [ -n "$_cem_v" ] || _cem_v="${ETHERNET31_MAC:-}" ;;
+        32) _cem_v="${ETH32_MAC:-}"; [ -n "$_cem_v" ] || _cem_v="${ETHERNET32_MAC:-}" ;;
+        33) _cem_v="${ETH33_MAC:-}"; [ -n "$_cem_v" ] || _cem_v="${ETHERNET33_MAC:-}" ;;
+        34) _cem_v="${ETH34_MAC:-}"; [ -n "$_cem_v" ] || _cem_v="${ETHERNET34_MAC:-}" ;;
+        35) _cem_v="${ETH35_MAC:-}"; [ -n "$_cem_v" ] || _cem_v="${ETHERNET35_MAC:-}" ;;
+        36) _cem_v="${ETH36_MAC:-}"; [ -n "$_cem_v" ] || _cem_v="${ETHERNET36_MAC:-}" ;;
+        37) _cem_v="${ETH37_MAC:-}"; [ -n "$_cem_v" ] || _cem_v="${ETHERNET37_MAC:-}" ;;
+        38) _cem_v="${ETH38_MAC:-}"; [ -n "$_cem_v" ] || _cem_v="${ETHERNET38_MAC:-}" ;;
+        39) _cem_v="${ETH39_MAC:-}"; [ -n "$_cem_v" ] || _cem_v="${ETHERNET39_MAC:-}" ;;
+        40) _cem_v="${ETH40_MAC:-}"; [ -n "$_cem_v" ] || _cem_v="${ETHERNET40_MAC:-}" ;;
+        41) _cem_v="${ETH41_MAC:-}"; [ -n "$_cem_v" ] || _cem_v="${ETHERNET41_MAC:-}" ;;
+        42) _cem_v="${ETH42_MAC:-}"; [ -n "$_cem_v" ] || _cem_v="${ETHERNET42_MAC:-}" ;;
+        43) _cem_v="${ETH43_MAC:-}"; [ -n "$_cem_v" ] || _cem_v="${ETHERNET43_MAC:-}" ;;
+        44) _cem_v="${ETH44_MAC:-}"; [ -n "$_cem_v" ] || _cem_v="${ETHERNET44_MAC:-}" ;;
+        45) _cem_v="${ETH45_MAC:-}"; [ -n "$_cem_v" ] || _cem_v="${ETHERNET45_MAC:-}" ;;
+        46) _cem_v="${ETH46_MAC:-}"; [ -n "$_cem_v" ] || _cem_v="${ETHERNET46_MAC:-}" ;;
+        47) _cem_v="${ETH47_MAC:-}"; [ -n "$_cem_v" ] || _cem_v="${ETHERNET47_MAC:-}" ;;
+        48) _cem_v="${ETH48_MAC:-}"; [ -n "$_cem_v" ] || _cem_v="${ETHERNET48_MAC:-}" ;;
+        49) _cem_v="${ETH49_MAC:-}"; [ -n "$_cem_v" ] || _cem_v="${ETHERNET49_MAC:-}" ;;
+        50) _cem_v="${ETH50_MAC:-}"; [ -n "$_cem_v" ] || _cem_v="${ETHERNET50_MAC:-}" ;;
+        *) _cem_v="" ;;
+    esac
+    printf '%s' "$_cem_v"
+}
+
+# Fail a WAN_IF / LAN_IF check before any change.
+# Args: $1 - PERMANENT|TRANSIENT, $2 - reason, $3 - message. Returns: 0.
+_ctx_if_fail() {
+    XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
+    pfctx_set_error_class "$1" "$2"
+    pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "$3"
+}
+
 # --- Pre-validation and initial runtime network snapshot (before any OS mutation) ---
 if [ -n "${BLOCK_PRIVATE_NETWORKS:-}" ] && [ "$BLOCK_PRIVATE_NETWORKS" != "YES" ] && [ "$BLOCK_PRIVATE_NETWORKS" != "NO" ]; then
     XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
@@ -915,6 +997,56 @@ if [ -n "${WAN_GATEWAY:-}" ]; then
 fi
 
 _ctx_indices=$(_ctx_eth_indices)
+
+# WAN_IF / LAN_IF: explicit role -> NIC assignment (ETH0..ETH50, resolved through ETHx_MAC).
+# An unset variable keeps the TYPE-based assignment; a set one is validated here, before any change.
+_ctx_wan_if_idx=""
+_ctx_lan_if_idx=""
+_ctx_wan_if_mac=""
+_ctx_lan_if_mac=""
+PFCTX_DNS_WAN_IDX=""
+if [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ]; then
+    for _civ_role in wan lan; do
+        if [ "$_civ_role" = wan ]; then
+            [ "${WAN_IF+set}" = set ] || continue
+            _civ_val="${WAN_IF:-}"; _civ_name="WAN_IF"
+        else
+            [ "${LAN_IF+set}" = set ] || continue
+            _civ_val="${LAN_IF:-}"; _civ_name="LAN_IF"
+        fi
+        if ! _civ_idx=$(_ctx_ifvar_index "$_civ_val"); then
+            _ctx_if_fail "PERMANENT" "invalid_${_civ_role}_if" "Invalid $_civ_name '$_civ_val': expected ETH0..ETH50 in upper case; refusing to modify network assignments"
+            break
+        fi
+        _civ_mac=$(_ctx_eth_mac_of "$_civ_idx" | tr -d "\"'[:space:]" | tr '[:upper:]' '[:lower:]')
+        if [ -z "$_civ_mac" ]; then
+            _ctx_if_fail "PERMANENT" "missing_${_civ_role}_if_mac" "$_civ_name=ETH${_civ_idx} but ETH${_civ_idx}_MAC is not set; refusing to modify network assignments"
+            break
+        fi
+        if ! printf '%s' "$_civ_mac" | grep -Eq '^([0-9a-f]{2}:){5}[0-9a-f]{2}$'; then
+            _ctx_if_fail "PERMANENT" "invalid_${_civ_role}_if_mac" "$_civ_name=ETH${_civ_idx} but ETH${_civ_idx}_MAC '$_civ_mac' is not a MAC address; refusing to modify network assignments"
+            break
+        fi
+        for _civ_o in $_ctx_indices; do
+            [ "$_civ_o" = "$_civ_idx" ] && continue
+            _civ_omac=$(get_ctx_var "$_civ_o" "MAC" | tr -d "\"'[:space:]" | tr '[:upper:]' '[:lower:]')
+            if [ "$_civ_omac" = "$_civ_mac" ]; then
+                _ctx_if_fail "PERMANENT" "duplicate_${_civ_role}_if_mac" "MAC $_civ_mac of $_civ_name=ETH${_civ_idx} is also declared for ETH${_civ_o}; refusing to modify network assignments"
+                break 2
+            fi
+        done
+        if [ "$_civ_role" = wan ]; then
+            _ctx_wan_if_idx="$_civ_idx"; _ctx_wan_if_mac="$_civ_mac"
+        else
+            _ctx_lan_if_idx="$_civ_idx"; _ctx_lan_if_mac="$_civ_mac"
+        fi
+    done
+    if [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ -n "$_ctx_wan_if_idx" ] && [ "$_ctx_wan_if_idx" = "$_ctx_lan_if_idx" ]; then
+        _ctx_if_fail "PERMANENT" "duplicate_wan_lan_if" "WAN_IF and LAN_IF both select ETH${_ctx_wan_if_idx}; refusing to modify network assignments"
+    fi
+    # shellcheck disable=SC2034 # Read by pfctx_dns_collect() in modules/net-state.sh
+    PFCTX_DNS_WAN_IDX="$_ctx_wan_if_idx"
+fi
 PFCTX_DNS_LIST=""
 # shellcheck disable=SC2034 # Reset before pfctx_dns_collect() in modules/net-state.sh
 PFCTX_DNS_COUNT=0
@@ -1061,7 +1193,8 @@ if [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ];
                 pfctx_log "ERROR" "ContextOnly" "ERROR" "$_ctx_if_rc" "Failed querying interface $iface via ifconfig; refusing partial inventory"
                 break
             fi
-            sys_mac=$(printf '%s\n' "$_ctx_if_out" | awk '/ether/{print tolower($2); exit}')
+            # hwaddr is the permanent address when a spoofmac is applied; otherwise only ether is printed.
+            sys_mac=$(printf '%s\n' "$_ctx_if_out" | awk '$1=="hwaddr"{h=$2} $1=="ether"{e=$2} END{print tolower(h!="" ? h : e)}')
             [ -n "$sys_mac" ] || continue
             case " $_claimed_ctx_macs " in
                 *" $sys_mac "*) continue ;;
@@ -1165,6 +1298,35 @@ if [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ];
             esac
         fi
 
+        # Explicit WAN_IF / LAN_IF: the NIC must be present (a missing one may only be late: retry)
+        # and the role must not be held by an unmanaged entry (VLAN, bridge): nothing is changed then.
+        for _civ_role in wan lan; do
+            [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ] || break
+            if [ "$_civ_role" = wan ]; then
+                _civ_idx="$_ctx_wan_if_idx"; _civ_mac="$_ctx_wan_if_mac"; _civ_name="WAN_IF"
+            else
+                _civ_idx="$_ctx_lan_if_idx"; _civ_mac="$_ctx_lan_if_mac"; _civ_name="LAN_IF"
+            fi
+            [ -n "$_civ_idx" ] || continue
+            _civ_found=0
+            while IFS='|' read -r _civ_pif _civ_pmac _civ_pidx; do
+                if [ "${_civ_pidx:-}" = "$_civ_idx" ] && [ "${_civ_pmac:-}" = "$_civ_mac" ]; then
+                    _civ_found=1
+                fi
+            done <<EOF
+$_matched_pairs
+EOF
+            if [ "$_civ_found" -eq 0 ]; then
+                _ctx_if_fail "TRANSIENT" "${_civ_role}_if_nic_missing" "$_civ_name=ETH${_civ_idx}: no interface has MAC $_civ_mac; refusing to modify network assignments"
+                continue
+            fi
+            case " $_unmanaged_roles " in
+                *" $_civ_role "*)
+                    _ctx_if_fail "PERMANENT" "${_civ_role}_if_role_unmanaged" "$_civ_name=ETH${_civ_idx}: role $_civ_role is held by an unmanaged interface entry; refusing to modify network assignments"
+                    ;;
+            esac
+        done
+
         _plan_file="$PFCTX_NET_SNAPSHOT_DIR/iface.plan"
         : > "$_plan_file"
         _preserve_managed_roles=""
@@ -1186,12 +1348,24 @@ if [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ];
         # and a NIC keeps its OPT role when others are added or removed.
         _ctx_explicit_wan=0
         _ctx_explicit_lan=0
+        # An explicit WAN_IF / LAN_IF is a request too: no other NIC keeps its old role from XML.
+        if [ -n "$_ctx_wan_if_idx" ]; then _ctx_explicit_wan=1; fi
+        if [ -n "$_ctx_lan_if_idx" ]; then _ctx_explicit_lan=1; fi
         _ctx_reserved_opts=""
         _ctx_kept_opts=""
         _ctx_kept_roles=""
         while IFS='|' read -r _ps_if _ps_mac _ps_idx; do
             [ -n "${_ps_if:-}" ] || continue
+            # A NIC chosen by WAN_IF / LAN_IF takes its role from there: its TYPE and old OPT role count for nothing.
+            if { [ -n "$_ctx_wan_if_idx" ] && [ "$_ps_idx" = "$_ctx_wan_if_idx" ]; } \
+                || { [ -n "$_ctx_lan_if_idx" ] && [ "$_ps_idx" = "$_ctx_lan_if_idx" ]; }; then
+                continue
+            fi
             _ps_t=$(get_ctx_var "$_ps_idx" "TYPE" | tr -d "\"'[:space:]" | tr '[:upper:]' '[:lower:]')
+            # A wan/lan TYPE that WAN_IF / LAN_IF overrides is ignored here as in the plan below.
+            if { [ "$_ps_t" = wan ] && [ -n "$_ctx_wan_if_idx" ]; } || { [ "$_ps_t" = lan ] && [ -n "$_ctx_lan_if_idx" ]; }; then
+                _ps_t=""
+            fi
             case "$_ps_t" in
                 wan) _ctx_explicit_wan=1 ;;
                 lan) _ctx_explicit_lan=1 ;;
@@ -1219,7 +1393,29 @@ EOF
             gw=$(get_ctx_var "$idx" "GATEWAY" | tr -d "\"'[:space:]")
             iface_type=$(get_ctx_var "$idx" "TYPE" | tr -d "\"'[:space:]")
 
+            # WAN_IF / LAN_IF decide wan/lan; a TYPE that contradicts them is ignored (with a warning).
+            _forced_role=""
+            if [ -n "$_ctx_wan_if_idx" ] && [ "$idx" = "$_ctx_wan_if_idx" ]; then
+                _forced_role="wan"
+            elif [ -n "$_ctx_lan_if_idx" ] && [ "$idx" = "$_ctx_lan_if_idx" ]; then
+                _forced_role="lan"
+            fi
             if [ -n "$iface_type" ]; then
+                _ft_lc=$(printf '%s' "$iface_type" | tr '[:upper:]' '[:lower:]')
+                if [ -n "$_forced_role" ] && [ "$_ft_lc" != "$_forced_role" ]; then
+                    pfctx_log "WARN" "ContextOnly" "OK" 0 "TYPE '$iface_type' of $iface (MAC=$sys_mac) ignored: ETH${idx} is selected as $_forced_role by WAN_IF/LAN_IF"
+                elif [ -z "$_forced_role" ] && { { [ "$_ft_lc" = wan ] && [ -n "$_ctx_wan_if_idx" ]; } || { [ "$_ft_lc" = lan ] && [ -n "$_ctx_lan_if_idx" ]; }; }; then
+                    pfctx_log "WARN" "ContextOnly" "OK" 0 "TYPE '$iface_type' of $iface (MAC=$sys_mac) ignored: the $_ft_lc role is selected by WAN_IF/LAN_IF"
+                    iface_type=""
+                fi
+            fi
+
+            if [ -n "$_forced_role" ]; then
+                network="$_forced_role"
+                desc=$(printf '%s' "$network" | tr '[:lower:]' '[:upper:]')
+                if [ "$network" = "wan" ]; then wan_assigned=true; else lan_assigned=true; fi
+                used_networks="${used_networks}${used_networks:+ }${network}"
+            elif [ -n "$iface_type" ]; then
                 lower_type=$(printf '%s' "$iface_type" | tr '[:upper:]' '[:lower:]')
                 case "$lower_type" in
                     lan)
@@ -1298,6 +1494,16 @@ EOF
                     WAN_GATEWAY="$gw"
                 fi
             else
+                # Without IP/MASK a role cannot be moved: an explicit WAN_IF / LAN_IF is only accepted
+                # here when config.xml already binds the role to this NIC.
+                if [ -n "$_forced_role" ]; then
+                    if [ "$network" = "wan" ]; then _fb_mac="$_orig_wan_mac"; _fb_if="$_orig_wan_if"; else _fb_mac="$_orig_lan_mac"; _fb_if="$_orig_lan_if"; fi
+                    if ! { { [ -n "$_fb_mac" ] && [ "$sys_mac" = "$_fb_mac" ]; } \
+                        || { [ -z "$_fb_mac" ] && [ -n "$_fb_if" ] && [ "$iface" = "$_fb_if" ]; }; }; then
+                        _ctx_if_fail "PERMANENT" "${network}_if_requires_ip" "ETH${idx} is selected as $network by WAN_IF/LAN_IF but has no IP/MASK and config.xml binds $network to another interface; set ETH${idx}_IP and ETH${idx}_MASK"
+                        break
+                    fi
+                fi
                 _preserve_managed_roles="${_preserve_managed_roles}${_preserve_managed_roles:+ }${network}"
                 if [ "$network" = "wan" ] && [ -n "$gw" ]; then
                     WAN_GATEWAY="$gw"
@@ -1965,9 +2171,16 @@ else
 fi
 for ifeth in $(ifconfig -l 2>/dev/null); do
     _gw_ifout=$(ifconfig "$ifeth" 2>/dev/null || true)
-    eth_mac=$(printf '%s\n' "$_gw_ifout" | awk '/ether/ {print $2; exit}')
+    eth_mac=$(printf '%s\n' "$_gw_ifout" | awk '$1=="hwaddr"{h=$2} $1=="ether"{e=$2} END{print (h!="" ? h : e)}')
     [ -n "$eth_mac" ] || continue
-    if [ "$ifeth" = "${_gw_xml_wan_if:-}" ] || printf '%s\n' "$_gw_ifout" | grep -q 'description: WAN'; then
+    # The WAN named in config.xml wins; the runtime description is only a fallback without one.
+    _gw_is_wan=0
+    if [ -n "${_gw_xml_wan_if:-}" ]; then
+        [ "$ifeth" = "$_gw_xml_wan_if" ] && _gw_is_wan=1
+    elif printf '%s\n' "$_gw_ifout" | grep -q 'description: WAN'; then
+        _gw_is_wan=1
+    fi
+    if [ "$_gw_is_wan" -eq 1 ]; then
         pfctx_log "INFO" "ContextOnly" "OK" 0 "Found WAN interface $ifeth (MAC=$eth_mac)"
         _gw_mac_lc=$(printf '%s' "$eth_mac" | tr '[:upper:]' '[:lower:]')
         for _gw_idx in $_gw_indices; do
