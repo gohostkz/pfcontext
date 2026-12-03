@@ -1,4 +1,4 @@
-# pfcontext 0.4.45 (pre-release)
+# pfcontext 0.5.01 (pre-release)
 
 ## Behaviour changes since 0.4.29
 - **NICs are matched to `ETHx_MAC` by the permanent address (0.4.45).** `hwaddr` is used when pfSense shows one (an applied `spoofmac`), otherwise the current address. An active address that differs from the context MAC is set to it. A clone that kept the image MAC addresses is therefore found by its real MAC; this is verified only by automated tests.
@@ -10,6 +10,7 @@
 - Only `wan`, `lan` and `opt1`–`opt9999` are recognized as `TYPE`; other values log a warning and get a free OPT role.
 
 ## New since 0.4.29
+- `pfcontext-golden-image` prepares a template VM (0.5.01): with no arguments it prints the help; `--check` reports readiness, `--all` replaces the `admin` password with an unstored random one (`--keep-admin-password` keeps it), clears admin SSH keys, anonymizes the config revision, removes pfcontext one-time state, the context log, root history and the pkg cache, writes a manifest and powers the VM off; `--verify-clone` checks a deployed VM. A template that was rebooted after the installation, or that holds secret-like data in `config.xml`, is refused before any change. Clones need `PASSWORD`, `PASSWORD_ROOT` or `SSH_PUBLIC_KEY` in the context. Details: `pfSense/INSTALL.md`, "Golden image".
 - `WAN_IF` and `LAN_IF` context variables (`ETH0`–`ETH50`) choose the NIC of the `wan` and `lan` roles by `ETHx_MAC`; without them `TYPE` works as before, there is no default (0.4.45). The values are checked before any change. Details, migration and a limit are in the README.
 - SSH host keys present at installation are replaced after the next boot (0.4.41).
 - The web GUI certificate present at installation is replaced after the next boot (0.4.40).
@@ -26,6 +27,7 @@
 - An existing role such as `opt08` no longer breaks OPT numbering; the early error log shows the real version (0.4.33).
 
 ## Verification
+- Automated tests on 0.5.01: 517 passed, 0 failed, 0 skipped. `pfcontext-golden-image` is verified only by automated tests, not on pfSense.
 - Automated tests on 0.4.45: 495 passed, 0 failed, 0 skipped. The matching by permanent MAC is not verified on pfSense.
 - pfSense CE 2.9.2 with 0.4.45 (one VM, snapshot taken): `WAN_IF`/`LAN_IF` equal to the existing roles caused no change and no errors; `WAN_IF='ETH51'` and `LAN_IF='ETH4'` without `ETH4_MAC` were rejected before any change (permanent error), the WAN, LAN, route and `pf` stayed as they were, and the next run after the corrected context was clean. Not verified on pfSense: moving or swapping a role, Realtek ↔ VirtIO, a changed NIC order, `ETH0`/`ETH50` as values, a clone of an image.
 - Automated tests on 0.4.44: 478 passed, 0 failed, 0 skipped. The new disk expansion behaviour is not verified on pfSense.
@@ -49,10 +51,10 @@
 - Two interfaces in overlapping subnets are an invalid design: routing is ambiguous and access can be lost.
 - A NIC added while the VM was off is configured at the end of the boot.
 - A LAN or OPT NIC added to a running VM may stay unreachable until a reboot (reported once, not reproduced). A new OPT interface has no firewall rules, as usual in pfSense.
-- Before taking a VM image: install the package and power off without a reboot, otherwise clones share the renewed certificate and SSH host keys. An upgrade records neither.
+- Before taking a VM image: install the package, run `pfcontext-golden-image --all` (or power off without a reboot), otherwise clones share the renewed certificate and SSH host keys. An upgrade records neither.
 - The console assignment prompt can still appear if WAN or LAN lost its NIC, the context cannot be read, a removed NIC's assignment has a custom description, or a VLAN, QinQ, LAGG or PPP entry uses an affected device.
 - It is not tested whether `/etc/rc.custom_boot_early` survives a pfSense upgrade.
 - When upgrading from old experimental builds, one form of the legacy `@reboot` job in `/etc/cron.d/context.pkgsave` is not recognized.
 
 ## Files
-In [`packages/`](packages/): `pfcontext-0.4.45-freebsd16.pkg` (CE 2.9.x), `SHA256SUMS`. Full history: `pfSense/CHANGELOG.md`.
+In [`packages/`](packages/): `pfcontext-0.5.01-freebsd16.pkg` (CE 2.9.x), `SHA256SUMS`. Full history: `pfSense/CHANGELOG.md`.

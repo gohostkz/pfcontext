@@ -1,0 +1,697 @@
+#!/bin/sh
+# shellcheck shell=sh disable=SC1090,SC1091,SC2034,SC2154
+# (SC1090/SC1091: the modules are sourced from a runtime path; SC2034: LOG, xml_file and
+#  _PFCTX_PARENT_* are read by the sourced modules; SC2154: XML_COMMIT_STATE is set by them.)
+# =============================================================================
+# Script: pfcontext-golden-image
+# Purpose: Prepare a pfSense CE 2.9.x VM as a golden image (VM template) for
+#   pfcontext: check that the template is ready, remove what clones must not
+#   inherit, record a manifest and power the VM off. Run it on the template.
+# Usage: pfcontext-golden-image                (no arguments: help, exit 0)
+#        pfcontext-golden-image --check        (read-only readiness report)
+#        pfcontext-golden-image --all [--keep-admin-password] [--no-poweroff]
+#                                     [--dry-run] [--yes]
+#        pfcontext-golden-image --verify-clone (read-only, run on a deployed VM)
+# Inputs (optional overrides for tests): PFCTX_MODULES_DIR, PFCTX_STATE_DIR,
+#   PFCTX_XML_FILE, PFCTX_RUN_LOCK, PFCTX_RESIZE_LOCK, PFCTX_CONFIG_LOCK,
+#   PFCTX_EVENT_DIR, PFCTX_FIRSTBOOT_FLAG, PFCTX_PKG_BUSY_FILE, PFCTX_CERT_HOLD,
+#   PFCTX_CERT_STATE, PFCTX_SSHKEY_STATE, PFCTX_SSH_DIR, PFCTX_APPLY_PENDING_FILE,
+#   PFCTX_DNS_PENDING_FILE, PFCTX_CHANGEPASS, PFCTX_ROOT_HOME, PFCTX_LOG,
+#   PFCTX_GI_ALLOW_NONROOT=1, PFCTX_GI_ASSUME_TTY=1.
+# Outputs / Exit codes:
+#   0 ok (also help); 1 a check or step failed; 2 invalid arguments; 75 a pfcontext
+#   run or a package transaction is active.
+# Dependencies: modules/lock.sh, modules/sync-conf.sh, xml (xmlstarlet), pkg,
+#   php and pfSsh.php (admin password reset), sha256 or sha256sum, shutdown.
+# Modified system files (--all): /cf/conf/config.xml (via _cfg_commit_file under
+#   /tmp/config.lock), the admin password, /root/.ssh/authorized_keys, root shell
+#   history, /var/log/context.log, pkg cache, pfcontext one-time state files and
+#   /etc/context.d/golden-image.manifest.
+# Never touched: webgui.cert.installed, sshkeys.installed, pfcontext.cert.hold,
+#   lock files, /etc/rc.custom_boot_early, /cf/conf/backup/*, other /var/log/* and /tmp.
+# =============================================================================
+
+PATH="${PATH:-/usr/bin:/bin}:/sbin:/usr/sbin:/usr/local/sbin:/usr/local/bin"
+export PATH
+
+PFCTX_MODULES_DIR="${PFCTX_MODULES_DIR:-/etc/context.d/modules}"
+export PFCTX_MODULES_DIR
+_gi_state_dir="${PFCTX_STATE_DIR:-/etc/context.d}"
+xml_file="${PFCTX_XML_FILE:-/cf/conf/config.xml}"
+LOG="${PFCTX_LOG:-/var/log/context.log}"
+PFCTX_EVENT_TYPE="golden-image"
+export PFCTX_EVENT_TYPE
+
+_gi_rev_text="pfcontext-golden-image"
+_gi_manifest="${_gi_state_dir}/golden-image.manifest"
+_gi_cert_state="${PFCTX_CERT_STATE:-${_gi_state_dir}/webgui.cert.installed}"
+_gi_ssh_state="${PFCTX_SSHKEY_STATE:-${_gi_state_dir}/sshkeys.installed}"
+_gi_hold="${PFCTX_CERT_HOLD:-/var/run/pfcontext.cert.hold}"
+_gi_ssh_dir="${PFCTX_SSH_DIR:-/etc/ssh}"
+_gi_root_home="${PFCTX_ROOT_HOME:-/root}"
+_gi_changepass="${PFCTX_CHANGEPASS:-/etc/phpshellsessions/ChangePassTool}"
+PFCTX_RUN_LOCK="${PFCTX_RUN_LOCK:-/var/run/pfcontext.lock}"
+PFCTX_RESIZE_LOCK="${PFCTX_RESIZE_LOCK:-/var/run/pfcontext.resize.lock}"
+PFCTX_EVENT_DIR="${PFCTX_EVENT_DIR:-/var/run/pfcontext.events}"
+PFCTX_PKG_BUSY_FILE="${PFCTX_PKG_BUSY_FILE:-/var/run/pfcontext.pkg.busy}"
+_gi_firstboot="${PFCTX_FIRSTBOOT_FLAG:-${_gi_state_dir}/firstboot}"
+_gi_apply_pending="${PFCTX_APPLY_PENDING_FILE:-/var/run/pfcontext.apply.pending}"
+_gi_dns_pending="${PFCTX_DNS_PENDING_FILE:-/var/run/pfcontext.dns.pending}"
+export PFCTX_RUN_LOCK PFCTX_RESIZE_LOCK PFCTX_EVENT_DIR PFCTX_PKG_BUSY_FILE
+
+# Words that mark a leaf element of config.xml as a secret; found ones are only reported.
+_GI_SECRET_XP="//*[not(*) and normalize-space(.)!='' and not(ancestor::revision) and not(self::prv and parent::cert/refid=/pfsense/system/webgui/ssl-certref) and (self::prv or self::privatekey or self::presharedkey or self::pre-shared-key or self::shared_key or self::tls or self::ldap_bindpw or self::bindpw or self::radius_secret or self::secret or self::password or self::ddnsdomainkey or self::apikey or self::token or self::encryption_password or self::auth_pass or self::proxypass or self::keydata or self::passphrase or self::sha512-hash or self::md5-hash or self::nt-hash or ancestor::apikeys)]"
+
+_gi_fails=0
+_gi_warns=0
+_gi_reset_done=0
+_gi_tmp_dir=""
+_gi_locks_held=0
+
+# Print the help text. Args: none. Returns: 0.
+gi_usage() {
+    cat <<'EOF'
+pfcontext-golden-image - prepare this pfSense VM as a golden image (VM template).
+
+Usage:
+  pfcontext-golden-image                  show this help (changes nothing)
+  pfcontext-golden-image --check          read-only readiness report
+  pfcontext-golden-image --all [options]  FULL preparation, then power off:
+        - replaces the admin password with an unstored random one (irreversible)
+        - clears admin SSH keys, anonymizes the config revision, resets a
+          disabled SNMP community, clears pfcontext one-time state, the context
+          log, root shell history and the pkg cache, writes the manifest,
+          and powers the VM off
+  pfcontext-golden-image --verify-clone   read-only checks on a deployed clone
+
+Options (only with --all):
+  --keep-admin-password  do not change the admin password
+  --no-poweroff          do not power off (then run: shutdown -p now, no reboot)
+  --dry-run              show what would be done, change nothing
+  --yes                  do not ask for confirmation (needed without a terminal)
+
+Install the package first (separate step), take the image after the power-off
+and never boot the template again before that. Steps: INSTALL.md, "Golden image".
+EOF
+}
+
+# Print an error line and the hint to stderr. Args: $1 - message. Returns: 0.
+gi_err() {
+    printf 'pfcontext-golden-image: ERROR: %s\n' "$1" >&2
+}
+
+# Write a log record unless $LOG is a symlink (pfctx_log would follow it). Args: as pfctx_log. Returns: 0.
+gi_log() {
+    [ ! -L "$LOG" ] || return 0
+    pfctx_log "$@"
+}
+
+# Record a check result. Args: $1 - OK|INFO|WARN|FAIL, $2 - message. Returns: 0.
+gi_res() {
+    case "$1" in
+        FAIL) _gi_fails=$((_gi_fails + 1)) ;;
+        WARN) _gi_warns=$((_gi_warns + 1)) ;;
+    esac
+    printf '[%-4s] %s\n' "$1" "$2"
+}
+
+# SHA-256 (hex) of stdin. Args: none. Output: hex, empty on failure. Returns: 0.
+gi_sha256() {
+    if command -v sha256 >/dev/null 2>&1; then
+        sha256 -q 2>/dev/null
+    else
+        sha256sum 2>/dev/null | awk '{print $1}'
+    fi
+}
+
+# Admin bcrypt hash of an XML file. Args: $1 - file. Output: hash (may be empty).
+gi_admin_hash() {
+    xml sel -t -m "//user[name='admin']" -v "bcrypt-hash" -n "$1" 2>/dev/null | head -n 1
+}
+
+# Succeeds if $1 looks like a bcrypt hash (same pattern as ContextOnly).
+gi_hash_valid() {
+    printf '%s\n' "$1" | grep -Eq '^[$]2[aby][$](0[4-9]|[12][0-9]|3[01])[$][./A-Za-z0-9]{21}[.Oeu][./A-Za-z0-9]{31}$'
+}
+
+# Web GUI certificate facts. Sets _gi_cert_ref, _gi_cert_descr, _gi_cert_sha (empty if unknown).
+gi_cert_facts() {
+    _gi_cert_ref=$(xml sel -t -v /pfsense/system/webgui/ssl-certref "$xml_file" 2>/dev/null) || _gi_cert_ref=""
+    _gi_cert_descr=""
+    _gi_cert_sha=""
+    case "$_gi_cert_ref" in
+        ''|*[!A-Za-z0-9]*) return 0 ;;
+    esac
+    _gi_cert_crt=$(xml sel -t -v "/pfsense/cert[refid='${_gi_cert_ref}']/crt" "$xml_file" 2>/dev/null) || _gi_cert_crt=""
+    _gi_cert_descr=$(xml sel -t -v "/pfsense/cert[refid='${_gi_cert_ref}']/descr" "$xml_file" 2>/dev/null) || _gi_cert_descr=""
+    [ -n "$_gi_cert_crt" ] || return 0
+    _gi_cert_sha=$(printf '%s' "$_gi_cert_crt" | gi_sha256)
+}
+
+# SHA-256 of one SSH host public key file. Args: $1 - type. Output: hex or empty.
+gi_ssh_sha() {
+    _gss_f="${_gi_ssh_dir}/ssh_host_${1}_key.pub"
+    [ -f "$_gss_f" ] && [ ! -L "$_gss_f" ] || return 0
+    gi_sha256 < "$_gss_f"
+}
+
+# Check what the package recorded at installation: hold marker, certificate, SSH keys.
+# Args: none. Returns: 0. Side effects: prints results.
+gi_check_install_state() {
+    _gci_hint="reinstall the package on this template: pkg delete -y pfcontext; pkg add <package>; then run this script again without rebooting"
+    if [ -f "$_gi_hold" ] && [ ! -L "$_gi_hold" ]; then
+        gi_res OK "installation marker $_gi_hold is present (the template was not rebooted since the installation)"
+    else
+        gi_res FAIL "installation marker $_gi_hold is missing: the template was rebooted after the installation, or the package was only upgraded; $_gci_hint"
+    fi
+    gi_cert_facts
+    if [ ! -f "$_gi_cert_state" ] || [ -L "$_gi_cert_state" ]; then
+        gi_res FAIL "no web GUI certificate record ($_gi_cert_state); $_gci_hint"
+    else
+        _gci_rec=$(tr -cd '0-9a-f' < "$_gi_cert_state" 2>/dev/null)
+        if [ -z "$_gi_cert_sha" ]; then
+            gi_res FAIL "cannot read the web GUI certificate from $xml_file"
+        elif [ "$_gci_rec" != "$_gi_cert_sha" ]; then
+            gi_res FAIL "the web GUI certificate differs from the one recorded at installation (it was replaced); $_gci_hint"
+        else
+            gi_res OK "the web GUI certificate matches the installation record"
+        fi
+        case "$_gi_cert_descr" in
+            "GUI default"*) ;;
+            *) gi_res FAIL "the web GUI certificate is not a pfSense 'GUI default' one; clones would keep it (use the default certificate)" ;;
+        esac
+    fi
+    if [ ! -f "$_gi_ssh_state" ] || [ -L "$_gi_ssh_state" ]; then
+        gi_res FAIL "no SSH host key record ($_gi_ssh_state); $_gci_hint"
+    else
+        _gci_bad=0
+        _gci_n=0
+        while read -r _gci_t _gci_sum || [ -n "$_gci_t" ]; do
+            [ -n "$_gci_t" ] || continue
+            _gci_n=$((_gci_n + 1))
+            _gci_cur=$(gi_ssh_sha "$_gci_t")
+            if ! printf '%s\n' "$_gci_sum" | grep -Eq '^[0-9a-f]{64}$' || [ "$_gci_sum" != "$_gci_cur" ]; then
+                _gci_bad=1
+            fi
+        done < "$_gi_ssh_state"
+        if [ "$_gci_bad" -eq 1 ]; then
+            gi_res FAIL "SSH host keys differ from the installation record or could not be recorded; $_gci_hint"
+        else
+            gi_res OK "SSH host keys match the installation record (${_gci_n} recorded)"
+        fi
+    fi
+}
+
+# Report secrets and extra accounts in config.xml. Paths only, never values.
+# Args: none. Returns: 0. Side effects: prints results.
+gi_check_secrets() {
+    _gcs_users=$(pfctx_xml_count "/pfsense/system/user[name!='admin']" "$xml_file") || _gcs_users=""
+    case "$_gcs_users" in
+        '') gi_res FAIL "cannot count users in $xml_file" ;;
+        0) ;;
+        *) gi_res FAIL "config.xml has ${_gcs_users} user(s) besides admin: /pfsense/system/user; remove them first" ;;
+    esac
+    _gcs_adm=$(pfctx_xml_count "/pfsense/system/user[name='admin']" "$xml_file") || _gcs_adm=""
+    [ "$_gcs_adm" = "1" ] || gi_res FAIL "config.xml must have exactly one admin user (found: ${_gcs_adm:-unknown})"
+    for _gcs_xp in "/pfsense/ca" "/pfsense/crl" "/pfsense/cert[refid!=/pfsense/system/webgui/ssl-certref]"; do
+        if ! _gcs_n=$(pfctx_xml_count "$_gcs_xp" "$xml_file"); then
+            gi_res FAIL "cannot check ${_gcs_xp} in $xml_file"
+        elif [ "$_gcs_n" -ne 0 ]; then
+            gi_res FAIL "config.xml contains ${_gcs_xp} (${_gcs_n}); it is not removed automatically, remove it first"
+        fi
+    done
+    if ! _gcs_n=$(pfctx_xml_count "$_GI_SECRET_XP" "$xml_file"); then
+        gi_res FAIL "cannot scan $xml_file for secret-like elements"
+    elif [ "$_gcs_n" -ne 0 ]; then
+        _gcs_paths=$(xml sel -t -m "$_GI_SECRET_XP" -m "ancestor-or-self::*" -o "/" -v "name()" -b -n "$xml_file" 2>/dev/null) || _gcs_paths=""
+        printf '%s\n' "$_gcs_paths" | sort -u | head -n 20 | while read -r _gcs_p; do
+            printf '[FAIL] secret-like element in config.xml: %s (not removed automatically; remove it first)\n' "$_gcs_p"
+        done
+        gi_res FAIL "config.xml contains ${_gcs_n} secret-like element(s) (paths above, values are never printed)"
+    fi
+    if ! _gcs_n=$(pfctx_xml_count "/pfsense/snmpd/enable" "$xml_file"); then
+        gi_res FAIL "cannot check /pfsense/snmpd/enable in $xml_file"
+    elif [ "$_gcs_n" -ne 0 ]; then
+        gi_res FAIL "SNMP is enabled (/pfsense/snmpd/enable); its community is not changed automatically, disable SNMP or handle it first"
+    fi
+}
+
+# Decide which config.xml edits are pending. Sets _gi_do_ak, _gi_do_rev, _gi_do_snmp (0/1).
+gi_plan_xml() {
+    _gi_do_ak=0
+    _gi_do_rev=0
+    _gi_do_snmp=0
+    _gpx_n=$(xml sel -t -v "count(/pfsense/system/user/authorizedkeys)" "$xml_file" 2>/dev/null) || _gpx_n=0
+    [ "${_gpx_n:-0}" = "0" ] || _gi_do_ak=1
+    for _gpx_e in username description; do
+        _gpx_cnt=$(xml sel -t -v "count(/pfsense/revision/${_gpx_e})" "$xml_file" 2>/dev/null) || _gpx_cnt=0
+        [ "${_gpx_cnt:-0}" != "0" ] || continue
+        _gpx_cnt=$(xml sel -t -v "count(/pfsense/revision/${_gpx_e}[.!='${_gi_rev_text}'])" "$xml_file" 2>/dev/null) || _gpx_cnt=0
+        [ "${_gpx_cnt:-0}" = "0" ] || _gi_do_rev=1
+    done
+    _gpx_c=$(xml sel -t -v "count(/pfsense/snmpd/rocommunity[.!='' and .!='public'])" "$xml_file" 2>/dev/null) || _gpx_c=0
+    [ "${_gpx_c:-0}" = "0" ] || _gi_do_snmp=1
+}
+
+# Check that ChangePassTool and its dependencies are usable. Returns: 0 usable, 1 not.
+gi_reset_deps() {
+    _grd_rc=0
+    if ! command -v pfSsh.php >/dev/null 2>&1; then
+        gi_res FAIL "pfSsh.php not found (needed to replace the admin password; --keep-admin-password does not need it)"
+        _grd_rc=1
+    fi
+    if [ ! -r "$_gi_changepass" ]; then
+        gi_res FAIL "$_gi_changepass is not readable (needed to replace the admin password)"
+        _grd_rc=1
+    fi
+    if ! command -v php >/dev/null 2>&1 || ! php -r 'exit(function_exists("random_bytes") ? 0 : 1);' >/dev/null 2>&1; then
+        gi_res FAIL "php with random_bytes() not found (needed to replace the admin password)"
+        _grd_rc=1
+    fi
+    return "$_grd_rc"
+}
+
+# Read-only readiness checks shared by --check and --all. Args: none.
+# Returns: 0 ready, 1 not ready. Side effects: prints results, sets _gi_do_* via gi_plan_xml.
+gi_checks() {
+    _gi_fails=0
+    _gi_warns=0
+    if [ "${PFCTX_GI_ALLOW_NONROOT:-0}" != "1" ] && [ "$(id -u)" != "0" ]; then
+        gi_res FAIL "run as root"
+    fi
+    for _gc_cmd in xml pkg; do
+        command -v "$_gc_cmd" >/dev/null 2>&1 || gi_res FAIL "command not found: $_gc_cmd"
+    done
+    if ! command -v sha256 >/dev/null 2>&1 && ! command -v sha256sum >/dev/null 2>&1; then
+        gi_res FAIL "neither sha256 nor sha256sum found"
+    fi
+    if pfctx_pkg_is_busy "$PFCTX_PKG_BUSY_FILE"; then
+        gi_res FAIL "a pfcontext package transaction is active; wait for it to finish"
+    fi
+    if [ ! -s "$xml_file" ] || ! pfctx_validate_xml "$xml_file"; then
+        gi_res FAIL "$xml_file is missing or not a valid pfSense configuration"
+        return 1
+    fi
+    gi_check_install_state
+    gi_check_secrets
+    if [ "$K_PASS" -eq 1 ]; then
+        gi_res INFO "admin password is kept (--keep-admin-password): clones without PASSWORD in the context keep the template password"
+        if ! gi_hash_valid "$(gi_admin_hash "$xml_file")"; then
+            gi_res FAIL "the admin bcrypt-hash is missing or invalid; without it the context cannot set a password on a clone"
+        fi
+    else
+        gi_res INFO "the default --all replaces the admin password with an unstored random one and clears admin SSH keys; --keep-admin-password keeps the password"
+        gi_reset_deps || true
+    fi
+    gi_plan_xml
+    [ "$_gi_do_ak" -eq 0 ] || gi_res INFO "config.xml: admin SSH keys will be cleared"
+    [ "$_gi_do_rev" -eq 0 ] || gi_res INFO "config.xml: revision username/description will be anonymized"
+    [ "$_gi_do_snmp" -eq 0 ] || gi_res INFO "config.xml: the disabled SNMP community will be reset to public"
+    for _gc_old in "${LOG}".[0-9]* "${LOG}".*.bz2; do
+        [ -e "$_gc_old" ] || continue
+        gi_res WARN "old rotated log $_gc_old stays in the image (not removed)"
+        break
+    done
+    _gc_bk=$(find "$(dirname -- "$xml_file")/backup" -maxdepth 1 -type f 2>/dev/null | head -n 1)
+    [ -z "$_gc_bk" ] || gi_res WARN "$(dirname -- "$xml_file")/backup/ keeps older configurations, including old hashes and keys (not removed)"
+    [ "$_gi_fails" -eq 0 ]
+}
+
+# Remove a regular file; skip and warn about symlinks. Args: $1 - path. Returns: 0.
+gi_rm_file() {
+    if [ -L "$1" ]; then
+        gi_res WARN "skipped symlink $1"
+    elif [ -f "$1" ]; then
+        if rm -f "$1"; then
+            printf '[ OK ] removed %s\n' "$1"
+        else
+            gi_res WARN "cannot remove $1"
+        fi
+    fi
+    return 0
+}
+
+# Release both locks and remove the own temporary directory. Idempotent. Returns: 0.
+gi_cleanup() {
+    if [ "$_gi_locks_held" -eq 1 ]; then
+        pfctx_flock_release 7 _gi_zl
+        pfctx_flock_release 9 _gi_rl
+        _gi_locks_held=0
+    fi
+    if [ -n "$_gi_tmp_dir" ] && [ -d "$_gi_tmp_dir" ] && [ ! -L "$_gi_tmp_dir" ]; then
+        rm -f "$_gi_tmp_dir"/work.xml 2>/dev/null
+        rmdir "$_gi_tmp_dir" 2>/dev/null
+    fi
+    _gi_tmp_dir=""
+    return 0
+}
+
+gi_on_exit() {
+    gi_cleanup
+}
+
+gi_on_signal() {
+    trap '' INT TERM
+    gi_cleanup
+    trap - INT TERM EXIT
+    exit 130
+}
+
+# Stop on an error inside --all; tell the operator what state the template is in.
+# Args: $1 - message. Never returns (exit 1).
+gi_die() {
+    gi_err "$1"
+    gi_log "ERROR" "golden-image" "ERROR" 1 "$1"
+    if [ "$_gi_reset_done" -eq 1 ]; then
+        gi_err "the admin password was already replaced (irreversible). Fix the error and run again: pfcontext-golden-image --all --keep-admin-password$([ "$K_NOPOWER" -eq 1 ] && echo ' --no-poweroff')"
+    fi
+    gi_cleanup
+    exit 1
+}
+
+# Replace the admin password with a random unstored one through ChangePassTool.
+# Args: none. Returns: 0 on success, 1 on failure. Side effects: changes config.xml and master.passwd.
+gi_reset_admin_password() {
+    _gra_old=$(gi_admin_hash "$xml_file")
+    _gra_out=""
+    _gra_rc=0
+    _gra_out=$({ php -r 'echo bin2hex(random_bytes(24));' 2>/dev/null | pfSsh.php playback ChangePassTool admin; } 7>&- 9>&- 2>&1) || _gra_rc=$?
+    [ "$_gra_rc" -eq 0 ] || { gi_err "ChangePassTool failed (rc=${_gra_rc}): $(printf '%s' "$_gra_out" | tr '\n' ' ')"; return 1; }
+    _gra_new=$(gi_admin_hash "$xml_file")
+    if ! gi_hash_valid "$_gra_new" || [ "$_gra_new" = "$_gra_old" ]; then
+        gi_err "the admin password hash did not change after ChangePassTool"
+        return 1
+    fi
+    _gi_reset_done=1
+    gi_res INFO "admin password rotated to an unstored random value (point of no return)"
+    gi_log "INFO" "golden-image" "CHANGED" 0 "Admin password replaced with an unstored random value"
+    return 0
+}
+
+# Clear admin SSH keys, anonymize the revision and reset the SNMP community in config.xml
+# through the shared atomic commit. Args: none. Returns: 0 on success or nothing to do, 1 on failure.
+gi_edit_config() {
+    gi_plan_xml
+    if [ "$_gi_do_ak" -eq 0 ] && [ "$_gi_do_rev" -eq 0 ] && [ "$_gi_do_snmp" -eq 0 ]; then
+        gi_res OK "config.xml already clean; not rewritten"
+        return 0
+    fi
+    _gec_work="${_gi_tmp_dir}/work.xml"
+    _gec_base=$(pfctx_file_hash "$xml_file") || { gi_err "cannot checksum $xml_file"; return 1; }
+    cp "$xml_file" "$_gec_work" || { gi_err "cannot copy $xml_file"; return 1; }
+    if [ "$_gi_do_ak" -eq 1 ]; then
+        xml ed -L -d "/pfsense/system/user/authorizedkeys" "$_gec_work" || { gi_err "xml ed failed (authorizedkeys)"; return 1; }
+    fi
+    if [ "$_gi_do_rev" -eq 1 ]; then
+        for _gec_e in username description; do
+            [ "$(xml sel -t -v "count(/pfsense/revision/${_gec_e})" "$_gec_work")" != "0" ] || continue
+            xml ed -L -u "/pfsense/revision/${_gec_e}" -v "$_gi_rev_text" "$_gec_work" || { gi_err "xml ed failed (revision)"; return 1; }
+        done
+    fi
+    if [ "$_gi_do_snmp" -eq 1 ]; then
+        xml ed -L -u "/pfsense/snmpd/rocommunity" -v "public" "$_gec_work" || { gi_err "xml ed failed (snmpd)"; return 1; }
+    fi
+    pfctx_validate_xml "$_gec_work" || { gi_err "the edited configuration is not valid XML; config.xml was not changed"; return 1; }
+    gi_hash_valid "$(gi_admin_hash "$_gec_work")" || { gi_err "the admin bcrypt-hash is missing or invalid; config.xml was not changed"; return 1; }
+    _gec_rc=0
+    _cfg_commit_file "$_gec_work" "$_gec_base" || _gec_rc=$?
+    rm -f "$_gec_work"
+    if [ "$_gec_rc" -ne 0 ]; then
+        gi_err "config.xml was not saved (commit state: ${XML_COMMIT_STATE:-unknown})"
+        return 1
+    fi
+    gi_res OK "config.xml updated (admin SSH keys, revision, SNMP community)"
+    gi_log "INFO" "golden-image" "CHANGED" 0 "config.xml sanitized for the image"
+    return 0
+}
+
+# Remove pfcontext one-time state, root history and the pkg cache; truncate the context log.
+# Args: none. Returns: 0.
+gi_clean_state() {
+    gi_rm_file "${_gi_root_home}/.ssh/authorized_keys"
+    gi_rm_file "$_gi_firstboot"
+    gi_rm_file "${_gi_state_dir}/net.pid"
+    gi_rm_file "$_gi_apply_pending"
+    gi_rm_file "$_gi_dns_pending"
+    if [ -d "$PFCTX_EVENT_DIR" ] && [ ! -L "$PFCTX_EVENT_DIR" ]; then
+        for _gcs_f in "$PFCTX_EVENT_DIR"/* "$PFCTX_EVENT_DIR"/.[!.]*; do
+            [ -e "$_gcs_f" ] || [ -L "$_gcs_f" ] || continue
+            gi_rm_file "$_gcs_f"
+        done
+    fi
+    for _gcs_h in .history .sh_history .bash_history; do
+        gi_rm_file "${_gi_root_home}/${_gcs_h}"
+    done
+    if pkg clean -a -y >/dev/null 2>&1; then
+        gi_res OK "pkg cache cleaned"
+    else
+        gi_res WARN "pkg clean -a -y failed; the pkg cache was left as it is"
+    fi
+    if [ -L "$LOG" ]; then
+        gi_res WARN "skipped symlink $LOG"
+    elif [ -f "$LOG" ]; then
+        : > "$LOG" && printf '[ OK ] truncated %s\n' "$LOG"
+    fi
+    return 0
+}
+
+# Write the manifest atomically (0600): version, date, SHA-256 of the certificate and SSH
+# public keys, whether the admin password was replaced. No secrets. Returns: 0 or 1.
+gi_write_manifest() {
+    gi_cert_facts
+    _gwm_ver=$(pfctx_read_version "$PFCTX_MODULES_DIR")
+    _gwm_body="version=${_gwm_ver}
+created_at=$(pfctx_now_epoch)
+cert_sha256=${_gi_cert_sha}"
+    _gwm_n=0
+    for _gwm_t in rsa ecdsa ed25519; do
+        _gwm_s=$(gi_ssh_sha "$_gwm_t")
+        [ -n "$_gwm_s" ] || continue
+        _gwm_body="${_gwm_body}
+ssh_${_gwm_t}_sha256=${_gwm_s}"
+        _gwm_n=$((_gwm_n + 1))
+    done
+    _gwm_pw=yes
+    [ "$K_PASS" -eq 0 ] || _gwm_pw=no
+    _gwm_body="${_gwm_body}
+ssh_keys_count=${_gwm_n}
+admin_password_reset=${_gwm_pw}"
+    pfctx_event_write_atomic "$_gi_state_dir" "$_gi_manifest" "$_gwm_body"
+}
+
+# Ask for confirmation. Args: none. Returns: 0 confirmed, 1 refused.
+gi_confirm() {
+    [ "$K_YES" -eq 0 ] || return 0
+    if [ ! -t 0 ] && [ "${PFCTX_GI_ASSUME_TTY:-0}" != "1" ]; then
+        gi_err "no terminal: add --yes to confirm"
+        return 1
+    fi
+    _gcf_want=YES
+    [ "$K_PASS" -eq 1 ] || _gcf_want=RESET
+    printf 'Type %s to continue: ' "$_gcf_want"
+    _gcf_ans=""
+    read -r _gcf_ans || _gcf_ans=""
+    [ "$_gcf_ans" = "$_gcf_want" ] || { gi_err "not confirmed; nothing was changed"; return 1; }
+    return 0
+}
+
+# --all: full preparation. Args: none. Returns: exits.
+gi_run_all() {
+    if ! gi_checks; then
+        gi_err "the template is not ready; nothing was changed"
+        exit 1
+    fi
+    echo "Plan: clear pfcontext one-time state, context log, root history, pkg cache and admin SSH keys; anonymize the config revision; write the manifest"
+    [ "$K_PASS" -eq 1 ] || echo "WARNING: admin password will be replaced with an unstored random password (irreversible) and admin SSH keys will be cleared. Clones will require PASSWORD, PASSWORD_ROOT, or SSH_PUBLIC_KEY from OpenNebula context (otherwise only console password reset is available). Existing /cf/conf/backup/* files (including the backup created by ChangePassTool) will still retain previous hashes unless removed separately."
+    [ "$K_NOPOWER" -eq 0 ] || echo "WARNING: --no-poweroff: the VM stays running. Do not reboot it and do not close this session before running: shutdown -p now"
+    if [ "$K_DRY" -eq 1 ]; then
+        echo "dry-run: nothing was changed"
+        exit 0
+    fi
+    gi_confirm || exit 1
+
+    _gi_tmp_dir=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/pfctx_gi.XXXXXX") || { gi_err "cannot create a temporary directory"; exit 1; }
+    _PFCTX_PARENT_EXIT_TRAP="gi_on_exit"
+    _PFCTX_PARENT_INT_TRAP="gi_on_signal"
+    _PFCTX_PARENT_TERM_TRAP="gi_on_signal"
+    export _PFCTX_PARENT_EXIT_TRAP _PFCTX_PARENT_INT_TRAP _PFCTX_PARENT_TERM_TRAP
+    trap 'gi_on_exit' EXIT
+    trap 'gi_on_signal' INT TERM
+
+    if pfctx_pkg_is_busy "$PFCTX_PKG_BUSY_FILE"; then
+        gi_err "a pfcontext package transaction is active"
+        gi_cleanup
+        exit 75
+    fi
+    _gra_lrc=0
+    pfctx_flock_acquire "$PFCTX_RUN_LOCK" 0 9 _gi_rl 0644 || _gra_lrc=$?
+    if [ "$_gra_lrc" -ne 0 ]; then
+        gi_err "cannot take the run lock $PFCTX_RUN_LOCK (rc=${_gra_lrc}); a pfcontext run is active"
+        gi_cleanup
+        exit 75
+    fi
+    pfctx_flock_acquire "$PFCTX_RESIZE_LOCK" 0 7 _gi_zl 0644 || _gra_lrc=$?
+    if [ "$_gra_lrc" -ne 0 ]; then
+        pfctx_flock_release 9 _gi_rl
+        gi_err "cannot take the resize lock $PFCTX_RESIZE_LOCK (rc=${_gra_lrc}); a disk resize is active"
+        gi_cleanup
+        exit 75
+    fi
+    _gi_locks_held=1
+    # The state may have changed while waiting for the locks.
+    if pfctx_pkg_is_busy "$PFCTX_PKG_BUSY_FILE" || ! gi_checks >/dev/null; then
+        gi_die "the template changed while the locks were taken; run --check"
+    fi
+    gi_log "INFO" "golden-image" "OK" 0 "Preparation started (keep_admin_password=${K_PASS})"
+
+    if [ "$K_PASS" -eq 0 ]; then
+        gi_reset_admin_password || gi_die "admin password replacement failed; config.xml was not changed"
+    fi
+    gi_edit_config || gi_die "config.xml update failed"
+    gi_clean_state
+    gi_write_manifest || gi_die "cannot write $_gi_manifest"
+    gi_res OK "manifest written: $_gi_manifest"
+    gi_log "INFO" "golden-image" "OK" 0 "Golden image prepared (admin_password_reset=$([ "$K_PASS" -eq 1 ] && echo no || echo yes), poweroff=$([ "$K_NOPOWER" -eq 1 ] && echo no || echo yes))"
+    gi_cleanup
+    if [ "$K_NOPOWER" -eq 1 ]; then
+        echo "Prepared. The VM is NOT powered off: run shutdown -p now (no reboot) before taking the image."
+        exit 0
+    fi
+    echo "Prepared. Powering off; take the image after the power-off and do not boot the template again."
+    shutdown -p now || gi_die "shutdown -p now failed; the template is prepared but still running"
+    exit 0
+}
+
+# --verify-clone: read-only checks on a deployed VM. Args: none. Returns: exits.
+gi_run_verify() {
+    _gi_fails=0
+    if [ ! -f "$_gi_manifest" ] || [ -L "$_gi_manifest" ]; then
+        gi_res FAIL "manifest $_gi_manifest not found: this VM was not made from a prepared image"
+        exit 1
+    fi
+    _grv_get() {
+        awk -F= -v k="$1" '$1 == k {print substr($0, length(k) + 2); exit}' "$_gi_manifest"
+    }
+    if [ ! -s "$xml_file" ] || ! pfctx_validate_xml "$xml_file"; then
+        gi_res FAIL "$xml_file is missing or not a valid pfSense configuration"
+        exit 1
+    fi
+    gi_cert_facts
+    _grv_c=$(_grv_get cert_sha256)
+    if [ -z "$_gi_cert_sha" ]; then
+        gi_res FAIL "cannot read the web GUI certificate"
+    elif [ -z "$_grv_c" ]; then
+        gi_res FAIL "the manifest has no certificate checksum (cert_sha256); it is damaged"
+    elif [ "$_gi_cert_sha" = "$_grv_c" ]; then
+        gi_res FAIL "the web GUI certificate is the same as in the template (not replaced yet: wait a minute after boot or check $LOG)"
+    else
+        gi_res OK "the web GUI certificate differs from the template"
+    fi
+    for _grv_t in rsa ecdsa ed25519; do
+        _grv_m=$(_grv_get "ssh_${_grv_t}_sha256")
+        _grv_s=$(gi_ssh_sha "$_grv_t")
+        [ -n "$_grv_m" ] && [ -n "$_grv_s" ] || continue
+        if [ "$_grv_m" = "$_grv_s" ]; then
+            gi_res FAIL "SSH host key ${_grv_t} is the same as in the template (not replaced yet)"
+        else
+            gi_res OK "SSH host key ${_grv_t} differs from the template"
+        fi
+    done
+    for _grv_f in "$_gi_cert_state" "$_gi_ssh_state"; do
+        if [ -e "$_grv_f" ]; then
+            gi_res FAIL "$_grv_f still exists: the replacement is not finished"
+        fi
+    done
+    if [ -e "$_gi_hold" ]; then
+        gi_res FAIL "installation marker $_gi_hold exists: this VM was not rebooted since the installation"
+    fi
+    _grv_ev=0
+    for _grv_f in "$PFCTX_EVENT_DIR"/failed.* "$PFCTX_EVENT_DIR"/retry.* "$PFCTX_EVENT_DIR"/inflight.* \
+        "$PFCTX_EVENT_DIR"/resize.failed.* "$PFCTX_EVENT_DIR"/resize.retry.* "$PFCTX_EVENT_DIR"/resize.inflight.*; do
+        [ -e "$_grv_f" ] && _grv_ev=$((_grv_ev + 1))
+    done
+    if [ "$_grv_ev" -gt 0 ]; then
+        gi_res FAIL "${PFCTX_EVENT_DIR} holds ${_grv_ev} failed, retried or running event(s)"
+    else
+        gi_res OK "no failed, retried or running pfcontext events"
+    fi
+    _grv_dup=$(xml sel -t -m "/pfsense/interfaces/*" -v "name()" -n "$xml_file" 2>/dev/null | sort | uniq -d | head -n 1)
+    if [ -n "$_grv_dup" ]; then
+        gi_res FAIL "config.xml has a duplicated interface role: ${_grv_dup}"
+    else
+        gi_res OK "config.xml has no duplicated interface roles"
+    fi
+    if [ -e "$_gi_firstboot" ]; then
+        gi_res OK "the context was applied at least once ($_gi_firstboot exists)"
+    else
+        gi_res WARN "$_gi_firstboot does not exist yet: the context has not completed a clean run"
+    fi
+    [ "$(_grv_get admin_password_reset)" != "yes" ] || gi_res INFO "the template admin password was replaced: this clone needs PASSWORD, PASSWORD_ROOT or SSH_PUBLIC_KEY in the context"
+    [ "$_gi_fails" -eq 0 ]
+    exit $?
+}
+
+# ---- argument parsing (no eval) ----
+MODE=""
+K_PASS=0
+K_NOPOWER=0
+K_DRY=0
+K_YES=0
+if [ $# -eq 0 ]; then
+    gi_usage
+    exit 0
+fi
+for _gi_a in "$@"; do
+    case "$_gi_a" in
+        -h|--help) gi_usage; exit 0 ;;
+    esac
+done
+_gi_mod=0
+for _gi_a in "$@"; do
+    case "$_gi_a" in
+        --check|--all|--verify-clone)
+            if [ -n "$MODE" ] && [ "$MODE" != "$_gi_a" ]; then
+                gi_err "only one of --check, --all, --verify-clone is allowed"
+                exit 2
+            fi
+            MODE="$_gi_a" ;;
+        --keep-admin-password) K_PASS=1; _gi_mod=1 ;;
+        --no-poweroff) K_NOPOWER=1; _gi_mod=1 ;;
+        --dry-run) K_DRY=1; _gi_mod=1 ;;
+        --yes) K_YES=1; _gi_mod=1 ;;
+        *) gi_err "unknown argument: $_gi_a (run without arguments for help)"; exit 2 ;;
+    esac
+done
+if [ -z "$MODE" ]; then
+    gi_err "options need one of --check, --all, --verify-clone (run without arguments for help)"
+    exit 2
+fi
+if [ "$_gi_mod" -eq 1 ] && [ "$MODE" != "--all" ]; then
+    gi_err "--keep-admin-password, --no-poweroff, --dry-run and --yes are only valid with --all"
+    exit 2
+fi
+
+# ---- load the shared pfcontext modules ----
+for _gi_m in lock.sh sync-conf.sh; do
+    if [ ! -r "${PFCTX_MODULES_DIR}/${_gi_m}" ]; then
+        gi_err "${PFCTX_MODULES_DIR}/${_gi_m} not found: is pfcontext installed?"
+        exit 1
+    fi
+    . "${PFCTX_MODULES_DIR}/${_gi_m}"
+done
+if ! command -v pfctx_log >/dev/null 2>&1 || ! command -v _cfg_commit_file >/dev/null 2>&1; then
+    gi_err "cannot load pfcontext modules from ${PFCTX_MODULES_DIR}"
+    exit 1
+fi
+
+case "$MODE" in
+    --check)
+        if gi_checks; then
+            echo "Ready: ${_gi_warns} warning(s). Next: pfcontext-golden-image --all"
+            exit 0
+        fi
+        gi_err "not ready: ${_gi_fails} problem(s)"
+        exit 1 ;;
+    --all) gi_run_all ;;
+    --verify-clone) gi_run_verify ;;
+esac

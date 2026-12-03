@@ -244,7 +244,7 @@ if [ "${PKG_UPGRADE:-}" != "true" ]; then
         rm -f "$_dhcp_pending" 2>/dev/null || true
     fi
 
-    for _secret_state in "${_root}/etc/context.d/webgui.cert.installed" "${_root}/etc/context.d/sshkeys.installed"; do
+    for _secret_state in "${_root}/etc/context.d/webgui.cert.installed" "${_root}/etc/context.d/sshkeys.installed" "${_root}/etc/context.d/golden-image.manifest"; do
         if [ -f "$_secret_state" ] && [ ! -L "$_secret_state" ]; then
             rm -f "$_secret_state" 2>/dev/null || true
         fi

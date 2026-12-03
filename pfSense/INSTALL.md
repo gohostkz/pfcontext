@@ -15,7 +15,7 @@ CE 2.8.x is not supported. `build-package.sh` can still produce `dist/pfsense-2.
 ```mermaid
 flowchart LR
     A["pkg install / upgrade"] --> B["pkg-pre-install\nSet pfcontext.pkg.busy\nWait for active locks"]
-    B --> C["Install 21 files\n(root:wheel)"]
+    B --> C["Install 22 files\n(root:wheel)"]
     C --> D["pkg-post-install\nSync newsyslog, migrate legacy cron.pkgsave\nRefresh cron, schedule devd reload"]
     D --> E["queue-runner.sh (via cron)\nRestart devd outside pkg reaper"]
 ```
@@ -54,11 +54,11 @@ Requires a real FreeBSD `pkg(8)` binary (`pkg` / `pkg-static` with `create` and 
 | `PFCTX_PKG_BIN=/path/to/pkg` | auto | Explicit path to FreeBSD `pkg` binary. |
 | `PFCTX_REPO_KEEP_OLD=1` | `0` | Keep older `.pkg` archives in `repo/` for rollback. |
 
-### Package Contents (21 files, `root:wheel`)
+### Package Contents (22 files, `root:wheel`)
 
 | Mode | Files |
 | --- | --- |
-| `0755` (10) | `/usr/local/etc/rc.d/pfcontext.sh`, `/etc/context.d/ContextOnly`, `/etc/context.d/modules/ResizeZfs`, `/etc/context.d/modules/iface-remap.sh`, `/etc/context.d/modules/pfctl_off`, `/etc/context.d/modules/queue-runner.sh`, `/etc/phpshellsessions/ChangePassTool`, `/etc/phpshellsessions/pfctxDhcpCleanup`, `/etc/phpshellsessions/pfctxGuiCert`, `/etc/phpshellsessions/pfctxSshd` |
+| `0755` (11) | `/usr/local/etc/rc.d/pfcontext.sh`, `/etc/context.d/ContextOnly`, `/etc/context.d/modules/ResizeZfs`, `/etc/context.d/modules/iface-remap.sh`, `/etc/context.d/modules/pfctl_off`, `/etc/context.d/modules/queue-runner.sh`, `/etc/phpshellsessions/ChangePassTool`, `/etc/phpshellsessions/pfctxDhcpCleanup`, `/etc/phpshellsessions/pfctxGuiCert`, `/etc/phpshellsessions/pfctxSshd`, `/usr/local/sbin/pfcontext-golden-image` |
 | `0644` (11) | `/etc/context.d/VERSION`, `/etc/context.d/modules/{lock,net-state,pfctl,sync-conf,reload-iface,addsshkey,sshd}.sh`, `/etc/cron.d/context`, `/etc/devd/context.conf`, `/usr/local/etc/newsyslog.conf.d/pfcontext.conf` |
 
 Verify before publishing:
@@ -79,8 +79,8 @@ pkg info -l -F dist/pfsense-2.9-freebsd16/pfcontext-<VERSION>.pkg
 | --- | --- |
 | Install (local repo) | `pkg update -f -r pfcontext-local && pkg install -y pfcontext` |
 | Install (direct `.pkg`, `xmlstarlet` present) | `pkg add /root/pfcontext-repo/pfcontext-<VERSION>.pkg` |
-| Upgrade (e.g. `0.4.29` → `0.4.45`) | `pkg update -f -r pfcontext-local && pkg upgrade -y pfcontext` |
-| Reinstall (restore 21 files) | `pkg install -f -y pfcontext` |
+| Upgrade (e.g. `0.4.29` → `0.5.01`) | `pkg update -f -r pfcontext-local && pkg upgrade -y pfcontext` |
+| Reinstall (restore 22 files) | `pkg install -f -y pfcontext` |
 | Remove | `pkg delete -y pfcontext` |
 | Rollback (archive, same ABI) | `pkg add -f /path/to/pfcontext-<OLD_VERSION>.pkg` |
 | Rollback (local repo) | `pkg update -f -r pfcontext-local && pkg install -f -y -r pfcontext-local pfcontext-<OLD_VERSION>` |
@@ -123,21 +123,38 @@ ssh root@host "pkg update -f -r pfcontext-local && pkg install -y pfcontext"
 - **Verify after rollback/upgrade:** `pkg info pfcontext && cat /etc/context.d/VERSION`.
 ### Golden image (VM template)
 
-On the template VM, as `root`, from the console or SSH:
+Two separate steps on the template VM, as `root`, from the console or SSH.
+
+**1. Install the package** (a reinstall is needed if the template was rebooted after an earlier installation; an upgrade does not record the certificate):
 
 ```sh
-pkg delete -y pfcontext     # skip if not installed; an upgrade does not record the certificate
+pkg delete -y pfcontext     # skip if not installed
 pkg install -y xmlstarlet
 pkg add https://raw.githubusercontent.com/gohostkz/pfcontext/builds/packages/pfcontext-<VERSION>-freebsd16.pkg
-newsyslog -F /var/log/context.log
-rm -f /etc/context.d/firstboot
-shutdown -p now
 ```
 
-- Take the image after the power-off. **Do not boot the template again** before that: the first boot replaces the web GUI certificate and the SSH host keys, and all clones would share the new ones. If it was booted, repeat the steps.
-- Never mass-delete `/var/log/*` or `/cf/conf/backup/*`. Backups made earlier can still contain the old certificate key and password hashes.
-- Check a deployed VM: its web GUI certificate and `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` must differ from the template and from other clones.
-- On CE 2.9.2 the certificate replacement passed (`0.4.40`); the SSH host key replacement (`0.4.41`) is not verified.
+**2. Prepare the image** with `pfcontext-golden-image` (part of the package; no arguments prints the help):
+
+```sh
+pfcontext-golden-image --check    # read-only readiness report
+pfcontext-golden-image --all      # full preparation, then power off
+```
+
+`--all` does the following, in this order: checks, a summary and a confirmation (type `RESET`, or `YES` with `--keep-admin-password`; without a terminal add `--yes`), then the run and resize locks; replaces the `admin` password with an unstored random one; clears the `admin` SSH keys and `/root/.ssh/authorized_keys`, anonymizes `revision/username` and `revision/description`, and resets a disabled SNMP community to `public` (one atomic `config.xml` commit, only if something changes); removes the pfcontext one-time state (`firstboot`, `net.pid`, the apply and DNS markers, the event queue), the root shell history and the pkg cache; truncates `/var/log/context.log`; writes `/etc/context.d/golden-image.manifest` (`0600`; the version, the date, SHA-256 of the certificate and SSH public keys, `admin_password_reset`); releases the locks and runs `shutdown -p now`.
+
+| Option (only with `--all`) | Effect |
+| --- | --- |
+| `--keep-admin-password` | Do not change the admin password. Clones without `PASSWORD` in the context keep the template password. |
+| `--no-poweroff` | Do not power off; run `shutdown -p now` yourself, without a reboot. |
+| `--dry-run` | Show the plan and the warnings, change nothing. |
+| `--yes` | Do not ask for confirmation (needed without a terminal). |
+
+- **The default replaces the admin password.** A clone then needs `PASSWORD`, `PASSWORD_ROOT` or `SSH_PUBLIC_KEY` from the OpenNebula context; otherwise only a password reset at the console is left. The password is never stored. If a step after the replacement fails, run again with `--keep-admin-password`.
+- **What is checked, and refused with an error, before any change:** the installation marker `/var/run/pfcontext.cert.hold` (it disappears on a reboot), the web GUI certificate and the SSH host keys against the installation records, a `GUI default` certificate, no other user than `admin`, no CA, CRL, extra certificate, enabled SNMP, or secret-like elements (VPN keys, pre-shared keys, bind passwords, tokens). Secrets are never removed automatically; the report lists only their XML paths. If the template was rebooted, reinstall the package (step 1).
+- **Not removed:** `/cf/conf/backup/*` (older backups can contain old hashes and keys), rotated logs, other `/var/log/*`, `/tmp`, the installation records and the lock files.
+- Take the image after the power-off. **Do not boot the template again** before that: the first boot replaces the web GUI certificate and the SSH host keys, and all clones would share the new ones. If it was booted, repeat both steps.
+- Check a deployed VM: `pfcontext-golden-image --verify-clone` (read-only) compares its certificate and SSH host keys with the manifest, and checks the installation records, the event queue and the interface roles. Also compare `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` between clones.
+- Not verified on pfSense yet: the whole script (automated tests only). On CE 2.9.2 the certificate replacement passed (`0.4.40`); the SSH host key replacement (`0.4.41`) is not verified.
 
 ### Keep the current certificate and SSH host keys (one-time)
 

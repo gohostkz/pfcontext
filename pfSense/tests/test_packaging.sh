@@ -281,7 +281,7 @@ t03() {
 }
 
 # ---------------------------------------------------------------- 4
-# Real pkg create output + --no-repo option: manifest, ABI, xmlstarlet, 21 files, valid SHA256SUMS
+# Real pkg create output + --no-repo option: manifest, ABI, xmlstarlet, 22 files, valid SHA256SUMS
 t04() {
     [ -s "$SHARED_PKG" ] && [ -s "${SHARED_PKG}.sha256" ] \
         && [ -s "$SHARED_PKG_29" ] && [ -s "${SHARED_PKG_29}.sha256" ] \
@@ -297,7 +297,7 @@ t04() {
     printf '%s\n' "$_info" | grep -qE "^Architecture[[:space:]]*:[[:space:]]*${PKG_ABI}$" || return 1
     "$PKG_REAL" info -d -F "$SHARED_PKG" | grep -q 'xmlstarlet' || return 1
     _cnt=$("$PKG_REAL" info -l -F "$SHARED_PKG" | grep -cE '^[[:space:]]*/' || true)
-    [ "$_cnt" -eq 21 ] || return 1
+    [ "$_cnt" -eq 22 ] || return 1
 
     # Also verify --target custom --no-repo builds flat .pkg + .sha256 without creating repo/
     _nr="$TMPDIR_ROOT/t04_norepo"
@@ -306,7 +306,7 @@ t04() {
 }
 
 # ---------------------------------------------------------------- 5
-# Archive & manifest inspection: root:wheel ownership, all 21 file modes, only 2 owned dirs
+# Archive & manifest inspection: root:wheel ownership, all 22 file modes, only 2 owned dirs
 t05() {
     [ -s "$SHARED_PKG" ] || return 1
     _tv=$("$BSDTAR_BIN" -tvf "$SHARED_PKG") || return 1
@@ -320,7 +320,8 @@ t05() {
         /etc/phpshellsessions/ChangePassTool \
         /etc/phpshellsessions/pfctxDhcpCleanup \
         /etc/phpshellsessions/pfctxGuiCert \
-        /etc/phpshellsessions/pfctxSshd; do
+        /etc/phpshellsessions/pfctxSshd \
+        /usr/local/sbin/pfcontext-golden-image; do
         printf '%s\n' "$_tv" | grep -qE "^-rwxr-xr-x .* root[[:space:]]+wheel .*${_f755}\$" || return 1
     done
     for _f644 in \
@@ -338,7 +339,7 @@ t05() {
         printf '%s\n' "$_tv" | grep -qE "^-rw-r--r-- .* root[[:space:]]+wheel .*${_f644}\$" || return 1
     done
     ! printf '%s\n' "$_tv" | grep -qE 'etc/rc\.initial$' || return 1
-    ! printf '%s\n' "$_tv" | grep -qE '^d.* /(etc|etc/cron\.d|etc/devd|etc/phpshellsessions|usr|usr/local|usr/local/etc|usr/local/etc/rc\.d|usr/local/etc/newsyslog\.conf\.d)/?$' || return 1
+    ! printf '%s\n' "$_tv" | grep -qE '^d.* /(etc|etc/cron\.d|etc/devd|etc/phpshellsessions|usr|usr/local|usr/local/sbin|usr/local/etc|usr/local/etc/rc\.d|usr/local/etc/newsyslog\.conf\.d)/?$' || return 1
 
     _raw_man=$("$PKG_REAL" info -R -F "$SHARED_PKG") || return 1
     printf '%s\n' "$_raw_man" | grep -q '/etc/context.d:' \
@@ -380,7 +381,7 @@ t07() {
 }
 
 # ---------------------------------------------------------------- 8
-# GREEN install from local pkg repo (with xmlstarlet 1.6.1_1): all 21 files installed, config/SSH/rc.initial untouched
+# GREEN install from local pkg repo (with xmlstarlet 1.6.1_1): all 22 files installed, config/SSH/rc.initial untouched
 t08() {
     _d="$TMPDIR_ROOT/t08"
     mkdir -p "$_d/repo"
@@ -401,6 +402,7 @@ t08() {
         && [ "$(file_mode "$_d/root/etc/context.d/modules/pfctl_off")" = "755" ] \
         && [ "$(file_mode "$_d/root/etc/context.d/modules/queue-runner.sh")" = "755" ] \
         && [ "$(file_mode "$_d/root/etc/phpshellsessions/ChangePassTool")" = "755" ] \
+        && [ "$(file_mode "$_d/root/usr/local/sbin/pfcontext-golden-image")" = "755" ] \
         && [ "$(file_mode "$_d/root/etc/cron.d/context")" = "644" ] \
         && [ "$(file_mode "$_d/root/etc/devd/context.conf")" = "644" ] \
         && [ "$(file_mode "$_d/root/usr/local/etc/newsyslog.conf.d/pfcontext.conf")" = "644" ] \
@@ -1591,14 +1593,25 @@ t30() {
     PKG_ROOTDIR="$_d/root" PKG_UPGRADE="" sh "$SRC_DIR/pkg/pkg-pre-deinstall" >/dev/null 2>&1 && [ ! -e "$_t30_s" ]
 }
 
+# ---------------------------------------------------------------- 31
+# The golden image manifest survives an upgrade and is removed together with the package.
+t31() {
+    _d="$TMPDIR_ROOT/t31"
+    mkdir -p "$_d/root/etc/context.d" "$_d/root/var/run"
+    _t31_m="$_d/root/etc/context.d/golden-image.manifest"
+    printf 'version=x\n' > "$_t31_m"
+    PKG_ROOTDIR="$_d/root" PKG_UPGRADE="true" sh "$SRC_DIR/pkg/pkg-pre-deinstall" >/dev/null 2>&1 && [ -f "$_t31_m" ] || return 1
+    PKG_ROOTDIR="$_d/root" PKG_UPGRADE="" sh "$SRC_DIR/pkg/pkg-pre-deinstall" >/dev/null 2>&1 && [ ! -e "$_t31_m" ]
+}
+
 
 
 
 run_case 1  "Контракт сборки: build-package.sh, pkg/*, отсутствие rc.initial, актуальный INSTALL" t01
 run_case 2  "Отказ сборки при отсутствии совместимого pkg (без имитации)" t02
 run_case 3  "Отказ сборки при невалидной VERSION, наличии etc/rc.initial и инъекции ABI" t03
-run_case 4  "Реальная сборка pkg create (--target all и custom --no-repo): ABI, xmlstarlet, 21 файлов, SHA256SUMS" t04
-run_case 5  "Проверка архива и +MANIFEST: root:wheel, права 0755/0644 на все 21 файлов, без захвата системных каталогов" t05
+run_case 4  "Реальная сборка pkg create (--target all и custom --no-repo): ABI, xmlstarlet, 22 файла, SHA256SUMS" t04
+run_case 5  "Проверка архива и +MANIFEST: root:wheel, права 0755/0644 на все 22 файла, без захвата системных каталогов" t05
 run_case 6  "Создание локальных репозиториев pkg repo для CE 2.8 (FreeBSD 15) и CE 2.9 (FreeBSD 16)" t06
 run_case 7  "RED: pkg install без зависимости xmlstarlet в репозитории завершается отказом" t07
 run_case 8  "GREEN: установка из локального репозитория (xmlstarlet 1.6.1_1) сохраняет config.xml, SSH и rc.initial" t08
@@ -1624,6 +1637,7 @@ run_case 27 "1.6: загрузочный хук rc.custom_boot_early устан�
 run_case 28 "Одноразовая очистка DHCP запрашивается только при новой установке" t28
 run_case 29 "Новая установка запоминает сертификат веб-интерфейса" t29
 run_case 30 "Новая установка запоминает SSH-ключи хоста" t30
+run_case 31 "Манифест золотого образа сохраняется при обновлении и удаляется вместе с пакетом" t31
 
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]

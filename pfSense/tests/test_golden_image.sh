@@ -1,0 +1,590 @@
+#!/bin/sh
+# Isolated tests of usr/local/sbin/pfcontext-golden-image: everything runs on mocks inside
+# one mktemp -d directory; no real pfSense configuration, pkg, locks or power-off is used.
+set -u
+
+SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+# shellcheck source=tests/lib_common.sh
+. "$SCRIPT_DIR/lib_common.sh"
+REPO_DIR=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)
+GI="$REPO_DIR/usr/local/sbin/pfcontext-golden-image"
+MODULES="$REPO_DIR/etc/context.d/modules"
+PASS_COUNT=0
+FAIL_COUNT=0
+SKIP_COUNT=0
+
+PHP_REAL=$(resolve_php_binary_from php php8.3 /opt/pf/php-tools/extracted/usr/bin/php8.3 /opt/pf/php-tools/extracted/usr/bin/php || true)
+XML_REAL=$(resolve_xmlstarlet_binary || true)
+if [ -z "$PHP_REAL" ] || [ -z "$XML_REAL" ] || [ ! -f "$GI" ]; then
+    report_case 0 "Зависимости теста (php, xmlstarlet, скрипт)" FAIL "missing: php=${PHP_REAL:-no} xml=${XML_REAL:-no} gi=$GI"
+    echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
+    exit 1
+fi
+
+TMPDIR_ROOT=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/pfctx_gi.XXXXXX") || exit 1
+trap 'rm -rf "${TMPDIR_ROOT:?}"' EXIT
+BIN="$TMPDIR_ROOT/bin"
+mkdir -p "$BIN"
+
+printf '#!/bin/sh\nexec "%s" "$@"\n' "$XML_REAL" > "$BIN/xml"
+printf '#!/bin/sh\nexec "%s" "$@"\n' "$PHP_REAL" > "$BIN/php"
+cat > "$BIN/pkg" <<'EOF'
+#!/bin/sh
+echo "$*" >> "$MOCK_DIR/pkg.calls"
+[ "${MOCK_PKG_FAIL:-0}" != "1" ] || exit 1
+exit 0
+EOF
+cat > "$BIN/shutdown" <<'EOF'
+#!/bin/sh
+echo "$*" >> "$MOCK_DIR/shutdown.calls"
+find "$TMPDIR" -mindepth 1 -maxdepth 1 \( -name 'pfctx_lock.*' -o -name 'pfctx_gi.*' \) | wc -l | tr -d ' ' > "$MOCK_DIR/shutdown.leftovers"
+exit 0
+EOF
+# ChangePassTool mock: reads the password from stdin (never stores it), writes a new hash and a
+# console-style revision like write_config() does.
+cat > "$BIN/pfSsh.php" <<'EOF'
+#!/bin/sh
+pw=$(cat)
+echo "${#pw}" >> "$MOCK_DIR/cp.pwlen"
+case "${MOCK_CP_MODE:-ok}" in
+    fail) echo "Failed to write configuration."; exit 1 ;;
+    slow) : > "$MOCK_DIR/cp.started"; sleep 3; exit 1 ;;
+esac
+[ -n "$pw" ] || exit 1
+xml ed -L -u "//user[name='admin']/bcrypt-hash" -v '$2y$10$ZZZZZZZZZZZZZZZZZZZZZuK5Rr4mAmKQmTfBu1eQXqJ0nYKPyU2eO' "$PFCTX_XML_FILE" || exit 1
+xml ed -L -u "/pfsense/revision/username" -v "(system)" -u "/pfsense/revision/description" -v "password changed" "$PFCTX_XML_FILE" || exit 1
+echo "Changing password for 'admin'."
+EOF
+chmod 755 "$BIN/xml" "$BIN/php" "$BIN/pkg" "$BIN/shutdown" "$BIN/pfSsh.php"
+
+OLD_HASH='$2y$10$abcdefghijklmnopqrstuuK5Rr4mAmKQmTfBu1eQXqJ0nYKPyU2eO'
+CRT_B64=$(printf '%s' "-----BEGIN CERTIFICATE-----TESTCRT-----END CERTIFICATE-----" | base64 | tr -d '\n')
+
+# Write a prepared-template config.xml. Args: $1 - file. Returns: 0.
+mk_conf() {
+    cat > "$1" <<EOF
+<?xml version="1.0"?>
+<pfsense>
+  <system>
+    <user>
+      <name>admin</name>
+      <bcrypt-hash>${OLD_HASH}</bcrypt-hash>
+      <authorizedkeys>c3NoLWtleQ==</authorizedkeys>
+      <uid>0</uid>
+    </user>
+    <webgui><ssl-certref>abc123</ssl-certref></webgui>
+  </system>
+  <interfaces><wan><if>vtnet0</if></wan><lan><if>vtnet1</if></lan></interfaces>
+  <snmpd><rocommunity>secretcomm</rocommunity></snmpd>
+  <revision><time>1</time><description>admin@10.0.0.1 (Local Database)</description><username>admin@10.0.0.1</username></revision>
+  <cert><refid>abc123</refid><descr><![CDATA[GUI default (5f1)]]></descr><crt>${CRT_B64}</crt><prv>PRIVATEKEYVALUE</prv></cert>
+</pfsense>
+EOF
+}
+
+# Build a sandbox of a freshly installed template and export the PFCTX_* overrides.
+# Args: $1 - name. Sets S, OUT. Returns: 0.
+mk_sandbox() {
+    S="$TMPDIR_ROOT/$1"
+    mkdir -p "$S/state" "$S/ev" "$S/ssh" "$S/root/.ssh" "$S/conf/backup" "$S/run" "$S/tmp" "$S/mock"
+    OUT="$TMPDIR_ROOT/$1.out"
+    mk_conf "$S/conf/config.xml"
+    _crt=$(xml sel -t -v "/pfsense/cert[refid='abc123']/crt" "$S/conf/config.xml")
+    printf '%s' "$_crt" | sha256sum | awk '{print $1}' > "$S/state/webgui.cert.installed"
+    : > "$S/state/sshkeys.installed"
+    : > "$S/run/hold"
+    : > "$S/cp"
+    echo ssh > "$S/root/.ssh/authorized_keys"
+    echo history > "$S/root/.history"
+    echo history > "$S/root/.sh_history"
+    : > "$S/state/firstboot"
+    : > "$S/state/net.pid"
+    : > "$S/ev/ev.1"
+    : > "$S/ev/failed.2"
+    : > "$S/run/ap"
+    : > "$S/run/dp"
+    echo oldlog > "$S/log"
+    echo keep > "$S/conf/backup/config-1.xml"
+    echo other > "$S/other.log"
+    export PATH="$BIN:$PATH" MOCK_DIR="$S/mock" TMPDIR="$S/tmp"
+    export PFCTX_MODULES_DIR="$MODULES" PFCTX_STATE_DIR="$S/state" PFCTX_XML_FILE="$S/conf/config.xml"
+    export PFCTX_LOG="$S/log" PFCTX_EVENT_DIR="$S/ev" PFCTX_SSH_DIR="$S/ssh" PFCTX_CERT_HOLD="$S/run/hold"
+    export PFCTX_RUN_LOCK="$S/run/l1" PFCTX_RESIZE_LOCK="$S/run/l2" PFCTX_CONFIG_LOCK="$S/run/cl"
+    export PFCTX_ROOT_HOME="$S/root" PFCTX_PKG_BUSY_FILE="$S/run/busy" PFCTX_GI_ALLOW_NONROOT=1
+    export PFCTX_APPLY_PENDING_FILE="$S/run/ap" PFCTX_DNS_PENDING_FILE="$S/run/dp" PFCTX_CHANGEPASS="$S/cp"
+    export PFCTX_CERT_STATE="$S/state/webgui.cert.installed" PFCTX_SSHKEY_STATE="$S/state/sshkeys.installed"
+    export PFCTX_FIRSTBOOT_FLAG="$S/state/firstboot"
+}
+
+# Run the script with arguments. Sets RC; output in $OUT. Args: script arguments.
+gi() {
+    RC=0
+    sh "$GI" "$@" > "$OUT" 2>&1 < /dev/null || RC=$?
+}
+
+# Checksum of every file of the sandbox that a read-only run must not change.
+tree_sum() {
+    (cd "$S" && find . -type f ! -path './tmp/*' ! -path './mock/*' | sort | while read -r _f; do
+        printf '%s %s\n' "$_f" "$(md5sum < "$_f" | awk '{print $1}')"
+    done | md5sum | awk '{print $1}')
+}
+
+admin_hash() { xml sel -t -v "//user[name='admin']/bcrypt-hash" "$S/conf/config.xml"; }
+
+# ---------------------------------------------------------------- 1
+t1() {
+    mk_sandbox t1
+    _before=$(tree_sum)
+    gi
+    [ "$RC" -eq 0 ] && grep -q 'Usage:' "$OUT" && grep -q -- '--all' "$OUT" && grep -q 'admin password' "$OUT" && grep -q 'power' "$OUT" || return 1
+    for _a in -h --help; do
+        gi "$_a"
+        [ "$RC" -eq 0 ] && grep -q 'Usage:' "$OUT" || return 1
+    done
+    [ "$_before" = "$(tree_sum)" ]
+}
+
+# ---------------------------------------------------------------- 2
+t2() {
+    mk_sandbox t2
+    gi --bogus; [ "$RC" -eq 2 ] || return 1
+    gi --check --all; [ "$RC" -eq 2 ] || return 1
+    gi --check --yes; [ "$RC" -eq 2 ] || return 1
+    gi --verify-clone --dry-run; [ "$RC" -eq 2 ] || return 1
+    gi --yes; [ "$RC" -eq 2 ] || return 1
+    gi --all extra; [ "$RC" -eq 2 ] || return 1
+    gi --reset-admin-password; [ "$RC" -eq 2 ] || return 1
+    [ ! -e "$S/mock/shutdown.calls" ] && grep -q 'unknown argument' "$OUT"
+}
+
+# ---------------------------------------------------------------- 3
+t3() {
+    mk_sandbox t3
+    _before=$(tree_sum)
+    gi --check
+    [ "$RC" -eq 0 ] && grep -q 'Ready' "$OUT" && grep -q 'replaces the admin password' "$OUT" \
+        && ! grep -q 'secretcomm\|PRIVATEKEYVALUE' "$OUT" || return 1
+    [ "$_before" = "$(tree_sum)" ] && [ ! -e "$S/mock/pkg.calls" ] && [ ! -e "$S/mock/shutdown.calls" ]
+}
+
+# ---------------------------------------------------------------- 4
+t4() {
+    mk_sandbox t4
+    rm -f "$S/run/hold"
+    gi --check
+    [ "$RC" -eq 1 ] && grep -q 'reinstall the package' "$OUT" && grep -q 'rebooted after the installation' "$OUT" || return 1
+    mk_sandbox t4b
+    printf 'deadbeef\n' > "$S/state/webgui.cert.installed"
+    gi --check
+    [ "$RC" -eq 1 ] && grep -q 'differs from the one recorded' "$OUT" || return 1
+    mk_sandbox t4c
+    rm -f "$S/state/webgui.cert.installed"
+    gi --check
+    [ "$RC" -eq 1 ] && grep -q 'no web GUI certificate record' "$OUT" || return 1
+    mk_sandbox t4e
+    rm -f "$S/run/hold"
+    ln -s "$S/state/firstboot" "$S/run/hold"
+    gi --check
+    [ "$RC" -eq 1 ] && grep -q 'installation marker' "$OUT" || return 1
+    mk_sandbox t4d
+    rm -f "$S/state/sshkeys.installed"
+    gi --check
+    [ "$RC" -eq 1 ] && grep -q 'no SSH host key record' "$OUT"
+}
+
+# ---------------------------------------------------------------- 5
+t5() {
+    mk_sandbox t5
+    xml ed -L -u "/pfsense/cert/descr" -v "My own certificate" "$S/conf/config.xml"
+    gi --check
+    [ "$RC" -eq 1 ] && grep -q "not a pfSense 'GUI default'" "$OUT" || return 1
+    # SSH: a recorded key must match; the placeholder "unknown" and a changed key are refused.
+    mk_sandbox t5b
+    printf 'ssh-ed25519 AAAA host\n' > "$S/ssh/ssh_host_ed25519_key.pub"
+    printf 'ed25519 %s\n' "$(sha256sum < "$S/ssh/ssh_host_ed25519_key.pub" | awk '{print $1}')" > "$S/state/sshkeys.installed"
+    gi --check
+    [ "$RC" -eq 0 ] && grep -q '1 recorded' "$OUT" || return 1
+    printf 'ssh-ed25519 BBBB other\n' > "$S/ssh/ssh_host_ed25519_key.pub"
+    gi --check
+    [ "$RC" -eq 1 ] && grep -q 'SSH host keys differ' "$OUT" || return 1
+    printf 'ed25519 unknown\n' > "$S/state/sshkeys.installed"
+    gi --check
+    [ "$RC" -eq 1 ] && grep -q 'SSH host keys differ' "$OUT" || return 1
+    # a damaged record without a checksum, without a final newline, is refused as well
+    printf 'rsa' > "$S/state/sshkeys.installed"
+    gi --check
+    [ "$RC" -eq 1 ] && grep -q 'SSH host keys differ' "$OUT"
+}
+
+# ---------------------------------------------------------------- 6
+# Secrets and extra accounts are only reported, by XML path, never by value, and never removed.
+t6() {
+    _n=0
+    for _case in \
+        "openvpn|<openvpn><openvpn-server><shared_key>SECRETVAL1</shared_key></openvpn-server></openvpn>|/pfsense/openvpn/openvpn-server/shared_key" \
+        "ldap|<system2><authserver><ldap_bindpw>SECRETVAL2</ldap_bindpw></authserver></system2>|ldap_bindpw" \
+        "ipsec|<ipsec><phase1><pre-shared-key>SECRETVAL3</pre-shared-key></phase1></ipsec>|pre-shared-key" \
+        "wg|<installedpackages><wireguard><privatekey>SECRETVAL4</privatekey></wireguard></installedpackages>|privatekey" \
+        "apikey|<apikeys><item><key>SECRETVAL5</key></item></apikeys>|/pfsense/apikeys" \
+        "ca|<ca><refid>x</refid><descr>CA</descr></ca>|/pfsense/ca" \
+        "autobackup|<installedpackages><autoconfigbackup><encryption_password>SECRETVAL6</encryption_password></autoconfigbackup></installedpackages>|encryption_password" \
+        "ovpn|<openvpn><openvpn-client><auth_pass>SECRETVAL7</auth_pass></openvpn-client></openvpn>|auth_pass" \
+        "proxy|<system2><proxypass>SECRETVAL8</proxypass></system2>|proxypass" \
+        "snmp|<snmpd><enable/></snmpd>|SNMP is enabled"; do
+        _n=$((_n + 1))
+        mk_sandbox "t6_$_n"
+        _frag=${_case#*|}; _frag=${_frag%|*}; _want=${_case##*|}
+        sed "s|</pfsense>|${_frag}</pfsense>|" "$S/conf/config.xml" > "$S/conf/new.xml" && mv "$S/conf/new.xml" "$S/conf/config.xml"
+        _before=$(tree_sum)
+        gi --check
+        [ "$RC" -eq 1 ] && grep -q -- "$_want" "$OUT" && ! grep -q 'SECRETVAL' "$OUT" || return 1
+        gi --all --yes --keep-admin-password
+        [ "$RC" -eq 1 ] && [ "$_before" = "$(tree_sum)" ] && [ ! -e "$S/mock/shutdown.calls" ] || return 1
+    done
+    # An extra user and an extra certificate are refused too.
+    mk_sandbox t6_user
+    sed "s|</system>|<user><name>bob</name><bcrypt-hash>x</bcrypt-hash></user></system>|" "$S/conf/config.xml" > "$S/conf/new.xml" && mv "$S/conf/new.xml" "$S/conf/config.xml"
+    gi --check
+    [ "$RC" -eq 1 ] && grep -q 'besides admin' "$OUT" || return 1
+    mk_sandbox t6_cert
+    sed "s|</pfsense>|<cert><refid>zzz</refid><descr>other</descr><crt>QQ</crt></cert></pfsense>|" "$S/conf/config.xml" > "$S/conf/new.xml" && mv "$S/conf/new.xml" "$S/conf/config.xml"
+    gi --check
+    [ "$RC" -eq 1 ] && grep -q 'pfsense/cert\[' "$OUT"
+}
+
+# ---------------------------------------------------------------- 7
+# --check: ChangePassTool dependencies are required only when the password is replaced.
+t7() {
+    mk_sandbox t7
+    rm -f "$S/cp"
+    gi --check
+    [ "$RC" -eq 1 ] && grep -q 'is not readable (needed to replace the admin password)' "$OUT" || return 1
+    gi --all --dry-run
+    [ "$RC" -eq 1 ] || return 1
+    gi --all --dry-run --keep-admin-password
+    [ "$RC" -eq 0 ] && grep -q 'dry-run' "$OUT" && grep -q 'password is kept' "$OUT" || return 1
+    # an invalid admin hash is refused only when the password is kept
+    mk_sandbox t7b
+    xml ed -L -u "//user[name='admin']/bcrypt-hash" -v "plain" "$S/conf/config.xml"
+    gi --all --dry-run --keep-admin-password
+    [ "$RC" -eq 1 ] && grep -q 'bcrypt-hash is missing or invalid' "$OUT" || return 1
+    gi --all --dry-run
+    [ "$RC" -eq 0 ]
+}
+
+# ---------------------------------------------------------------- 8
+t8() {
+    mk_sandbox t8
+    _before=$(tree_sum)
+    gi --all --dry-run
+    [ "$RC" -eq 0 ] && grep -q 'WARNING: admin password will be replaced with an unstored random password (irreversible)' "$OUT" \
+        && grep -q 'PASSWORD, PASSWORD_ROOT, or SSH_PUBLIC_KEY' "$OUT" && grep -q 'nothing was changed' "$OUT" || return 1
+    [ "$_before" = "$(tree_sum)" ] && [ ! -e "$S/mock/cp.pwlen" ] && [ ! -e "$S/run/l1" ] && [ ! -e "$S/mock/shutdown.calls" ] || return 1
+    gi --all --dry-run --no-poweroff
+    [ "$RC" -eq 0 ] && grep -q 'stays running' "$OUT"
+}
+
+# ---------------------------------------------------------------- 9
+# Without a terminal and without --yes nothing is changed; with a terminal the phrase is required.
+t9() {
+    mk_sandbox t9
+    _before=$(tree_sum)
+    gi --all
+    [ "$RC" -eq 1 ] && grep -q 'no terminal: add --yes' "$OUT" && [ "$_before" = "$(tree_sum)" ] || return 1
+    RC=0
+    printf 'yes\n' | PFCTX_GI_ASSUME_TTY=1 sh "$GI" --all > "$OUT" 2>&1 || RC=$?
+    [ "$RC" -eq 1 ] && grep -q 'Type RESET' "$OUT" && grep -q 'not confirmed' "$OUT" && [ "$_before" = "$(tree_sum)" ] || return 1
+    RC=0
+    printf 'RESET\n' | PFCTX_GI_ASSUME_TTY=1 sh "$GI" --all --no-poweroff > "$OUT" 2>&1 || RC=$?
+    [ "$RC" -eq 0 ] && [ "$(admin_hash)" != "$OLD_HASH" ] || return 1
+    mk_sandbox t9b
+    RC=0
+    printf 'RESET\n' | PFCTX_GI_ASSUME_TTY=1 sh "$GI" --all --keep-admin-password > "$OUT" 2>&1 || RC=$?
+    [ "$RC" -eq 1 ] && grep -q 'Type YES' "$OUT" || return 1
+    RC=0
+    printf 'YES\n' | PFCTX_GI_ASSUME_TTY=1 sh "$GI" --all --keep-admin-password --no-poweroff > "$OUT" 2>&1 || RC=$?
+    [ "$RC" -eq 0 ] && [ "$(admin_hash)" = "$OLD_HASH" ]
+}
+
+# ---------------------------------------------------------------- 10
+# The default --all: password replaced, config.xml sanitized, one-time state cleaned, manifest written.
+t10() {
+    mk_sandbox t10
+    gi --all --yes --no-poweroff
+    [ "$RC" -eq 0 ] || return 1
+    _new=$(admin_hash)
+    [ "$_new" != "$OLD_HASH" ] && printf '%s\n' "$_new" | grep -Eq '^[$]2y[$]10[$]' || return 1
+    [ "$(cat "$S/mock/cp.pwlen")" = "48" ] || return 1
+    [ "$(xml sel -t -v 'count(//authorizedkeys)' "$S/conf/config.xml")" = "0" ] \
+        && [ "$(xml sel -t -v '/pfsense/revision/username' "$S/conf/config.xml")" = "pfcontext-golden-image" ] \
+        && [ "$(xml sel -t -v '/pfsense/revision/description' "$S/conf/config.xml")" = "pfcontext-golden-image" ] \
+        && [ "$(xml sel -t -v '/pfsense/snmpd/rocommunity' "$S/conf/config.xml")" = "public" ] || return 1
+    # the rest of config.xml is kept
+    [ "$(xml sel -t -v '/pfsense/interfaces/wan/if' "$S/conf/config.xml")" = "vtnet0" ] \
+        && [ "$(xml sel -t -v '/pfsense/cert/prv' "$S/conf/config.xml")" = "PRIVATEKEYVALUE" ] || return 1
+    for _gone in "$S/root/.ssh/authorized_keys" "$S/state/firstboot" "$S/state/net.pid" "$S/ev/ev.1" "$S/ev/failed.2" \
+        "$S/run/ap" "$S/run/dp" "$S/root/.history" "$S/root/.sh_history"; do
+        [ ! -e "$_gone" ] || return 1
+    done
+    [ ! -s "$S/log" ] || [ "$(grep -c . "$S/log")" -le 3 ] || return 1
+    grep -q 'Golden image prepared' "$S/log" && ! grep -q 'oldlog' "$S/log" || return 1
+    grep -q '^clean -a -y$' "$S/mock/pkg.calls" || return 1
+    # kept: records, hold, locks, backups, unrelated logs
+    [ -f "$S/state/webgui.cert.installed" ] && [ -f "$S/state/sshkeys.installed" ] && [ -e "$S/run/hold" ] \
+        && [ -f "$S/run/l1" ] && [ -f "$S/run/l2" ] && [ "$(cat "$S/conf/backup/config-1.xml")" = "keep" ] \
+        && [ "$(cat "$S/other.log")" = "other" ] || return 1
+    # manifest: 0600, no secrets
+    _m="$S/state/golden-image.manifest"
+    [ -f "$_m" ] && [ "$(stat -c %a "$_m" 2>/dev/null || stat -f %Lp "$_m")" = "600" ] \
+        && grep -q '^version=' "$_m" && grep -q '^cert_sha256=[0-9a-f]\{64\}$' "$_m" \
+        && grep -q '^admin_password_reset=yes$' "$_m" && grep -q '^ssh_keys_count=0$' "$_m" \
+        && ! grep -q 'PRIVATEKEYVALUE\|2y\|BEGIN' "$_m" || return 1
+    [ ! -e "$S/mock/shutdown.calls" ] && grep -q 'NOT powered off' "$OUT" || return 1
+    [ -z "$(find "$S/tmp" -mindepth 1 2>/dev/null)" ]
+}
+
+# ---------------------------------------------------------------- 11
+# --all powers the VM off once, after the locks and the temporary directory were released.
+t11() {
+    mk_sandbox t11
+    gi --all --yes
+    [ "$RC" -eq 0 ] && [ "$(cat "$S/mock/shutdown.calls")" = "-p now" ] && [ "$(cat "$S/mock/shutdown.leftovers")" = "0" ] || return 1
+    grep -q 'Powering off' "$OUT"
+}
+
+# ---------------------------------------------------------------- 12
+t12() {
+    mk_sandbox t12
+    gi --all --yes --keep-admin-password --no-poweroff
+    [ "$RC" -eq 0 ] && [ "$(admin_hash)" = "$OLD_HASH" ] && [ ! -e "$S/mock/cp.pwlen" ] \
+        && grep -q '^admin_password_reset=no$' "$S/state/golden-image.manifest" || return 1
+    [ "$(xml sel -t -v 'count(//authorizedkeys)' "$S/conf/config.xml")" = "0" ] && [ ! -e "$S/root/.ssh/authorized_keys" ]
+}
+
+# ---------------------------------------------------------------- 13
+# A repeated run is idempotent: config.xml is not rewritten, the manifest is replaced.
+t13() {
+    mk_sandbox t13
+    gi --all --yes --keep-admin-password --no-poweroff
+    [ "$RC" -eq 0 ] || return 1
+    _cfg=$(md5sum < "$S/conf/config.xml" | awk '{print $1}')
+    _man=$(cat "$S/state/golden-image.manifest")
+    gi --all --yes --keep-admin-password --no-poweroff
+    [ "$RC" -eq 0 ] && grep -q 'already clean' "$OUT" && [ "$_cfg" = "$(md5sum < "$S/conf/config.xml" | awk '{print $1}')" ] || return 1
+    gi --check
+    [ "$RC" -eq 0 ] || return 1
+    # a second default run replaces the password again; the revision written by ChangePassTool is anonymized again
+    gi --all --yes --no-poweroff
+    [ "$RC" -eq 0 ] && grep -q '^admin_password_reset=yes$' "$S/state/golden-image.manifest" && [ -n "$_man" ] \
+        && [ "$(admin_hash)" != "$OLD_HASH" ] \
+        && [ "$(xml sel -t -v '/pfsense/revision/username' "$S/conf/config.xml")" = "pfcontext-golden-image" ]
+}
+
+# ---------------------------------------------------------------- 14
+# ChangePassTool fails: nothing else is touched and the old password stays.
+t14() {
+    mk_sandbox t14
+    _hash_cfg=$(md5sum < "$S/conf/config.xml" | awk '{print $1}')
+    MOCK_CP_MODE=fail
+    export MOCK_CP_MODE
+    gi --all --yes
+    [ "$RC" -eq 1 ] && grep -q 'ChangePassTool failed' "$OUT" && ! grep -q 'already replaced' "$OUT" || return 1
+    [ "$_hash_cfg" = "$(md5sum < "$S/conf/config.xml" | awk '{print $1}')" ] && [ -e "$S/state/firstboot" ] \
+        && [ -e "$S/root/.ssh/authorized_keys" ] && [ ! -e "$S/state/golden-image.manifest" ] && [ ! -e "$S/mock/shutdown.calls" ] || return 1
+    # locks are released: the same locks can be taken again
+    ( . "$MODULES/lock.sh"; pfctx_flock_acquire "$S/run/l1" 0 9 _t 0644 && pfctx_flock_acquire "$S/run/l2" 0 7 _u 0644 ) || return 1
+    [ -z "$(find "$S/tmp" -mindepth 1 -maxdepth 1 -name 'pfctx_gi.*' 2>/dev/null)" ]
+}
+
+# ---------------------------------------------------------------- 15
+# The config.xml commit fails after the password was replaced: the operator is told how to continue.
+t15() {
+    mk_sandbox t15
+    export PFCTX_CONFIG_LOCK="$S/no-such-dir/config.lock"
+    gi --all --yes
+    [ "$RC" -eq 1 ] && grep -q 'config.xml update failed' "$OUT" && grep -q 'already replaced' "$OUT" \
+        && grep -q -- '--all --keep-admin-password' "$OUT" || return 1
+    [ "$(xml sel -t -v 'count(//authorizedkeys)' "$S/conf/config.xml")" = "1" ] && [ -e "$S/state/firstboot" ] \
+        && [ ! -e "$S/state/golden-image.manifest" ] && [ ! -e "$S/mock/shutdown.calls" ] || return 1
+    # --no-poweroff is repeated in the hint when it was given
+    mk_sandbox t15b
+    export PFCTX_CONFIG_LOCK="$S/no-such-dir/config.lock"
+    gi --all --yes --no-poweroff
+    [ "$RC" -eq 1 ] && grep -q -- '--all --keep-admin-password --no-poweroff' "$OUT"
+}
+
+# ---------------------------------------------------------------- 16
+# Busy run lock, resize lock or package transaction: exit 75/1 and nothing is changed.
+t16() {
+    mk_sandbox t16
+    _before=$(tree_sum)
+    ( . "$MODULES/lock.sh"
+      pfctx_flock_acquire "$S/run/l1" 0 9 _hold 0644 || exit 1
+      : > "$S/mock/held"
+      sleep 4 ) &
+    _hp=$!
+    _w=0
+    while [ ! -e "$S/mock/held" ] && [ "$_w" -lt 100 ]; do _w=$((_w + 1)); sleep 0.1 2>/dev/null || sleep 1; done
+    gi --all --yes --keep-admin-password
+    _rc_run=$RC
+    kill "$_hp" 2>/dev/null; wait "$_hp" 2>/dev/null
+    [ "$_rc_run" -eq 75 ] && grep -q 'run lock' "$OUT" || return 1
+    mk_sandbox t16b
+    ( . "$MODULES/lock.sh"
+      pfctx_flock_acquire "$S/run/l2" 0 7 _hold 0644 || exit 1
+      : > "$S/mock/held"
+      sleep 4 ) &
+    _hp=$!
+    _w=0
+    while [ ! -e "$S/mock/held" ] && [ "$_w" -lt 100 ]; do _w=$((_w + 1)); sleep 0.1 2>/dev/null || sleep 1; done
+    gi --all --yes --keep-admin-password
+    _rc_rs=$RC
+    kill "$_hp" 2>/dev/null; wait "$_hp" 2>/dev/null
+    [ "$_rc_rs" -eq 75 ] && grep -q 'resize lock' "$OUT" && [ -e "$S/state/firstboot" ] && [ "$(admin_hash)" = "$OLD_HASH" ] || return 1
+    # the run lock taken first was released again
+    ( . "$MODULES/lock.sh"; pfctx_flock_acquire "$S/run/l1" 0 9 _t 0644 ) || return 1
+    # a live package transaction refuses too
+    mk_sandbox t16c
+    printf 'created_at=%s\n' "$(date +%s)" > "$S/run/busy"
+    gi --all --yes --keep-admin-password
+    [ "$RC" -eq 1 ] && grep -q 'package transaction' "$OUT" && [ ! -e "$S/mock/shutdown.calls" ] && [ -e "$S/state/firstboot" ] \
+        && [ "$_before" != "" ]
+}
+
+# ---------------------------------------------------------------- 17
+# Symlinks are never followed or removed.
+t17() {
+    mk_sandbox t17
+    rm -f "$S/root/.history" "$S/root/.ssh/authorized_keys"
+    echo target > "$S/target.txt"
+    ln -s "$S/target.txt" "$S/root/.history"
+    ln -s "$S/target.txt" "$S/root/.ssh/authorized_keys"
+    ln -s "$S/target.txt" "$S/ev/ev.9"
+    gi --all --yes --keep-admin-password --no-poweroff
+    [ "$RC" -eq 0 ] && [ -L "$S/root/.history" ] && [ -L "$S/root/.ssh/authorized_keys" ] && [ -L "$S/ev/ev.9" ] \
+        && [ "$(cat "$S/target.txt")" = "target" ] && grep -q 'skipped symlink' "$OUT"
+}
+
+# ---------------------------------------------------------------- 18
+# A failing pkg clean is only a warning; the log symlink is not truncated.
+t18() {
+    mk_sandbox t18
+    export MOCK_PKG_FAIL=1
+    gi --all --yes --keep-admin-password --no-poweroff
+    [ "$RC" -eq 0 ] && grep -q 'pkg clean -a -y failed' "$OUT" || return 1
+    mk_sandbox t18b
+    echo logtarget > "$S/logtarget"
+    rm -f "$S/log"
+    ln -s "$S/logtarget" "$S/log"
+    gi --all --yes --keep-admin-password --no-poweroff
+    [ "$RC" -eq 0 ] && [ "$(cat "$S/logtarget")" = "logtarget" ] && [ -L "$S/log" ] && grep -q 'skipped symlink' "$OUT"
+}
+
+# ---------------------------------------------------------------- 19
+# SIGTERM during the password step: exit 130, locks and the temporary directory are released.
+t19() {
+    mk_sandbox t19
+    MOCK_CP_MODE=slow
+    export MOCK_CP_MODE
+    sh "$GI" --all --yes > "$OUT" 2>&1 < /dev/null &
+    _gp=$!
+    _w=0
+    while [ ! -e "$S/mock/cp.started" ] && [ "$_w" -lt 100 ]; do _w=$((_w + 1)); sleep 0.1 2>/dev/null || sleep 1; done
+    [ -e "$S/mock/cp.started" ] || { kill "$_gp" 2>/dev/null; return 1; }
+    kill -TERM "$_gp"
+    RC=0
+    wait "$_gp" || RC=$?
+    [ "$RC" -eq 130 ] || return 1
+    [ -z "$(find "$S/tmp" -mindepth 1 -maxdepth 1 -name 'pfctx_gi.*' 2>/dev/null)" ] && [ ! -e "$S/mock/shutdown.calls" ] || return 1
+    ( . "$MODULES/lock.sh"; pfctx_flock_acquire "$S/run/l1" 0 9 _t 0644 && pfctx_flock_acquire "$S/run/l2" 0 7 _u 0644 )
+}
+
+# ---------------------------------------------------------------- 20
+# --verify-clone: refuses the template, accepts a clone whose certificate and keys were replaced.
+t20() {
+    mk_sandbox t20
+    printf 'ssh-ed25519 AAAA host\n' > "$S/ssh/ssh_host_ed25519_key.pub"
+    printf 'ed25519 %s\n' "$(sha256sum < "$S/ssh/ssh_host_ed25519_key.pub" | awk '{print $1}')" > "$S/state/sshkeys.installed"
+    gi --all --yes --no-poweroff
+    [ "$RC" -eq 0 ] && grep -q '^ssh_ed25519_sha256=' "$S/state/golden-image.manifest" && grep -q '^ssh_keys_count=1$' "$S/state/golden-image.manifest" || return 1
+    cp "$S/conf/config.xml" "$S/conf/template.xml"
+    # on the template itself the certificate and the keys are the same: refused
+    gi --verify-clone
+    [ "$RC" -eq 1 ] && grep -q 'same as in the template' "$OUT" || return 1
+    # the clone: records and hold gone, new certificate and key, firstboot present
+    rm -f "$S/state/webgui.cert.installed" "$S/state/sshkeys.installed" "$S/run/hold"
+    xml ed -L -u "/pfsense/cert/crt" -v "TkVXQ0VSVA==" "$S/conf/config.xml"
+    printf 'ssh-ed25519 CCCC newhost\n' > "$S/ssh/ssh_host_ed25519_key.pub"
+    : > "$S/state/firstboot"
+    _before=$(tree_sum)
+    gi --verify-clone
+    [ "$RC" -eq 0 ] && grep -q 'certificate differs from the template' "$OUT" && grep -q 'key ed25519 differs' "$OUT" \
+        && grep -q 'needs PASSWORD, PASSWORD_ROOT or SSH_PUBLIC_KEY' "$OUT" && [ "$_before" = "$(tree_sum)" ] || return 1
+    # failures: a failed event, a duplicated role, a missing manifest, the record still present
+    : > "$S/ev/failed.1.0"
+    gi --verify-clone; [ "$RC" -eq 1 ] && grep -q 'failed, retried or running event' "$OUT" || return 1
+    rm -f "$S/ev/failed.1.0"
+    : > "$S/ev/resize.failed.3.0"
+    gi --verify-clone; [ "$RC" -eq 1 ] && grep -q 'failed, retried or running event' "$OUT" || return 1
+    rm -f "$S/ev/resize.failed.3.0"
+    cp "$S/state/golden-image.manifest" "$S/manifest.keep"
+    grep -v '^cert_sha256=' "$S/manifest.keep" > "$S/state/golden-image.manifest"
+    gi --verify-clone; [ "$RC" -eq 1 ] && grep -q 'manifest has no certificate checksum' "$OUT" || return 1
+    cp "$S/manifest.keep" "$S/state/golden-image.manifest"
+    xml ed -L -s /pfsense/interfaces -t elem -n wan -v "" "$S/conf/config.xml"
+    gi --verify-clone; [ "$RC" -eq 1 ] && grep -q 'duplicated interface role: wan' "$OUT" || return 1
+    cp "$S/conf/template.xml" "$S/conf/config.xml"
+    xml ed -L -u "/pfsense/cert/crt" -v "TkVXQ0VSVA==" "$S/conf/config.xml"
+    : > "$S/state/webgui.cert.installed"
+    gi --verify-clone; [ "$RC" -eq 1 ] && grep -q 'replacement is not finished' "$OUT" || return 1
+    rm -f "$S/state/webgui.cert.installed" "$S/state/golden-image.manifest"
+    gi --verify-clone; [ "$RC" -eq 1 ] && grep -q 'manifest' "$OUT"
+}
+
+# ---------------------------------------------------------------- 21
+# The script never uses eval, the shared modules are not duplicated, and the syntax is portable.
+t21() {
+    ! grep -v '^[[:space:]]*#' "$GI" | grep -Eq '(^|[^A-Za-z_])eval[[:space:]]' || return 1
+    sh -n "$GI" || return 1
+    if command -v dash >/dev/null 2>&1; then dash -n "$GI" || return 1; fi
+    if command -v shellcheck >/dev/null 2>&1; then shellcheck -s sh "$GI" || return 1; fi
+    # the commit helper of sync-conf.sh does not run its synchronization body for this script name
+    grep -q 'iface-remap.sh|pfcontext-golden-image) return 0' "$MODULES/sync-conf.sh" || return 1
+    # the script is a regular executable file with a shebang
+    [ -x "$GI" ] && [ ! -L "$GI" ] && head -n 1 "$GI" | grep -q '^#!/bin/sh$'
+}
+
+run_case() {
+    num="$1"; title="$2"; fn="$3"
+    if ( "$fn" ) > "$TMPDIR_ROOT/case_$num.out" 2>&1; then
+        report_case "$num" "$title" "PASS" "ok"
+    else
+        report_case "$num" "$title" "FAIL" "assertion_failed"
+        [ -n "${PFCTX_DEBUG:-}" ] && sed 's/^/    | /' "$TMPDIR_ROOT/case_$num.out"
+    fi
+}
+
+run_case 1  "Без параметров и -h/--help: справка, код 0, ничего не меняется" t1
+run_case 2  "Неизвестные и конфликтующие параметры, модификаторы без --all: код 2" t2
+run_case 3  "--check на готовом шаблоне: код 0, только чтение, без секретов в выводе" t3
+run_case 4  "--check: нет маркера установки, запись сертификата или ключей SSH: отказ с подсказкой переустановки" t4
+run_case 5  "--check: сертификат не GUI default, изменённый ключ SSH, placeholder unknown, пустая запись без ключей" t5
+run_case 6  "--check и --all: секреты, лишние учётные записи, CA, SNMP только по XML-путям, без значений и без изменений" t6
+run_case 7  "Зависимости ChangePassTool нужны только при сбросе пароля; невалидный хэш важен при --keep-admin-password" t7
+run_case 8  "--all --dry-run: предупреждение о сбросе пароля, ничего не меняется, блокировки не берутся" t8
+run_case 9  "Подтверждение: без терминала нужен --yes; RESET для сброса пароля, YES для --keep-admin-password" t9
+run_case 10 "--all: пароль заменён, config.xml очищен точечно, одноразовые состояния и логи убраны, манифест 0600" t10
+run_case 11 "--all выключает ВМ один раз после освобождения блокировок и временных каталогов" t11
+run_case 12 "--all --keep-admin-password: пароль не меняется, ключи очищаются, admin_password_reset=no" t12
+run_case 13 "Повторный запуск идемпотентен: config.xml не переписывается, манифест обновляется" t13
+run_case 14 "Сбой ChangePassTool: ничего не изменено, блокировки и временный каталог освобождены" t14
+run_case 15 "Сбой коммита config.xml после сброса пароля: подсказка --all --keep-admin-password" t15
+run_case 16 "Занятые блокировки run/resize и транзакция pkg: код 75/1 без изменений" t16
+run_case 17 "Символические ссылки не удаляются и не разыменовываются" t17
+run_case 18 "Сбой pkg clean — предупреждение; ссылка вместо лога не усекается" t18
+run_case 19 "SIGTERM во время сброса пароля: код 130, блокировки и временный каталог освобождены" t19
+run_case 20 "--verify-clone: шаблон отклонён, клон принят; событие, дубль роли, запись и манифест" t20
+run_case 21 "Без eval, sh -n/dash -n/shellcheck, имя скрипта в защите sync-conf.sh" t21
+
+echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
+[ "$FAIL_COUNT" -eq 0 ]
