@@ -19,19 +19,19 @@ Contextualization runs at the next boot; to run it now: `/etc/context.d/ContextO
 
 ## Purpose
 
-`pfcontext` reads `context.sh` from the OpenNebula virtual CD-ROM (`iso9660/CONTEXT`) and safely reconciles network interfaces (MAC-mapped WAN/LAN/OPT), static IPv4/mask/gateway, DNS resolvers, hostname, `admin` password, SSH public keys, `pf(4)` policy, and root ZFS/UFS GPT disk expansion without modifying `/etc/rc.initial`.
+`pfcontext` reads `context.sh` from the OpenNebula virtual CD-ROM (the device `/dev/cd0`, label `CONTEXT`; the `devd` rule reacts to `iso9660/CONTEXT`, a context ISO on another device such as `/dev/cd1` is not read) and safely reconciles network interfaces (MAC-mapped WAN/LAN/OPT), static IPv4/mask/gateway, DNS resolvers, hostname, `admin` password, SSH public keys, `pf(4)` policy, and root ZFS/UFS GPT disk expansion without modifying `/etc/rc.initial`.
 
 ## Context variables (`context.sh`)
 
 ### Example
 
-OpenNebula VM template. With `NETWORK="YES"` OpenNebula generates `ETHx_MAC`, `ETHx_IP`, `ETHx_MASK` and the other per-NIC values; the interface roles are added by hand:
+OpenNebula VM template. With `NETWORK="YES"` OpenNebula generates the `ETHx_*` values of every NIC; pfcontext applies only `ETHx_MAC`, `ETHx_IP`, `ETHx_MASK`, `ETHx_GATEWAY` and `ETHx_DNS` of them (see **OpenNebula variables that are not supported**); the interface roles are added by hand:
 
 ```text
 CONTEXT = [
   NETWORK        = "YES",
-  ETHERNET0_TYPE = "wan",
-  ETHERNET1_TYPE = "lan",
+  WAN_IF         = "ETH0",
+  LAN_IF         = "ETH1",
   SET_HOSTNAME   = "fw01",
   SSH_PUBLIC_KEY = "$USER[SSH_PUBLIC_KEY]",
   PASSWORD       = "change-me" ]
@@ -50,8 +50,8 @@ CONTEXT = [
 | `ETHx_TYPE` / `ETHERNETx_TYPE` | Unrecognized value, e.g. `other`, `opt0`, `opt08` | Logs a warning and assigns an OPT role automatically. |
 | `ETHx_IP` / `ETHERNETx_IP` | Static IPv4 address, e.g. `192.0.2.10` | Set `IP` and `MASK` together to add a NIC assignment or move a role to another NIC. Strict format: four decimal octets without leading zeros; `0.0.0.0` and `255.255.255.255` are rejected. If only one of the two is set, or a value is invalid, the whole update is refused (`PERMANENT`, `invalid_interface_ip`/`invalid_interface_mask`) before any NIC is changed. If both are omitted, pfcontext keeps the existing configuration for the selected role, if present. **Changing `TYPE` alone can remove the old managed assignment without creating a new one.** |
 | `ETHx_MASK` / `ETHERNETx_MASK` | Dotted IPv4 netmask, e.g. `255.255.255.0` | Set together with `IP`. For a `/24` network, enter `255.255.255.0`. Only a contiguous mask from `/1` to `/32` is accepted; a prefix such as `/24` is not. |
-| `ETHx_GATEWAY` / `ETHERNETx_GATEWAY` | IPv4 address, e.g. `192.0.2.1` | Sets the default gateway for the WAN role only; on a NIC with another role it is ignored. Without a `wan` role the update is refused. In the early step (`--early`) the gateway must be inside the WAN subnet, otherwise nothing is written. See `WAN_GATEWAY` under **System** for the fallback. |
-| `ETHx_DNS` / `ETHERNETx_DNS` | Space-separated IPv4 or IPv6 addresses | **Replaces** the system DNS list (`//system/dnsserver`) with the servers from the context, regardless of whether the MAC matches a NIC; if the context has none, the list is not touched. The NIC of `WAN_IF` goes first, then `TYPE=wan`, then the other indexes. pfcontext removes duplicates and uses up to four servers by default (the limit cannot be changed from `context.sh`). Loopback, `0.0.0.0/8`, multicast, `::`, `::1`, `fe80::/10` and `ff00::/8` addresses and any invalid token refuse the update (`PERMANENT`, `invalid_dns_server`). |
+| `ETHx_GATEWAY` / `ETHERNETx_GATEWAY` | IPv4 address, e.g. `192.0.2.1` | Sets the default gateway for the WAN role only; on a NIC with another role it is ignored. If a gateway is wanted but there is not exactly one `wan` role, the update is refused. In the early step (`--early`) the gateway must be inside the WAN subnet, otherwise nothing is written. See `WAN_GATEWAY` under **System** for the fallback. |
+| `ETHx_DNS` / `ETHERNETx_DNS` | Space-separated IPv4 or IPv6 addresses | **Replaces** the system DNS list (`//system/dnsserver`) with the servers from the context, regardless of whether the MAC matches a NIC; if the context has none, the list is not touched. The NIC of `WAN_IF` goes first, or the `TYPE=wan` one when `WAN_IF` is unset or ignored; the other indexes follow in numeric order. pfcontext removes duplicates and uses up to four servers by default (the limit cannot be changed from `context.sh`). Loopback, `0.0.0.0/8`, multicast, `::`, `::1`, `fe80::/10` and `ff00::/8` addresses and any invalid token refuse the update (`PERMANENT`, `invalid_dns_server`). |
 
 **`WAN_IF` / `LAN_IF` (0.4.45)** choose the NIC of the `wan` and `lan` roles instead of `ETHx_TYPE`: `WAN_IF="ETH2"` gives `wan` to the NIC whose MAC is `ETH2_MAC` (or `ETHERNET2_MAC`). Values are exactly `ETH0`–`ETH50` in upper case, with no blanks, quotes or leading zeros (strict since 0.5.03). Both are optional and have **no default**: without them `TYPE` works as before. When set, they are checked before any change:
 
@@ -80,15 +80,15 @@ Before pfSense checks interfaces at boot, an early script updates device names i
 | --- | --- | --- |
 | `SET_HOSTNAME` | letters, digits, `-`, `.`; at most 253 characters | Sets the system hostname (in `config.xml` also in the early step). No leading or trailing `.` or `-`, no `..`, `.-` or `-.`, no blanks or quotes; the length of one label is not checked. An invalid value refuses the update (`PERMANENT`, `invalid_hostname`): `config.xml` is not synchronised. |
 | `WAN_GATEWAY` | IPv4 address | Used only when the WAN interface has no `GATEWAY`. A non-empty value must be a valid IPv4 address even when `ETHx_GATEWAY` is set: an invalid one refuses the whole update (`PERMANENT`, `invalid_wan_gateway`). |
-| `PASSWORD` | up to 72 bytes | `admin` password, applied in every normal run (boot, event or queue, manual), not in the early step; empty or unset: not changed, the same password: not written. More than 72 bytes refuses the run (`PERMANENT`, `password_too_long`). The password is written even if a network step failed earlier and is never rolled back. |
+| `PASSWORD` | up to 72 bytes | `admin` password (plain text only: `USERNAME`, `PASSWORD_BASE64` and `CRYPTED_PASSWORD*` are ignored), applied in every normal run (boot, event or queue, manual), not in the early step; empty or unset: not changed, the same password: not written. More than 72 bytes refuses the run (`PERMANENT`, `password_too_long`). The password is written even if a network step failed earlier and is never rolled back. |
 | `PASSWORD_ROOT` | up to 72 bytes | Sets the `admin` password too (not the `root` user) and overrides `PASSWORD` when it is non-empty; an empty value falls back to `PASSWORD`, a value that is too long is not replaced by `PASSWORD`. |
-| `SSH_PUBLIC_KEY` | one OpenSSH key per line | Keys are only **added** to `config.xml` and `authorized_keys`; nothing is removed. A key deleted in the WebGUI returns while it stays here. One invalid or conflicting line refuses the whole key update (`PERMANENT`, `ssh_key_invalid`/`ssh_key_conflict`), and `SSH_ENABLE` and the first-boot block are skipped; network and password changes made earlier in the same run stay. Blank lines and `#` comments are ignored. Applied in every normal run, not in the early step. A key does not enable SSH. |
+| `SSH_PUBLIC_KEY` | one OpenSSH key per line | Keys are only **added** to `config.xml` and `authorized_keys`; nothing is removed. A key deleted in the WebGUI returns while it stays here. One invalid or conflicting line refuses the whole key update (`PERMANENT`, `ssh_key_invalid`/`ssh_key_conflict`), and `SSH_ENABLE` and the first-boot block are skipped; network and password changes made earlier in the same run stay. Blank lines and `#` comments are ignored. Applied in every normal run, not in the early step. A key does not enable SSH. Unlike OpenNebula, removing a key from the context does not revoke it in pfSense, and `SSH_PUBLIC_KEY_EXCLUSIVE` and `USERNAME` are not used. |
 
 ### Firewall and services
 
 | Variable | Values | Default | Behaviour |
 | --- | --- | --- | --- |
-| `SSH_ENABLE` | `YES`/`1`, `NO`/`0` (case-insensitive) | not set | `YES` sets `system/ssh/enable` in `config.xml`, reloads `sshd` and the packet filter; `NO` removes the flag and asks the listener to stop (the code does not touch established sessions). It does **not** open port 22 on WAN: the pfSense firewall rules apply. Unset or empty: SSH is not touched. Whitespace and quotes are removed from the whole value before the comparison (only blanks or quotes count as empty); other values only log a warning. Applied in every normal run (boot, event or queue, manual), not in the early step. Skipped, `NO` too, when an earlier step of the same run set an error flag (password, XML or context error); an ignored `WAN_IF`/`LAN_IF` sets none. If `config.xml` and the running `sshd` already match, nothing is written or restarted (`UNCHANGED`). A failed apply is `TRANSIENT` (`sshd_apply_failed`), the queue retries it and earlier changes are not rolled back; `CHANGED` in the log means the pfSense script reported success, not a successful login. |
+| `SSH_ENABLE` | `YES`/`1`, `NO`/`0` (case-insensitive) | not set | `YES` sets `system/ssh/enable` in `config.xml`, reloads `sshd` and the packet filter; `NO` removes the flag and asks the listener to stop (the code does not touch established sessions). It does not edit any firewall rule and does not open port 22 on WAN by itself: the pfSense rules apply (a reload of the filter can refresh the automatic rules of pfSense). Unset or empty: SSH is not touched. Whitespace and quotes are removed from the whole value before the comparison (only blanks or quotes count as empty); other values only log a warning. Applied in every normal run (boot, event or queue, manual), not in the early step. Skipped, `NO` too, when an earlier step of the same run set an error flag (password, XML or context error); an ignored `WAN_IF`/`LAN_IF` sets none. If `config.xml` and the running `sshd` already match, nothing is written or restarted (`UNCHANGED`). A failed apply is `TRANSIENT` (`sshd_apply_failed`), the queue retries it and earlier changes are not rolled back; `CHANGED` in the log means the pfSense script reported success, not a successful login. |
 | `PFCTL` | `YES`/`1`, `NO`/`0` (case-insensitive) | not set | `NO` **disables** `pf` and keeps it disabled; `YES` enables it. **Unset or empty: `pf` is not touched** (since 0.4.29; earlier versions disabled it). Other values change nothing (blanks and quotes are not removed: `"NO "` is not `NO`). An earlier `NO` stays in effect until `YES` or a reboot. Applied in every normal run, not in the early step; skipped after an earlier error of the same run. This switch is the pf kernel state; `BLOCK_*` below are WAN flags in `config.xml`. |
 | `BLOCK_PRIVATE_NETWORKS` | `YES`, `NO` (exactly, upper case) | `YES` | `YES` blocks private networks on WAN (an empty value is `YES` too). Any other value refuses the update (`PERMANENT`, `invalid_block_private_networks`). Also written in the early step. Without a `wan` role: warning, skipped. |
 | `BLOCK_BOGON_NETWORKS` | `YES`, `NO` (exactly, upper case) | `YES` | `YES` blocks bogon networks on WAN (an empty value is `YES` too). Any other value refuses the update (`PERMANENT`, `invalid_block_bogon_networks`). Also written in the early step. Without a `wan` role: warning, skipped. |
@@ -100,7 +100,27 @@ Before pfSense checks interfaces at boot, an early script updates device names i
 
 **LAN DHCP:** on a fresh installation pfcontext once removes the installer defaults: the DHCP server with pool `192.168.1.100`–`192.168.1.199`, and the DHCPv6 server with pool `::1000`–`::2000` together with its router advertisements. Other settings are kept. After that DHCP is yours to configure.
 
-Disk: the root GPT ZFS/UFS partition is expanded automatically; no variables are required. Each run checks the actual disk; for ZFS it also runs `zpool online -e`, which is safe to repeat. Unfinished or failed work is retried by the queue service.
+Disk: the root GPT ZFS/UFS partition is expanded automatically; no variables are required and none is read (`GROW_ROOTFS="NO"` and `GROW_FS` do not switch it off). Each run checks the actual disk; for ZFS it also runs `zpool online -e`, which is safe to repeat. Unfinished or failed work is retried by the queue service.
+
+### OpenNebula variables that are not supported
+
+`pfcontext` reads only the variables of the tables above. Every other name in `context.sh` is **ignored without a warning or an error** (the run still ends with code 0), even when OpenNebula generates it from the template or the Sunstone wizard offers it. A name that is exported by `context.sh` stays in the environment of the child processes of that run.
+
+| Group | Ignored variables | What to use instead |
+| --- | --- | --- |
+| IPv4 method | `ETHx_METHOD` (`dhcp`, `skip`, `static`) | `ETHx_IP` and `ETHx_MASK` only. `dhcp` is not started; with a valid `IP` and `MASK` a static address is applied even if `ETHx_METHOD` says `skip`. |
+| IPv6 on a NIC | `ETHx_IP6`, `ETHx_IPV6`, `ETHx_IP6_PREFIX_LENGTH`, `ETHx_IP6_ULA`, `ETHx_IP6_METHOD`, `ETHx_IP6_METRIC`, `ETHx_GATEWAY6`, `ETHx_IP6_GATEWAY` | Nothing: IPv6 addresses, gateways, SLAAC and DHCPv6 are not applied. IPv6 is supported only in the `ETHx_DNS` list. |
+| Other NIC settings | `ETHx_NETWORK`, `ETHx_MTU`, `ETHx_METRIC`, `ETHx_ROUTES`, `ETHx_SEARCH_DOMAIN`, `ETHx_VLAN_ID`, `ETHx_EXTERNAL`, `ETHx_ALIASy_*`, `ETHx_VROUTER_*`, `VROUTER_*` | Nothing. The mask is not derived from `ETHx_NETWORK`; no MTU, metric, route, search domain, VLAN, alias or virtual router is created. |
+| DNS and host name | `DNS` (global), `SEARCH_DOMAIN`, `HOSTNAME`, `DNS_HOSTNAME` | `ETHx_DNS` and `SET_HOSTNAME` only. |
+| Users and passwords | `USERNAME`, `PASSWORD_BASE64`, `CRYPTED_PASSWORD`, `CRYPTED_PASSWORD_BASE64` | Plain `PASSWORD` (or `PASSWORD_ROOT`) for the existing `admin` user. A clone prepared with `pfcontext-golden-image --all` has a random password, so an encoded password in the context leaves only `SSH_PUBLIC_KEY` or the console. |
+| SSH | `SSH_PUBLIC_KEY_EXCLUSIVE`, `ENABLE_SSH`, `SECURETTY` | `SSH_ENABLE`. Keys are only added; a key removed from the context stays in pfSense. |
+| Scripts and files | `START_SCRIPT`, `START_SCRIPT_BASE64`, `INIT_SCRIPTS`, `USER_DATA`, `USERDATA`, `USER_DATA_ENCODING`, `FILES`, `FILES_DS` | Nothing. Files and scripts of the ISO are not copied or run. `context.sh` itself is run as a shell script (see the trust note below). |
+| OneGate | `TOKEN`, `ONEGATE_ENDPOINT`, `REPORT_READY`, `READY_SCRIPT`, `READY_SCRIPT_PATH`, `VMID` | Nothing. `token.txt` is not read and no ready signal is sent; `FIRST_BOOT` is a local marker only. |
+| Guest options | `GROW_ROOTFS`, `GROW_FS`, `TIMEZONE`, `NETCFG_TYPE`, `NETCFG_NETPLAN_RENDERER`, `IGNORE_SWAP`, `RECREATE_RUN`, `EJECT_CDROM`, `WINADMIN`, `DISKx_*`, `PCIx_*`, `TARGET`, `DEV_PREFIX` | Nothing. In particular `GROW_ROOTFS="NO"` does **not** stop the disk expansion (see **Disk** below). The ISO must be on `/dev/cd0`. |
+
+`NETWORK` is a setting of the OpenNebula template (it makes OpenNebula generate the `ETHx_*` values); the guest never reads it, and `NETWORK="NO"` does not switch pfcontext off.
+
+**Trust:** `context.sh` is run (`.`) as root in the shell of `ContextOnly` with `set -a`, and the status of that command is not checked. A fixed list of the variables of pfcontext itself is saved before and restored after, so the context cannot override them by accident; this is not a sandbox, and functions, traps or other variables of the file are not isolated. Use only the ISO that OpenNebula generated and do not put unused secrets into the context. If a regular file `/mnt/context/context.sh` already exists, a normal run reads it even when the mount of the CD-ROM failed (by the code; not observed on a stand).
 
 ## Build & Test
 
