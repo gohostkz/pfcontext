@@ -55,7 +55,7 @@ Short history of pfcontext. Versions 0.4.02–0.4.26 were experimental developme
 - New context variable `SSH_ENABLE` (`YES`/`NO`) turns Secure Shell on or off; unset leaves it unchanged.
 - A fresh installation once removes the installer default LAN DHCP server (pool `192.168.1.100`–`192.168.1.199`); upgrades and user-defined pools are not touched.
 - The package now contains 20 files.
-- On pfSense CE 2.9.2: DHCP cleanup and `SSH_ENABLE=YES` with SSH already on passed; switching SSH is not tested.
+- On pfSense CE 2.9.2: DHCP cleanup and `SSH_ENABLE=YES` with SSH already on passed; switching SSH was not tested in this version (checked later: enabling with 0.4.39, `NO` then `YES` with 0.4.40, by the log).
 - pfSense CE 2.8.x is no longer supported; its package was removed from `packages/`.
 
 ## [0.4.37] - 2026-11-30
