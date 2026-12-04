@@ -30,7 +30,8 @@
 - An existing role such as `opt08` no longer breaks OPT numbering; the early error log shows the real version (0.4.33).
 
 ## Verification
-- Automated tests on 0.5.03: 530 passed, 0 failed, 0 skipped. The strict `WAN_IF`/`LAN_IF` format with an ignored wrong variable and the role conflicts are verified only by automated tests, not on pfSense.
+- Automated tests on 0.5.03: 530 passed, 0 failed, 0 skipped. The role conflicts are verified only by automated tests.
+- On pfSense CE 2.9.2 with 0.5.03 (one clone, snapshot and console): with valid `WAN_IF`/`LAN_IF` nothing changed; a swap of the roles by `ETHx_MAC` after the NIC order changed worked (early step `xml=SAVED`, boot run exit 0, default route through the new WAN NIC, `iface-remap.sh` left `config.xml` unchanged with a warning); `WAN_IF='eth2'` with a valid `LAN_IF` was ignored (`ignored (invalid_wan_if)` in the early step and in the boot run), the roles and addresses stayed, exit 0. Not checked on pfSense: the role conflicts (`ignored_<role>_if_conflict`, `role_nic_conflict`) need a third NIC, a missing `ETHx_MAC`, a wrong `LAN_IF`.
 - pfSense CE 2.9.2 with 0.5.02 (one template, two clones, snapshot and console): the template was prepared with `pfcontext-golden-image --all`; a clone with `WAN_IF=ETH2`/`LAN_IF=ETH1` got its roles by `ETHx_MAC` although the image had them swapped, the early step wrote `config.xml`, the boot run found the network unchanged, the console showed the context addresses without Enter, the default route went through the WAN NIC and no `dhclient` ran. `WAN_IF=ETH0` without `ETH0_MAC` was refused safely. Not checked: a clone without the CD-ROM, a second reboot, a DHCP segment, a legacy image with addresses.
 - Automated tests on 0.5.01: 517 passed, 0 failed, 0 skipped. `pfcontext-golden-image` is verified only by automated tests, not on pfSense.
 - Automated tests on 0.4.45: 495 passed, 0 failed, 0 skipped. The matching by permanent MAC is not verified on pfSense.
