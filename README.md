@@ -8,14 +8,14 @@ On pfSense CE 2.9.x, as `root`:
 
 ```sh
 pkg install -y xmlstarlet
-pkg add https://raw.githubusercontent.com/gohostkz/pfcontext/builds/packages/pfcontext-0.5.01-freebsd16.pkg
+pkg add https://raw.githubusercontent.com/gohostkz/pfcontext/builds/packages/pfcontext-0.5.03-freebsd16.pkg
 ```
 
 Contextualization runs at the next boot; to run it now: `/etc/context.d/ContextOnly`.
 
 [Packages](packages/) · [Checksums](packages/SHA256SUMS) · [What changed](RELEASE_NOTES.md) · [History](pfSense/CHANGELOG.md) · [Upgrade, removal, rollback](pfSense/INSTALL.md) · [Roadmap](pfSense/ROADMAP.md)
 
-> Status: 0.5.03 is a pre-release; the early network context and `pfcontext-golden-image` (0.5.01–0.5.02) passed a native check on CE 2.9.2 with 0.5.02 (one template, two clones), `WAN_IF`/`LAN_IF` and matching by the permanent MAC (0.4.45), the SSH host key replacement (0.4.41) and the reworked disk expansion (0.4.42–0.4.44) are not verified on pfSense. On pfSense CE 2.9.2: interface changes and reboots were checked with 0.4.33–0.4.37, the DHCP/DHCPv6 cleanup of a fresh installation and enabling SSH with 0.4.39. The certificate replacement of 0.4.40 passed after a fresh installation, power-off and start. Switching SSH off and on with `SSH_ENABLE` passed with 0.4.40 (checked in the log). On a clone with new MAC addresses (0.4.40) the context was not applied to the inherited interfaces.
+> Status: 0.5.03 is a pre-release; the early network context and `pfcontext-golden-image` (0.5.01–0.5.02) passed a native check on CE 2.9.2 with 0.5.02 (one template, two clones), the roles from `WAN_IF`/`LAN_IF` matched by `ETHx_MAC` (checked with 0.5.02), while the strict format of 0.5.03, matching by the permanent address `hwaddr` of an applied `spoofmac` (0.4.45), the SSH host key replacement (0.4.41) and the reworked disk expansion (0.4.42–0.4.44) are not verified on pfSense. On pfSense CE 2.9.2: interface changes and reboots were checked with 0.4.33–0.4.37, the DHCP/DHCPv6 cleanup of a fresh installation and enabling SSH with 0.4.39. The certificate replacement of 0.4.40 passed after a fresh installation, power-off and start. Switching SSH off and on with `SSH_ENABLE` passed with 0.4.40 (checked in the log). On a clone with new MAC addresses (0.4.40) the context was not applied to the inherited interfaces.
 
 ## Purpose
 
@@ -43,15 +43,15 @@ CONTEXT = [
 
 | Variable | Values | Description |
 | --- | --- | --- |
-| `ETHx_MAC` / `ETHERNETx_MAC` | MAC address, e.g. `02:00:00:00:00:01` | Identifies the physical NIC. A MAC match is required for role and IP configuration. Virtual interfaces, such as VLANs and bridges, are skipped during matching, and their existing assignments are left unchanged even if they use the same MAC. A `config.xml` with a duplicated interface role rejects the update. |
+| `ETHx_MAC` / `ETHERNETx_MAC` | MAC address, e.g. `02:00:00:00:00:01` | Identifies the physical NIC. A MAC match is required for role and IP configuration. Virtual interfaces, such as VLANs and bridges, are skipped during matching, and their existing assignments are left unchanged even if they use the same MAC. A `config.xml` with a duplicated interface role rejects the update. Without `WAN_IF`/`LAN_IF`, a MAC given twice logs a warning and the NIC with the lower index wins; an empty or malformed MAC does not match any NIC. |
 | `ETHx_TYPE` / `ETHERNETx_TYPE` | `wan`, `lan` | The first matching NIC to request a free role in `ifconfig -l` order gets it. If the role is already taken, pfcontext assigns an OPT role automatically. Existing WAN or LAN assignments outside the context keep their roles. |
 | `ETHx_TYPE` / `ETHERNETx_TYPE` | `opt1`, `opt2`, … | Values `opt1`–`opt9999`. A requested role is reserved: NICs without a request do not take it. If it is already taken (another NIC asked first, or an assignment outside the context uses it), pfcontext assigns an OPT role automatically. |
 | `ETHx_TYPE` / `ETHERNETx_TYPE` | Empty or omitted | Keeps the NIC’s existing WAN or LAN role if no matched NIC explicitly requests it. In all other cases, pfcontext assigns an OPT role automatically (see below). |
 | `ETHx_TYPE` / `ETHERNETx_TYPE` | Unrecognized value, e.g. `other`, `opt0`, `opt08` | Logs a warning and assigns an OPT role automatically. |
-| `ETHx_IP` / `ETHERNETx_IP` | Static IPv4 address, e.g. `192.0.2.10` | Set `IP` and `MASK` together to add a NIC assignment or move a role to another NIC. If both are omitted, pfcontext keeps the existing configuration for the selected role, if present. **Changing `TYPE` alone can remove the old managed assignment without creating a new one.** |
-| `ETHx_MASK` / `ETHERNETx_MASK` | Dotted IPv4 netmask, e.g. `255.255.255.0` | Set together with `IP`. For a `/24` network, enter `255.255.255.0`. |
-| `ETHx_GATEWAY` / `ETHERNETx_GATEWAY` | IPv4 address, e.g. `192.0.2.1` | Sets the default gateway for WAN. See `WAN_GATEWAY` under **System** for the fallback. |
-| `ETHx_DNS` / `ETHERNETx_DNS` | Space-separated IPv4 or IPv6 addresses | Adds servers to the system DNS list regardless of whether the MAC matches a NIC. Entries with `TYPE=wan` go first. pfcontext removes duplicates and uses up to four servers by default. An invalid address rejects the update. |
+| `ETHx_IP` / `ETHERNETx_IP` | Static IPv4 address, e.g. `192.0.2.10` | Set `IP` and `MASK` together to add a NIC assignment or move a role to another NIC. Strict format: four decimal octets without leading zeros; `0.0.0.0` and `255.255.255.255` are rejected. If only one of the two is set, or a value is invalid, the whole update is refused (`PERMANENT`, `invalid_interface_ip`/`invalid_interface_mask`) before any NIC is changed. If both are omitted, pfcontext keeps the existing configuration for the selected role, if present. **Changing `TYPE` alone can remove the old managed assignment without creating a new one.** |
+| `ETHx_MASK` / `ETHERNETx_MASK` | Dotted IPv4 netmask, e.g. `255.255.255.0` | Set together with `IP`. For a `/24` network, enter `255.255.255.0`. Only a contiguous mask from `/1` to `/32` is accepted; a prefix such as `/24` is not. |
+| `ETHx_GATEWAY` / `ETHERNETx_GATEWAY` | IPv4 address, e.g. `192.0.2.1` | Sets the default gateway for the WAN role only; on a NIC with another role it is ignored. Without a `wan` role the update is refused. In the early step (`--early`) the gateway must be inside the WAN subnet, otherwise nothing is written. See `WAN_GATEWAY` under **System** for the fallback. |
+| `ETHx_DNS` / `ETHERNETx_DNS` | Space-separated IPv4 or IPv6 addresses | **Replaces** the system DNS list (`//system/dnsserver`) with the servers from the context, regardless of whether the MAC matches a NIC; if the context has none, the list is not touched. The NIC of `WAN_IF` goes first, then `TYPE=wan`, then the other indexes. pfcontext removes duplicates and uses up to four servers by default (the limit cannot be changed from `context.sh`). Loopback, `0.0.0.0/8`, multicast, `::`, `::1`, `fe80::/10` and `ff00::/8` addresses and any invalid token refuse the update (`PERMANENT`, `invalid_dns_server`). |
 
 **`WAN_IF` / `LAN_IF` (0.4.45)** choose the NIC of the `wan` and `lan` roles instead of `ETHx_TYPE`: `WAN_IF="ETH2"` gives `wan` to the NIC whose MAC is `ETH2_MAC` (or `ETHERNET2_MAC`). Values are exactly `ETH0`–`ETH50` in upper case, with no blanks, quotes or leading zeros (strict since 0.5.03). Both are optional and have **no default**: without them `TYPE` works as before. When set, they are checked before any change:
 
@@ -78,23 +78,23 @@ Before pfSense checks interfaces at boot, an early script updates device names i
 
 | Variable | Values | Behaviour |
 | --- | --- | --- |
-| `SET_HOSTNAME` | letters, digits, `-`, `.` | Sets the system hostname. |
-| `WAN_GATEWAY` | IPv4 address | Used only when the WAN interface has no `GATEWAY`. |
-| `PASSWORD` | up to 72 bytes | `admin` password. |
-| `PASSWORD_ROOT` | up to 72 bytes | Same as `PASSWORD` and overrides it. |
-| `SSH_PUBLIC_KEY` | one OpenSSH key per line | Keys are only **added** to `config.xml` and `authorized_keys`; nothing is removed. A key deleted in the WebGUI returns while it stays here. One invalid or conflicting line refuses the whole update. |
+| `SET_HOSTNAME` | letters, digits, `-`, `.`; at most 253 characters | Sets the system hostname (in `config.xml` also in the early step). No leading or trailing `.` or `-`, no `..`, `.-` or `-.`, no blanks or quotes; the length of one label is not checked. An invalid value refuses the update (`PERMANENT`, `invalid_hostname`): `config.xml` is not synchronised. |
+| `WAN_GATEWAY` | IPv4 address | Used only when the WAN interface has no `GATEWAY`. A non-empty value must be a valid IPv4 address even when `ETHx_GATEWAY` is set: an invalid one refuses the whole update (`PERMANENT`, `invalid_wan_gateway`). |
+| `PASSWORD` | up to 72 bytes | `admin` password, applied by the boot service only (not in the early step); empty or unset: not changed, the same password: not written. More than 72 bytes refuses the run (`PERMANENT`, `password_too_long`). The password is written even if a network step failed earlier and is never rolled back. |
+| `PASSWORD_ROOT` | up to 72 bytes | Sets the `admin` password too (not the `root` user) and overrides `PASSWORD` when it is non-empty; an empty value falls back to `PASSWORD`, a value that is too long is not replaced by `PASSWORD`. |
+| `SSH_PUBLIC_KEY` | one OpenSSH key per line | Keys are only **added** to `config.xml` and `authorized_keys`; nothing is removed. A key deleted in the WebGUI returns while it stays here. One invalid or conflicting line refuses the whole key update (`PERMANENT`, `ssh_key_invalid`/`ssh_key_conflict`), and `SSH_ENABLE` and the first-boot block are skipped; network and password changes made earlier in the same run stay. Blank lines and `#` comments are ignored. Applied by the boot service only. A key does not enable SSH. |
 
 ### Firewall and services
 
 | Variable | Values | Default | Behaviour |
 | --- | --- | --- | --- |
-| `SSH_ENABLE` | `YES`/`1`, `NO`/`0` (case-insensitive) | not set | `YES` enables Secure Shell, `NO` disables it (established sessions stay open). Unset or empty: SSH is not touched. Other values only log a warning. |
-| `PFCTL` | `YES`/`1`, `NO`/`0` (case-insensitive) | not set | `NO` **disables** `pf` and keeps it disabled; `YES` enables it. **Unset or empty: `pf` is not touched** (since 0.4.29; earlier versions disabled it). Other values change nothing. An earlier `NO` stays in effect until `YES` or a reboot. |
-| `BLOCK_PRIVATE_NETWORKS` | `YES`, `NO` | `YES` | `YES` blocks private networks on WAN. |
-| `BLOCK_BOGON_NETWORKS` | `YES`, `NO` | `YES` | `YES` blocks bogon networks on WAN. |
-| `RC_RELOAD_IFACE` | `YES`, `NO` | `NO` | `YES` forces an interface restart (done automatically when interfaces change). |
-| `RC_RELOAD_ALL` | `YES`, `NO` | `NO` | `YES` forces a full service reload. |
-| `FIRST_BOOT` | `YES`, `NO` | `NO` | Reserved: forces the first-boot block, which currently performs no extra actions. |
+| `SSH_ENABLE` | `YES`/`1`, `NO`/`0` (case-insensitive) | not set | `YES` enables Secure Shell, `NO` disables it (established sessions stay open). Unset or empty: SSH is not touched. Other values only log a warning. Blanks and quotes around the value are removed. Applied by the boot service only, and skipped after an earlier error of the same run. |
+| `PFCTL` | `YES`/`1`, `NO`/`0` (case-insensitive) | not set | `NO` **disables** `pf` and keeps it disabled; `YES` enables it. **Unset or empty: `pf` is not touched** (since 0.4.29; earlier versions disabled it). Other values change nothing (blanks and quotes are not removed: `"NO "` is not `NO`). An earlier `NO` stays in effect until `YES` or a reboot. Boot service only, skipped after an earlier error of the same run. This switch is the pf kernel state; `BLOCK_*` below are WAN flags in `config.xml`. |
+| `BLOCK_PRIVATE_NETWORKS` | `YES`, `NO` (exactly, upper case) | `YES` | `YES` blocks private networks on WAN (an empty value is `YES` too). Any other value refuses the update (`PERMANENT`, `invalid_block_private_networks`). Also written in the early step. Without a `wan` role: warning, skipped. |
+| `BLOCK_BOGON_NETWORKS` | `YES`, `NO` (exactly, upper case) | `YES` | `YES` blocks bogon networks on WAN (an empty value is `YES` too). Any other value refuses the update (`PERMANENT`, `invalid_block_bogon_networks`). Also written in the early step. Without a `wan` role: warning, skipped. |
+| `RC_RELOAD_IFACE` | `YES`, `NO` | `NO` | Only the exact `YES` forces `restartallwan`; any other value is `NO` without a warning, and `NO` does not stop the automatic restart when interfaces change. Boot service only. |
+| `RC_RELOAD_ALL` | `YES`, `NO` | `NO` | Only the exact `YES` runs `rc.reload_all` and then `restartallwan`; it replaces `RC_RELOAD_IFACE`. Boot service only. |
+| `FIRST_BOOT` | `YES`, `NO` | `NO` | Reserved: forces the first-boot block, which currently performs no extra actions. Only the exact `YES` counts; the first-boot marker is written on the first normal run whatever the value. |
 
 **Web GUI certificate and SSH host keys:** pfcontext remembers both when it is installed and replaces them once after the next boot, so VMs deployed from one image do not share private keys. Prepare the template with `pfcontext-golden-image --all` after installing the package (it checks that the template was not rebooted, replaces the `admin` password with an unstored random one unless `--keep-admin-password` is given, and powers off), without a reboot in between. A certificate that is not the pfSense `GUI default` one and host keys changed after the installation are kept; SSH clients will report the new host key. Steps: [golden image](pfSense/INSTALL.md#golden-image-vm-template), [keeping them on one VM](pfSense/INSTALL.md#keep-the-current-certificate-and-ssh-host-keys-one-time).
 
