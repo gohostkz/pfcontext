@@ -957,16 +957,16 @@ _ctx_eth_indices() {
         -e 's/^ETHERNET\([0-9][0-9]*\)_[A-Za-z0-9_]*=.*/\1/p' | sort -nu
 }
 
-# Parse a WAN_IF / LAN_IF value: only ETH0..ETH50 in upper case (quotes and blanks are dropped).
-# Args: $1 - raw value. Output: the numeric index. Returns: 0 if valid, 1 otherwise.
+# Parse a WAN_IF / LAN_IF value: strictly ETH0..ETH50 in upper case, nothing else (no blanks,
+# quotes, signs or leading zeros). Args: $1 - raw value. Output: the numeric index.
+# Returns: 0 if valid, 1 otherwise.
 _ctx_ifvar_index() {
-    _civx_v=$(printf '%s' "$1" | tr -d "\"'[:space:]")
+    _civx_v="$1"
     case "$_civx_v" in
-        ETH[0-9]|ETH[1-9][0-9]) ;;
+        ETH[0123456789]|ETH[1234][0123456789]|ETH50) ;;
         *) return 1 ;;
     esac
     _civx_n="${_civx_v#ETH}"
-    [ "$_civx_n" -le 50 ] || return 1
     printf '%s' "$_civx_n"
 }
 
@@ -1031,6 +1031,17 @@ _ctx_eth_mac_of() {
     printf '%s' "$_cem_v"
 }
 
+# A wrong WAN_IF / LAN_IF is ignored, the other (correct) one is still applied; the role then
+# follows ETHx_TYPE / config.xml as if the variable were unset. Args: $1 - reason, $2 - message.
+# Returns: 0. Side effects: logs an ERROR line (RC 0: the run itself goes on).
+_ctx_if_ignore() {
+    case "$1" in
+        *wan_if*) _ctx_ignored_roles="${_ctx_ignored_roles:-}${_ctx_ignored_roles:+ }wan" ;;
+        *lan_if*) _ctx_ignored_roles="${_ctx_ignored_roles:-}${_ctx_ignored_roles:+ }lan" ;;
+    esac
+    pfctx_log "ERROR" "ContextOnly" "SKIPPED" 0 "$2; ignored ($1), the other role variable is applied"
+}
+
 # Fail a WAN_IF / LAN_IF check before any change.
 # Args: $1 - PERMANENT|TRANSIENT, $2 - reason, $3 - message. Returns: 0.
 _ctx_if_fail() {
@@ -1063,6 +1074,7 @@ _ctx_indices=$(_ctx_eth_indices)
 
 # WAN_IF / LAN_IF: explicit role -> NIC assignment (ETH0..ETH50, resolved through ETHx_MAC).
 # An unset variable keeps the TYPE-based assignment; a set one is validated here, before any change.
+_ctx_ignored_roles=""
 _ctx_wan_if_idx=""
 _ctx_lan_if_idx=""
 _ctx_wan_if_mac=""
@@ -1077,27 +1089,32 @@ if [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ];
             [ "${LAN_IF+set}" = set ] || continue
             _civ_val="${LAN_IF:-}"; _civ_name="LAN_IF"
         fi
+        # A wrong variable is ignored (the role then follows ETHx_TYPE / config.xml as if it were
+        # unset) and the other, correct one is still applied.
         if ! _civ_idx=$(_ctx_ifvar_index "$_civ_val"); then
-            _ctx_if_fail "PERMANENT" "invalid_${_civ_role}_if" "Invalid $_civ_name '$_civ_val': expected ETH0..ETH50 in upper case; refusing to modify network assignments"
-            break
+            _ctx_if_ignore "invalid_${_civ_role}_if" "Invalid $_civ_name '$_civ_val': expected exactly ETH0..ETH50 in upper case"
+            continue
         fi
         _civ_mac=$(_ctx_eth_mac_of "$_civ_idx" | tr -d "\"'[:space:]" | tr '[:upper:]' '[:lower:]')
         if [ -z "$_civ_mac" ]; then
-            _ctx_if_fail "PERMANENT" "missing_${_civ_role}_if_mac" "$_civ_name=ETH${_civ_idx} but ETH${_civ_idx}_MAC is not set; refusing to modify network assignments"
-            break
+            _ctx_if_ignore "missing_${_civ_role}_if_mac" "$_civ_name=ETH${_civ_idx} but ETH${_civ_idx}_MAC is not set"
+            continue
         fi
         if ! printf '%s' "$_civ_mac" | grep -Eq '^([0-9a-f]{2}:){5}[0-9a-f]{2}$'; then
-            _ctx_if_fail "PERMANENT" "invalid_${_civ_role}_if_mac" "$_civ_name=ETH${_civ_idx} but ETH${_civ_idx}_MAC '$_civ_mac' is not a MAC address; refusing to modify network assignments"
-            break
+            _ctx_if_ignore "invalid_${_civ_role}_if_mac" "$_civ_name=ETH${_civ_idx} but ETH${_civ_idx}_MAC '$_civ_mac' is not a MAC address"
+            continue
         fi
+        _civ_dup=0
         for _civ_o in $_ctx_indices; do
             [ "$_civ_o" = "$_civ_idx" ] && continue
             _civ_omac=$(get_ctx_var "$_civ_o" "MAC" | tr -d "\"'[:space:]" | tr '[:upper:]' '[:lower:]')
             if [ "$_civ_omac" = "$_civ_mac" ]; then
-                _ctx_if_fail "PERMANENT" "duplicate_${_civ_role}_if_mac" "MAC $_civ_mac of $_civ_name=ETH${_civ_idx} is also declared for ETH${_civ_o}; refusing to modify network assignments"
-                break 2
+                _ctx_if_ignore "duplicate_${_civ_role}_if_mac" "MAC $_civ_mac of $_civ_name=ETH${_civ_idx} is also declared for ETH${_civ_o}"
+                _civ_dup=1
+                break
             fi
         done
+        [ "$_civ_dup" -eq 0 ] || continue
         if [ "$_civ_role" = wan ]; then
             _ctx_wan_if_idx="$_civ_idx"; _ctx_wan_if_mac="$_civ_mac"
         else
@@ -1575,6 +1592,35 @@ EOF
         done <<EOF
 $_matched_pairs
 EOF
+        fi
+
+        # An ignored WAN_IF / LAN_IF promises that its role stays as it is. If the valid variable took
+        # over the NIC of that role and the role has no NIC left, the pair is a conflict: refuse it whole,
+        # before any live step, and keep both roles.
+        if [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ] && [ -n "${_ctx_ignored_roles:-}" ]; then
+            for _ig_role in $_ctx_ignored_roles; do
+                case " $_managed_xml_roles " in *" $_ig_role "*) ;; *) continue ;; esac
+                case " $_plan_roles $_preserve_managed_roles " in *" $_ig_role "*) continue ;; esac
+                _ctx_if_fail "PERMANENT" "ignored_${_ig_role}_if_conflict" "The ${_ig_role} variable is ignored and the ${_ig_role} role would lose its NIC (the valid WAN_IF/LAN_IF took it or it is gone) and be removed from config.xml; refusing to modify network assignments"
+                break
+            done
+        fi
+
+        # Final bindings: no NIC may end up with two roles (a role kept as it is stays on the NIC that
+        # config.xml gives it, a planned role goes to the NIC of its plan line). Refuse before any live step.
+        if [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ] && [ -f "$_plan_file" ]; then
+            _fb_all=$(awk -F'|' '{print $1 "|" $2}' "$_plan_file")
+            for _fb_role in $_preserve_managed_roles; do
+                case " $_plan_roles " in *" $_fb_role "*) continue ;; esac
+                _fb_xif=$(xml sel -t -v "//interfaces/${_fb_role}/if" "$backup_xml_file" 2>/dev/null || true)
+                [ -n "$_fb_xif" ] || continue
+                _fb_all="${_fb_all}
+${_fb_role}|${_fb_xif}"
+            done
+            _fb_dup=$(printf '%s\n' "$_fb_all" | awk -F'|' 'NF == 2 && $2 != "" { if (seen[$2] != "" && seen[$2] != $1) { print $2 " (" seen[$2] " and " $1 ")"; exit } seen[$2] = $1 }')
+            if [ -n "$_fb_dup" ]; then
+                _ctx_if_fail "PERMANENT" "role_nic_conflict" "Two roles would share one NIC: ${_fb_dup}; refusing to modify network assignments"
+            fi
         fi
 
         # Overlapping subnets give ambiguous routes (access can be lost): report, do not reject.

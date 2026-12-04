@@ -2522,23 +2522,42 @@ t50() {
         printf 'ETH0_MAC="02:00:00:00:00:11"\nETH0_IP="10.1.0.1"\nETH0_MASK="255.255.255.0"\n'
         printf 'ETH51_MAC="02:00:00:00:00:33"\nETH51_IP="198.51.100.5"\nETH51_MASK="255.255.255.0"\n'
     } > "$d/mnt/context.sh"
-    t4x_rejected "Invalid WAN_IF 'ETH51'"
+    # A wrong WAN_IF is ignored and the correct LAN_IF is still applied.
+    run_sandbox || return 1
+    grep -q "Invalid WAN_IF 'ETH51'.*ignored (invalid_wan_if)" "$LOG" \
+        && [ "$(xsel '//interfaces/lan/if' "$xml_file")" = "vtnet0" ] \
+        && [ "$(xsel '//interfaces/lan/ipaddr' "$xml_file")" = "10.1.0.1" ]
+}
+
+# A wrong WAN_IF / LAN_IF is ignored (logged), the run goes on and the other variable is applied.
+t4x_ignored() {
+    run_sandbox || return 1
+    grep -q "$1" "$LOG"
 }
 
 t51() {
-    for _t51_v in '' eth1 ETH-1 ETH01 ETH051 ETH1.5 'ETH1;x' 'x$(id)' ETH ETH100; do
+    # Strict format: no lower case, blanks, signs, leading zeros or trailing text.
+    for _t51_v in '' eth1 ETH-1 ETH01 ETH051 ETH1.5 'ETH1;x' 'x$(id)' ETH ETH100 'ETH1 ' ' ETH1' 'E T H1' '"ETH1"' "$(printf 'ETH1\r')" "$(printf 'ETH1\t')" 'ETH１' ETH00 'ETH+1' "$(printf 'ETH1\nx')"; do
         setup_sandbox t51
         t4x_nics
         t4x_ctx "LAN_IF='$_t51_v'"
-        t4x_rejected "Invalid LAN_IF" || return 1
+        t4x_ignored "Invalid LAN_IF.*ignored (invalid_lan_if)" || return 1
+        [ "$(count_lines "$FORBIDDEN_OPS_LOG")" -eq 0 ] || return 1
     done
+    # A wrong LAN_IF does not stop a correct WAN_IF.
+    setup_sandbox t51b
+    t4x_nics
+    t4x_ctx 'WAN_IF="ETH2"
+LAN_IF="eth1"'
+    t4x_ignored "Invalid LAN_IF.*ignored" && [ "$(xsel '//interfaces/wan/if' "$xml_file")" = "vtnet2" ] \
+        && [ "$(xsel '//interfaces/wan/ipaddr' "$xml_file")" = "198.51.100.5" ]
 }
 
 t52() {
     # WAN_IF without ETHx_MAC.
     setup_sandbox t52a; t4x_nics
     t4x_ctx 'WAN_IF="ETH3"'
-    t4x_rejected "ETH3_MAC is not set" || return 1
+    t4x_ignored "ETH3_MAC is not set.*ignored (missing_wan_if_mac)" || return 1
     # WAN_IF and LAN_IF select one NIC.
     setup_sandbox t52b; t4x_nics
     t4x_ctx 'WAN_IF="ETH1"
@@ -2548,17 +2567,18 @@ LAN_IF="ETH1"'
     setup_sandbox t52c; t4x_nics
     t4x_ctx 'WAN_IF="ETH2"
 ETH3_MAC="02:00:00:00:00:33"'
-    t4x_rejected "also declared for ETH3" || return 1
+    t4x_ignored "also declared for ETH3.*ignored (duplicate_wan_if_mac)" || return 1
     # The NIC is not present (it may still be attaching: retry later).
     setup_sandbox t52d; t4x_nics
     t4x_ctx 'LAN_IF="ETH4"
 ETH4_MAC="02:00:00:00:00:99"'
     t4x_rejected "no interface has MAC 02:00:00:00:00:99" || return 1
-    # A valid WAN_IF next to a broken LAN_IF: nothing is changed, not even the WAN.
+    # A valid WAN_IF next to a broken LAN_IF: the WAN is applied, the LAN variable is ignored.
     setup_sandbox t52e; t4x_nics
     t4x_ctx 'WAN_IF="ETH0"
 LAN_IF="ETH77"'
-    t4x_rejected "Invalid LAN_IF" && [ "$(xcount '//interfaces/wan' "$xml_file")" -eq 0 ]
+    t4x_ignored "Invalid LAN_IF 'ETH77'.*ignored" && [ "$(xsel '//interfaces/wan/if' "$xml_file")" = "vtnet0" ] \
+        && [ "$(xsel '//interfaces/wan/ipaddr' "$xml_file")" = "10.1.0.1" ]
 }
 
 t53() {
@@ -2751,12 +2771,13 @@ t63() {
     setup_sandbox t63a; t4x_nics
     t4x_ctx 'WAN_IF="ETH3"
 ETH3_MAC="not-a-mac"'
-    t4x_rejected "is not a MAC address" && grep -rq 'error_class=PERMANENT' "$PFCTX_EVENT_DIR" || return 1
+    # A malformed MAC voids only that variable (logged), nothing is queued as a failure.
+    t4x_ignored "is not a MAC address.*ignored (invalid_wan_if_mac)" && ! grep -rq 'error_class=PERMANENT' "$PFCTX_EVENT_DIR" 2>/dev/null || return 1
     setup_sandbox t63b; t4x_nics
     t4x_ctx 'LAN_IF="ETH4"
 ETH4_MAC="02:00:00:00:00:99"'
     t4x_rejected "no interface has MAC" && grep -rq 'error_class=TRANSIENT' "$PFCTX_EVENT_DIR" || return 1
-    # A valid WAN_IF next to a LAN_IF without NIC: still nothing changes.
+    # A valid WAN_IF next to a LAN_IF without NIC (may still attach): nothing changes, retry later.
     setup_sandbox t63c; t4x_nics
     t4x_ctx 'WAN_IF="ETH0"
 LAN_IF="ETH4"
@@ -2895,8 +2916,9 @@ t67() {
     t6x_none_image
     t6x_early_nics
     _t67_md5=$(file_md5 "$xml_file")
-    t6x_early_ctx 'ETH9_MAC="not-a-mac"'
-    sed -i.bak 's/^WAN_IF="ETH0"/WAN_IF="ETH9"/' "$d/mnt/context.sh"
+    t6x_early_ctx ''
+    # One NIC for both roles cannot be resolved: the run is refused whole.
+    sed -i.bak 's/^WAN_IF=.*/WAN_IF="ETH1"/' "$d/mnt/context.sh"
     if run_early; then return 1; fi
     [ "$(file_md5 "$xml_file")" = "$_t67_md5" ] && t6x_no_live_ops || return 1
     t6x_early_ctx ''
@@ -3035,6 +3057,94 @@ t72() {
     done
 }
 
+t73() {
+    # Early mode: a wrong WAN_IF is ignored and the correct LAN_IF is written to config.xml.
+    setup_sandbox t73
+    t6x_none_image
+    t6x_early_nics
+    t6x_early_ctx ''
+    sed -i.bak 's/^WAN_IF=.*/WAN_IF="eth0"/' "$d/mnt/context.sh"
+    run_early || return 1
+    grep -q "Invalid WAN_IF 'eth0'.*ignored (invalid_wan_if)" "$LOG" \
+        && grep -q "Early context finished" "$LOG" \
+        && [ "$(xsel '//interfaces/lan/if' "$xml_file")" = "vtnet1" ] \
+        && [ "$(xsel '//interfaces/lan/ipaddr' "$xml_file")" = "192.168.201.36" ] \
+        && [ "$(xsel '//interfaces/wan/if' "$xml_file")" = "vtnet0" ] \
+        && [ "$(xsel '//interfaces/wan/ipaddr' "$xml_file")" = "46.8.79.131" ] \
+        && t6x_no_live_ops
+}
+
+t74_setup() {
+    # A configured pair: WAN on vtnet0 (ETH0), LAN on vtnet1 (ETH1), both with their MAC and address.
+    setup_sandbox "$1"
+    add_iface vtnet0 "02:00:00:00:00:11" UP "WAN" "10.1.0.1" "255.255.255.0"
+    add_iface vtnet1 "02:00:00:00:00:22" UP "LAN" "10.1.1.1" "255.255.255.0"
+    "$REAL_XMLSTARLET" ed -L \
+        -s "//interfaces" -t elem -n wan -v "" \
+        -s "//interfaces/wan" -t elem -n if -v vtnet0 -s "//interfaces/wan" -t elem -n descr -v WAN \
+        -s "//interfaces/wan" -t elem -n enable -v "" -s "//interfaces/wan" -t elem -n spoofmac -v "02:00:00:00:00:11" \
+        -s "//interfaces/wan" -t elem -n ipaddr -v 10.1.0.1 -s "//interfaces/wan" -t elem -n subnet -v 24 \
+        -s "//interfaces" -t elem -n lan -v "" \
+        -s "//interfaces/lan" -t elem -n if -v vtnet1 -s "//interfaces/lan" -t elem -n descr -v LAN \
+        -s "//interfaces/lan" -t elem -n enable -v "" -s "//interfaces/lan" -t elem -n spoofmac -v "02:00:00:00:00:22" \
+        -s "//interfaces/lan" -t elem -n ipaddr -v 10.1.1.1 -s "//interfaces/lan" -t elem -n subnet -v 24 \
+        "$xml_file"
+    {
+        printf '%s\n' "$2"
+        printf 'ETH0_MAC="02:00:00:00:00:11"\nETH0_IP="10.1.0.1"\nETH0_MASK="255.255.255.0"\n'
+        printf 'ETH1_MAC="02:00:00:00:00:22"\nETH1_IP="10.1.1.1"\nETH1_MASK="255.255.255.0"\n'
+    } > "$d/mnt/context.sh"
+}
+
+t74() {
+    # A valid variable that takes the NIC of the role whose variable is ignored is a conflict:
+    # refused whole, both roles stay (normal and early run; the other direction too).
+    for _t74_ctx in 'WAN_IF="ETH1"
+LAN_IF="eth0"' 'WAN_IF="eth1"
+LAN_IF="ETH0"'; do
+        for _t74_mode in run_sandbox run_early; do
+            t74_setup t74 "$_t74_ctx"
+            _t74_md5=$(file_md5 "$xml_file")
+            if "$_t74_mode"; then return 1; fi
+            [ "$(file_md5 "$xml_file")" = "$_t74_md5" ] && [ "$(count_lines "$IFACE_LOG")" -eq 0 ] \
+                && [ "$(xsel '//interfaces/wan/if' "$xml_file")" = vtnet0 ] \
+                && [ "$(xsel '//interfaces/lan/if' "$xml_file")" = vtnet1 ] \
+                && grep -Eq "role would lose its NIC.*refusing to modify network assignments" "$LOG" || return 1
+            if [ "$_t74_mode" = run_sandbox ]; then
+                grep -rEq 'ignored_(wan|lan)_if_conflict' "$PFCTX_EVENT_DIR" || return 1
+            fi
+        done
+    done
+    # No conflict: the valid WAN_IF keeps its own NIC, the ignored LAN_IF leaves the LAN as it is.
+    t74_setup t74b 'WAN_IF="ETH0"
+LAN_IF="eth1"'
+    sed -i.bak 's/^ETH0_IP=.*/ETH0_IP="10.1.0.2"/' "$d/mnt/context.sh"
+    run_sandbox || return 1
+    [ "$(xsel '//interfaces/wan/if' "$xml_file")" = vtnet0 ] && [ "$(xsel '//interfaces/wan/ipaddr' "$xml_file")" = 10.1.0.2 ] \
+        && [ "$(xsel '//interfaces/lan/if' "$xml_file")" = vtnet1 ] \
+        && [ "$(xsel '//interfaces/lan/ipaddr' "$xml_file")" = 10.1.1.1 ] && grep -q "Invalid LAN_IF 'eth1'.*ignored" "$LOG"
+}
+
+t75() {
+    # Two roles must never end on one NIC: WAN_IF takes vtnet1 (the LAN NIC), LAN_IF is wrong, and a third
+    # NIC with ETH2_TYPE=lan but no IP/MASK would only keep the lan role name. Refused before any live step.
+    for _t75_mode in run_sandbox run_early; do
+        t74_setup t75 'WAN_IF="ETH1"
+LAN_IF="eth0"'
+        add_iface vtnet2 "02:00:00:00:00:33" UP "" "" ""
+        printf 'ETH2_MAC="02:00:00:00:00:33"\nETH2_TYPE="lan"\n' >> "$d/mnt/context.sh"
+        _t75_md5=$(file_md5 "$xml_file")
+        if "$_t75_mode"; then return 1; fi
+        [ "$(file_md5 "$xml_file")" = "$_t75_md5" ] && [ "$(count_lines "$IFACE_LOG")" -eq 0 ] \
+            && [ "$(xsel '//interfaces/wan/if' "$xml_file")" = vtnet0 ] \
+            && [ "$(xsel '//interfaces/lan/if' "$xml_file")" = vtnet1 ] || return 1
+        grep -q "Two roles would share one NIC" "$LOG" || return 1
+        if [ "$_t75_mode" = run_sandbox ]; then
+            grep -rq 'role_nic_conflict' "$PFCTX_EVENT_DIR" || return 1
+        fi
+    done
+}
+
 run_case 1  "Полная идемпотентность повторного неизменённого контекста" t01
 run_case 2  "Идемпотентность с WebGUI-форматированием и дополнительными тегами XML" t02
 run_case 3  "Неизменный контекст при наличии net.pid без пересборки и рестарта" t03
@@ -3084,9 +3194,9 @@ run_case 46 "Сертификат веб-интерфейса, запомнен�
 run_case 47 "SSH-ключи хоста, имевшиеся при установке, заменяются один раз при следующей загрузке" t47
 run_case 48 "WAN_IF=ETH0 и LAN_IF=ETH1: роли по ETHx_MAC и идемпотентный повтор" t48
 run_case 49 "Произвольные WAN_IF/LAN_IF и обмен ролей без потери и дублей" t49
-run_case 50 "Границы WAN_IF: ETH50 принят, ETH51 отклонён до изменений" t50
-run_case 51 "Некорректные значения WAN_IF/LAN_IF отклоняют запуск до изменений" t51
-run_case 52 "WAN_IF/LAN_IF: нет MAC, одна карта на две роли, дубль MAC, нет карты, битая пара" t52
+run_case 50 "Границы WAN_IF: ETH50 принят, ETH51 игнорируется, верный LAN_IF применяется" t50
+run_case 51 "Некорректные значения WAN_IF/LAN_IF строго отклоняются как переменная, верная пара применяется" t51
+run_case 52 "WAN_IF/LAN_IF: нет MAC и дубль MAC игнорируются, одна карта на две роли и нет карты останавливают запуск" t52
 run_case 53 "TYPE, противоречащий WAN_IF, игнорируется; без WAN_IF/LAN_IF TYPE работает как раньше" t53
 run_case 54 "Смена Realtek<->VirtIO и порядка карт сохраняет роли по MAC" t54
 run_case 55 "Добавление и удаление адаптера не сдвигает WAN/LAN" t55
@@ -3107,6 +3217,9 @@ run_case 69 "0.5.02: клон образа со статическим WAN др�
 run_case 70 "0.5.02: ранний режим пропускает неудачный или чужой mount и отложенное применение" t70
 run_case 71 "0.5.02: шлюз вне подсети WAN и удаление роли отклоняются до записи" t71
 run_case 72 "0.5.02: унаследованный выключенный или внешний по подсети шлюз WAN останавливает ранний режим" t72
+run_case 73 "0.5.03: ранний режим игнорирует неверный WAN_IF и записывает верный LAN_IF" t73
+run_case 74 "0.5.03: верная переменная не вытесняет роль с игнорируемой переменной: конфликт отклоняется, без конфликта применяется" t74
+run_case 75 "0.5.03: две роли на одной NIC (в том числе через TYPE без адреса) отклоняются до живых шагов" t75
 
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]

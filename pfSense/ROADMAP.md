@@ -6,10 +6,10 @@ Plan for developing and stabilizing `pfcontext` for pfSense CE 2.9.x (FreeBSD 16
 
 | Item | State |
 | --- | --- |
-| Version | `0.5.02`, pre-release, branch `builds` (`main` has `0.4.36`) |
-| Automated tests | `FAIL_ON_SKIP=1 REQUIRE_REAL_XMLSTARLET=1 sh tests/run.sh`: 517 passed, 0 failed, 0 skipped (Linux, mocked FreeBSD tools) |
+| Version | `0.5.03`, pre-release, branch `builds` (`main` has `0.4.36`) |
+| Automated tests | `FAIL_ON_SKIP=1 REQUIRE_REAL_XMLSTARLET=1 sh tests/run.sh`: 530 passed, 0 failed, 0 skipped (Linux, mocked FreeBSD tools) |
 | Checked on pfSense CE 2.9.2 | 0.4.33–0.4.37: upgrade, repeated runs, interface write without touching other XML nodes, NIC hot add and removal, filling a freed `optN`, reboot, device renaming at boot, boot after removing a NIC while powered off; 0.4.39: DHCP/DHCPv6 cleanup of a fresh installation, `SSH_ENABLE=YES`; 0.4.40: certificate replacement after a fresh installation, power-off and start, disabling and enabling SSH, NIC hot add as OPT; 0.4.45: `WAN_IF`/`LAN_IF` equal to the existing roles (no change), rejection of `ETH51` and of an `ETH4` without MAC (nothing changed), recovery after both |
-| Not checked on a real system | the early network context and `pfcontext-golden-image` (0.5.01–0.5.02, automated tests only), `WAN_IF`/`LAN_IF`: moving or swapping a role, Realtek ↔ VirtIO, a changed NIC order, `ETH0`/`ETH50`, the `hwaddr` path with an applied `spoofmac` (0.4.45), SSH host key replacement (0.4.41), disk expansion with the reworked `ResizeZfs` (0.4.42–0.4.44), access through a hot-added NIC, DNS change, `TYPE` validation, shared-MAC virtual interfaces, duplicated roles, recovery after an interrupted operation |
+| Not checked on a real system | the strict `WAN_IF`/`LAN_IF` with an ignored wrong variable (0.5.03, automated tests only; the early network context and the address-free image passed on CE 2.9.2 with 0.5.02, see the verification log), `WAN_IF`/`LAN_IF`: moving or swapping a role, Realtek ↔ VirtIO, a changed NIC order, `ETH0`/`ETH50`, the `hwaddr` path with an applied `spoofmac` (0.4.45), SSH host key replacement (0.4.41), disk expansion with the reworked `ResizeZfs` (0.4.42–0.4.44), access through a hot-added NIC, DNS change, `TYPE` validation, shared-MAC virtual interfaces, duplicated roles, recovery after an interrupted operation |
 | Static analysis (0.4.44) | `shellcheck -s sh` on `build-package.sh`, `ContextOnly`, `modules/*`, `pkg/*` and `rc.d/pfcontext.sh` (18 files): 27 findings (see `CODE-9`) |
 
 ## 2. Principles
@@ -207,7 +207,7 @@ D5 is resolved (2026-11-29): an invalid `TYPE` logs a warning and gets a free OP
 
 ## 9. Next steps
 
-1. Rebuild the golden image with the current package (`packages/`, 0.5.02) using `pfcontext-golden-image --all`, deploy clones and compare certificates and SSH host keys (0.4.41).
+1. Rebuild the golden image with the current package (`packages/`, 0.5.03) using `pfcontext-golden-image --all`, deploy clones and compare certificates and SSH host keys (0.4.41).
    Check `ResizeZfs` (0.4.42–0.4.44) on a CE 2.9.2 VM with a snapshot and console: required before publication to `main`.
    Then finish MAC matching for clones (reproduced on CE 2.9.2 with 0.4.40): the `ContextOnly` part (matching by `hwaddr`, setting the active address) is in 0.4.45 and waits for a check on a clone; replacing an inherited `spoofmac` early at boot is still open.
 2. Make the project CE 2.9.x only: remove the CE 2.8.x target from `build-package.sh`, its tests and `INSTALL.md`.
@@ -241,3 +241,5 @@ D5 is resolved (2026-11-29): an invalid `TYPE` logs a warning and gets a free OP
 | 2026-12-03 | 0.4.45 | CE 2.9.2: `WAN_IF='ETH51'` rejected (`Invalid WAN_IF`, permanent error, event failed); `config.xml`, addresses, route and `pf` unchanged. After the context was corrected the next run was clean and the failure record and `net.pid` were gone |
 | 2026-12-03 | 0.4.45 | CE 2.9.2: `LAN_IF='ETH4'` without `ETH4_MAC` rejected (permanent `missing_lan_if_mac`), nothing changed, access kept; clean run after the correction. A NIC hot-added into the LAN subnet became OPT1 with an overlapping-subnet warning and access was kept |
 | 2026-12-04 | 0.5.01 | 517 passed (automated only); `pfcontext-golden-image` (21 new cases, the package has 22 files). Reviewed by a second reviewer: the plan, the changed plan (default password reset), the code (four major findings fixed) and the final acceptance; not tested on pfSense |
+| 2026-12-04 | 0.5.02 | 527 passed (automated); early network context and the address-free image checked natively on CE 2.9.2 (template and two clones: roles by MAC, addresses from the context before the interfaces start, console without Enter on the first clone); two reviewers approved the code |
+| 2026-12-04 | 0.5.03 | strict `WAN_IF`/`LAN_IF`; a wrong one is ignored and the other applied (automated only; not tested on pfSense) |
