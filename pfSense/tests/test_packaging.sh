@@ -1529,7 +1529,14 @@ t27() {
     _t27_pre() { PKG_ROOTDIR="$_d/root" PKG_UPGRADE="$1" sh "$SRC_DIR/pkg/pkg-pre-deinstall" >/dev/null 2>&1; }
     # Absent file: created executable, once; kept on upgrade; removed on delete.
     _t27_post "" && [ "$(file_mode "$_h")" = "755" ] && head -n 1 "$_h" | grep -qx '#!/bin/sh' || return 1
-    _t27_post true && [ "$(grep -c 'iface-remap' "$_h")" -eq 1 ] || return 1
+    _t27_post true && [ "$(grep -c 'iface-remap' "$_h")" -eq 1 ] \
+        && [ "$(grep -c 'pfcontext-early-context' "$_h")" -eq 1 ] \
+        && sed -n 3p "$_h" | grep -q 'ContextOnly --early' && sh -n "$_h" || return 1
+    # An upgrade from 0.5.01 (iface-remap line only) adds the early line once, right after it.
+    printf '#!/bin/sh\nif [ -x /etc/context.d/modules/iface-remap.sh ]; then /etc/context.d/modules/iface-remap.sh; fi # pfcontext-iface-remap\n' > "$_h"
+    _t27_post true && [ "$(grep -c 'pfcontext-early-context' "$_h")" -eq 1 ] \
+        && sed -n 3p "$_h" | grep -q 'pfcontext-early-context' || return 1
+    _t27_post true && [ "$(grep -c 'pfcontext-early-context' "$_h")" -eq 1 ] || return 1
     _t27_pre true && [ -f "$_h" ] || return 1
     _t27_pre "" && [ ! -e "$_h" ] || return 1
     # User script: our line goes right after the shebang so a trailing exit cannot skip it.
@@ -1542,7 +1549,14 @@ t27() {
     printf '#!/usr/local/bin/php\n<?php\n' > "$_h"; chmod 755 "$_h"; cp "$_h" "$_d/user"
     _t27_post "" && cmp -s "$_d/user" "$_h" || return 1
     rm -f "$_h"; ln -s "$_d/user" "$_h"
-    _t27_post "" && [ -L "$_h" ] && _t27_pre "" && [ -L "$_h" ] && grep -q php "$_d/user"
+    _t27_post "" && [ -L "$_h" ] && _t27_pre "" && [ -L "$_h" ] && grep -q php "$_d/user" || return 1
+    # A disabled file with our exact lines is not changed by an upgrade or by a deinstall.
+    rm -f "$_h"; _t27_post "" && chmod 600 "$_h" && cp "$_h" "$_d/dis" || return 1
+    _t27_post true && cmp -s "$_d/dis" "$_h" && _t27_pre "" && cmp -s "$_d/dis" "$_h" || return 1
+    # A line with our marker but another body is user content: install leaves the file, deinstall keeps the line.
+    printf '#!/bin/sh\nif [ -x /etc/context.d/ContextOnly ]; then /etc/context.d/ContextOnly --early; echo mine; fi # pfcontext-early-context\n' > "$_h"
+    chmod 755 "$_h"; cp "$_h" "$_d/mine"
+    _t27_post true && cmp -s "$_d/mine" "$_h" && _t27_pre "" && cmp -s "$_d/mine" "$_h"
 }
 
 # ---------------------------------------------------------------- 28

@@ -940,6 +940,7 @@ t21() {
     XML_BASELINE_HASH=$(file_md5 "$xml_file")
     XML_BASELINE_TRACKED="YES"
     export XML_BASELINE_FILE XML_BASELINE_HASH XML_BASELINE_TRACKED
+    _ctx_early=0
     PASS_BLOCK="$TMPDIR_ROOT/pass_block_21.sh"
     sed -n '/^# --- Password override logic ---$/,/^# --- Gateway and default route configuration ---$/p' "$CONTEXT_ONLY" | sed '$d' > "$PASS_BLOCK"
     TAIL_BLOCK="$TMPDIR_ROOT/tail_block_21.sh"

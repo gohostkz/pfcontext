@@ -221,12 +221,17 @@ if [ "${PKG_UPGRADE:-}" != "true" ]; then
         fi
     done
 
-    # Remove only our early boot line; delete the file if nothing but the shebang is left.
+    # Remove only our early boot lines; delete the file if nothing but the shebang is left.
     _hook="${_root}/etc/rc.custom_boot_early"
-    if [ -f "$_hook" ] && [ ! -L "$_hook" ] && grep -q 'pfcontext-iface-remap' "$_hook" 2>/dev/null; then
+    _hook_l1="if [ -x /etc/context.d/modules/iface-remap.sh ]; then /etc/context.d/modules/iface-remap.sh; fi # pfcontext-iface-remap"
+    _hook_l2="if [ -x /etc/context.d/ContextOnly ]; then /etc/context.d/ContextOnly --early </dev/null >/dev/null 2>&1 || true; fi # pfcontext-early-context"
+    # Only the two exact managed lines are removed, and only from an executable /bin/sh file.
+    if [ -f "$_hook" ] && [ ! -L "$_hook" ] && [ -x "$_hook" ] \
+        && head -n 1 "$_hook" | grep -Eq '^#![[:space:]]*/bin/sh([[:space:]]|$)' \
+        && { grep -Fxq "$_hook_l1" "$_hook" 2>/dev/null || grep -Fxq "$_hook_l2" "$_hook" 2>/dev/null; }; then
         _hook_tmp="${_hook}.pfctx.$$"
         if cp -p "$_hook" "$_hook_tmp" 2>/dev/null \
-            && awk '!/pfcontext-iface-remap/' "$_hook" > "$_hook_tmp"; then
+            && awk -v a="$_hook_l1" -v b="$_hook_l2" '$0 != a && $0 != b' "$_hook" > "$_hook_tmp"; then
             if [ "$(cat "$_hook_tmp")" = "#!/bin/sh" ]; then
                 rm -f "$_hook" "$_hook_tmp"
             else

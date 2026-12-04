@@ -521,32 +521,48 @@ _ppi_sync_newsyslog() {
     return 0
 }
 
-# Add the early boot call of iface-remap.sh to /etc/rc.custom_boot_early (roadmap 1.6).
-# User content is preserved: the line goes right after a /bin/sh shebang. A disabled,
-# non-shell or symlinked file is left alone with a warning (never fails the install).
-# Args: none. Returns: 0.
+# Add the early boot calls to /etc/rc.custom_boot_early: iface-remap.sh (roadmap 1.6) and then
+# "ContextOnly --early", which writes the context network into config.xml before pfSense reads it.
+# User content is preserved: the lines go right after a /bin/sh shebang. A disabled, non-shell or
+# symlinked file is left alone with a warning (never fails the install). Upgrades add a missing
+# early line next to the existing iface-remap line. Args: none. Returns: 0.
 _ppi_install_boot_hook() {
     _pbh_file="${_root}/etc/rc.custom_boot_early"
     _pbh_cmd="/etc/context.d/modules/iface-remap.sh"
     _pbh_line="if [ -x $_pbh_cmd ]; then $_pbh_cmd; fi # pfcontext-iface-remap"
+    _pbh_ecmd="/etc/context.d/ContextOnly"
+    _pbh_eline="if [ -x $_pbh_ecmd ]; then $_pbh_ecmd --early </dev/null >/dev/null 2>&1 || true; fi # pfcontext-early-context"
     [ -d "${_root}/etc" ] || return 0
     if [ ! -e "$_pbh_file" ] && [ ! -L "$_pbh_file" ]; then
-        if printf '#!/bin/sh\n%s\n' "$_pbh_line" > "$_pbh_file" 2>/dev/null && chmod 0755 "$_pbh_file" 2>/dev/null; then
+        if printf '#!/bin/sh\n%s\n%s\n' "$_pbh_line" "$_pbh_eline" > "$_pbh_file" 2>/dev/null && chmod 0755 "$_pbh_file" 2>/dev/null; then
             return 0
         fi
-    elif [ -f "$_pbh_file" ] && [ ! -L "$_pbh_file" ]; then
-        grep -q 'pfcontext-iface-remap' "$_pbh_file" 2>/dev/null && return 0
-        if [ -x "$_pbh_file" ] && head -n 1 "$_pbh_file" | grep -Eq '^#![[:space:]]*/bin/sh([[:space:]]|$)'; then
+    elif [ -f "$_pbh_file" ] && [ ! -L "$_pbh_file" ] && [ -x "$_pbh_file" ] \
+        && head -n 1 "$_pbh_file" | grep -Eq '^#![[:space:]]*/bin/sh([[:space:]]|$)'; then
+        # Only our exact lines count; a marker inside any other line is user content and makes
+        # the file ambiguous (no change). Each managed line may exist at most once.
+        _pbh_n_ir=$(grep -Fxc "$_pbh_line" "$_pbh_file" 2>/dev/null) || _pbh_n_ir=0
+        _pbh_n_ec=$(grep -Fxc "$_pbh_eline" "$_pbh_file" 2>/dev/null) || _pbh_n_ec=0
+        _pbh_n_mk=$(grep -Ec 'pfcontext-(iface-remap|early-context)' "$_pbh_file" 2>/dev/null) || _pbh_n_mk=0
+        if [ "$_pbh_n_ir" -le 1 ] && [ "$_pbh_n_ec" -le 1 ] && [ "$_pbh_n_mk" -eq $((_pbh_n_ir + _pbh_n_ec)) ]; then
+            [ "$_pbh_n_ir" -eq 1 ] && [ "$_pbh_n_ec" -eq 1 ] && return 0
             _pbh_tmp="${_pbh_file}.pfctx.$$"
+            if [ "$_pbh_n_ir" -eq 1 ]; then
+                _pbh_awk='{print} $0==i{print e}'
+            elif [ "$_pbh_n_ec" -eq 1 ]; then
+                _pbh_awk='$0==e{print i} {print}'
+            else
+                _pbh_awk='{print} NR==1{print i; print e}'
+            fi
             if cp -p "$_pbh_file" "$_pbh_tmp" 2>/dev/null \
-                && awk -v l="$_pbh_line" '{print} NR==1{print l}' "$_pbh_file" > "$_pbh_tmp" \
+                && awk -v i="$_pbh_line" -v e="$_pbh_eline" "$_pbh_awk" "$_pbh_file" > "$_pbh_tmp" \
                 && mv -f "$_pbh_tmp" "$_pbh_file" 2>/dev/null; then
                 return 0
             fi
             rm -f "$_pbh_tmp" 2>/dev/null || true
         fi
     fi
-    printf '%s\n' "pfcontext: WARNING: ${_pbh_file} was not changed; add '${_pbh_cmd}' to it to keep interface names correct after NIC removal." >&2
+    printf '%s\n' "pfcontext: WARNING: ${_pbh_file} was not changed; add '${_pbh_cmd}' and '${_pbh_ecmd} --early' to it to keep interface names and the early network context correct." >&2
     return 0
 }
 

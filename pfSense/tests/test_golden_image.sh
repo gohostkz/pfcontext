@@ -564,6 +564,94 @@ run_case() {
     fi
 }
 
+# ---------------------------------------------------------------- 22
+# 0.5.02: --all removes addresses, MAC spoofing, gateways, static routes and DNS servers of
+# physical roles in the same commit; the roles themselves and virtual devices stay.
+t22() {
+    mk_sandbox t22
+    xml ed -L \
+        -s "//interfaces/wan" -t elem -n ipaddr -v "109.248.231.28" \
+        -s "//interfaces/wan" -t elem -n subnet -v "24" \
+        -s "//interfaces/wan" -t elem -n gateway -v "WANGW" \
+        -s "//interfaces/wan" -t elem -n spoofmac -v "02:00:2e:08:4f:83" \
+        -s "//interfaces/wan" -t elem -n ipaddrv6 -v "dhcp6" \
+        -s "//interfaces/wan" -t elem -n descr -v "WAN" \
+        -s "//interfaces/lan" -t elem -n ipaddr -v "192.168.1.1" \
+        -s "//interfaces/lan" -t elem -n subnet -v "24" \
+        -s "//interfaces/lan" -t elem -n enable -v "" \
+        -s "/pfsense" -t elem -n vlanif -v "" \
+        -s "//interfaces" -t elem -n opt1 -v "" \
+        -s "//interfaces/opt1" -t elem -n if -v "vtnet0.10" \
+        -s "//interfaces/opt1" -t elem -n ipaddr -v "10.10.0.1" \
+        -s "/pfsense" -t elem -n gateways -v "" \
+        -s "//gateways" -t elem -n gateway_item -v "" \
+        -s "//gateways/gateway_item" -t elem -n name -v "WANGW" \
+        -s "//gateways" -t elem -n defaultgw4 -v "WANGW" \
+        -s "/pfsense" -t elem -n staticroutes -v "" \
+        -s "//staticroutes" -t elem -n route -v "" \
+        -s "//system" -t elem -n dnsserver -v "9.9.9.9" \
+        "$S/conf/config.xml"
+    gi --check
+    [ "$RC" -eq 0 ] && grep -q 'interface addresses, MAC spoofing, gateways, static routes and DNS servers will be removed' "$OUT" || return 1
+    gi --all --yes --no-poweroff
+    [ "$RC" -eq 0 ] || return 1
+    _x="$S/conf/config.xml"
+    [ "$(xml sel -t -v "count(//interfaces/wan/*[self::ipaddr or self::subnet or self::gateway or self::ipaddrv6 or self::spoofmac])" "$_x")" = 0 ] \
+        && [ "$(xml sel -t -v "count(//interfaces/lan/*[self::ipaddr or self::subnet])" "$_x")" = 0 ] \
+        && [ "$(xml sel -t -v "//interfaces/wan/if" "$_x")" = vtnet0 ] \
+        && [ "$(xml sel -t -v "//interfaces/wan/descr" "$_x")" = WAN ] \
+        && [ "$(xml sel -t -v "count(//interfaces/lan/enable)" "$_x")" = 1 ] \
+        && [ "$(xml sel -t -v "//interfaces/opt1/ipaddr" "$_x")" = 10.10.0.1 ] \
+        && [ "$(xml sel -t -v "count(//gateways/*) + count(//staticroutes/*) + count(//system/dnsserver)" "$_x")" = 0 ] || return 1
+    # A second pass finds nothing more to remove.
+    _t22_md5=$(md5sum < "$_x" | awk '{print $1}')
+    gi --all --yes --no-poweroff --keep-admin-password
+    [ "$RC" -eq 0 ] && [ "$_t22_md5" = "$(md5sum < "$_x" | awk '{print $1}')" ]
+}
+
+# ---------------------------------------------------------------- 23
+# 0.5.02: what cannot be removed safely refuses the run before any change; the rest only warns.
+t23() {
+    for _t23_c in \
+        'gateways|gateway_group|' \
+        'virtualip|vip|' \
+        'dhcpd|lan|enable' \
+        'dhcpdv6|lan|enable' \
+        'dhcpdv6|lan|ramode=assist'; do
+        mk_sandbox t23
+        _t23_p="${_t23_c%%|*}"; _t23_r="${_t23_c#*|}"
+        _t23_n="${_t23_r%%|*}"; _t23_ch="${_t23_r#*|}"
+        xml ed -L -s "/pfsense" -t elem -n "$_t23_p" -v "" -s "//$_t23_p" -t elem -n "$_t23_n" -v "" "$S/conf/config.xml"
+        case "$_t23_ch" in
+            '') ;;
+            *=*) xml ed -L -s "//$_t23_p/$_t23_n" -t elem -n "${_t23_ch%%=*}" -v "${_t23_ch#*=}" "$S/conf/config.xml" ;;
+            *) xml ed -L -s "//$_t23_p/$_t23_n" -t elem -n "$_t23_ch" -v "" "$S/conf/config.xml" ;;
+        esac
+        _before=$(tree_sum)
+        gi --all --yes --no-poweroff
+        [ "$RC" -eq 1 ] && grep -q 'handle it first' "$OUT" && [ "$_before" = "$(tree_sum)" ] && [ ! -e "$S/mock/cp.calls" ] || return 1
+    done
+    mk_sandbox t23w
+    xml ed -L -s "//interfaces/wan" -t elem -n ipaddr -v "pppoe" "$S/conf/config.xml"
+    gi --check
+    [ "$RC" -eq 1 ] && grep -q 'PPP-type' "$OUT" || return 1
+    # A real PPPoE role has if=pppoe0 and ipaddr=pppoe.
+    mk_sandbox t23p
+    xml ed -L -u "//interfaces/wan/if" -v "pppoe0" -s "//interfaces/wan" -t elem -n ipaddr -v "pppoe" "$S/conf/config.xml"
+    gi --check
+    [ "$RC" -eq 1 ] && grep -q 'PPP-type' "$OUT" || return 1
+    # Empty containers and an empty gateway tag are not findings.
+    mk_sandbox t23e
+    xml ed -L -s "/pfsense" -t elem -n virtualip -v "" -s "/pfsense" -t elem -n filter -v "" -s "//filter" -t elem -n rule -v "" -s "//filter/rule" -t elem -n gateway -v "" "$S/conf/config.xml"
+    gi --check
+    [ "$RC" -eq 0 ] || return 1
+    mk_sandbox t23x
+    xml ed -L -s "/pfsense" -t elem -n aliases -v "" -s "//aliases" -t elem -n alias -v "" "$S/conf/config.xml"
+    gi --check
+    [ "$RC" -eq 0 ] && grep -q 'can hold addresses of this template' "$OUT"
+}
+
+
 run_case 1  "Без параметров и -h/--help: справка, код 0, ничего не меняется" t1
 run_case 2  "Неизвестные и конфликтующие параметры, модификаторы без --all: код 2" t2
 run_case 3  "--check на готовом шаблоне: код 0, только чтение, без секретов в выводе" t3
@@ -585,6 +673,8 @@ run_case 18 "Сбой pkg clean — предупреждение; ссылка �
 run_case 19 "SIGTERM во время сброса пароля: код 130, блокировки и временный каталог освобождены" t19
 run_case 20 "--verify-clone: шаблон отклонён, клон принят; событие, дубль роли, запись и манифест" t20
 run_case 21 "Без eval, sh -n/dash -n/shellcheck, имя скрипта в защите sync-conf.sh" t21
+run_case 22 "0.5.02: --all убирает адреса, spoofmac, шлюзы, маршруты и DNS физических ролей одним коммитом" t22
+run_case 23 "0.5.02: PPP, группы шлюзов, VIP и DHCP-сервер отклоняют запуск; остальное только предупреждает" t23
 
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]

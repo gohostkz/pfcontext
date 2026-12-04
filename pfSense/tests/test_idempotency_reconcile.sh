@@ -199,7 +199,11 @@ EOF
 
 cat > "$MOCK_BIN/mount" <<'EOF'
 #!/bin/sh
-[ "$#" -eq 0 ] && exit 0
+if [ "$#" -eq 0 ]; then
+    [ -z "${MOCK_MOUNTED_LINE:-}" ] || echo "$MOCK_MOUNTED_LINE"
+    exit 0
+fi
+[ "${MOCK_MOUNT_FAIL:-0}" != "1" ] || exit 1
 exit 0
 EOF
 
@@ -552,9 +556,11 @@ setup_sandbox() {
         -e "s|/etc/context.d/firstboot|$d/firstboot|g" \
         -e "s|/etc/context.d/modules/|$d/modules/|g" \
         -e "s|/mnt/context|$d/mnt|g" \
+        -e "s|/dev/cd0|$d/cd0|g" \
         -e "s|/etc/resolv.conf|$d/resolv.conf|g" \
         -e "s|^PATH=.*|PATH=$MOCK_BIN:/usr/bin:/bin|" \
         "$CONTEXT_ONLY" > "$d/ContextOnly"
+    : > "$d/cd0"
     chmod +x "$d/ContextOnly"
 }
 
@@ -568,6 +574,11 @@ reset_counters() {
 
 run_sandbox() {
     sh "$d/ContextOnly"
+}
+
+# Early boot mode (/etc/rc.custom_boot_early): XML only.
+run_early() {
+    sh "$d/ContextOnly" --early
 }
 
 run_queue() {
@@ -2784,6 +2795,246 @@ ETH2_GATEWAY="198.51.100.254"'
 }
 
 
+# ---- 0.5.02: early XML-only context (ContextOnly --early) ----
+# Image without addresses: WAN has only if/descr/enable, no LAN.
+t6x_none_image() {
+    "$REAL_XMLSTARLET" ed -L \
+        -s "//interfaces" -t elem -n wan -v "" \
+        -s "//interfaces/wan" -t elem -n if -v "vtnet0" \
+        -s "//interfaces/wan" -t elem -n descr -v "WAN" \
+        -s "//interfaces/wan" -t elem -n enable -v "" \
+        "$xml_file"
+}
+t6x_early_ctx() {
+    {
+        printf '%s\n' "${1:-}"
+        printf 'WAN_IF="ETH0"\nLAN_IF="ETH1"\nSET_HOSTNAME="early-host"\nETH0_DNS="9.9.9.9"\n'
+        printf 'ETH0_MAC="02:00:2e:08:4f:83"\nETH0_IP="46.8.79.131"\nETH0_MASK="255.255.255.0"\nETH0_GATEWAY="46.8.79.1"\n'
+        printf 'ETH1_MAC="02:00:c0:a8:c9:24"\nETH1_IP="192.168.201.36"\nETH1_MASK="255.255.255.0"\n'
+    } > "$d/mnt/context.sh"
+}
+t6x_early_nics() {
+    add_iface vtnet0 "02:00:2e:08:4f:83" UP "" "" ""
+    add_iface vtnet1 "02:00:c0:a8:c9:24" UP "" "" ""
+}
+# No live change of any kind happened.
+t6x_no_live_ops() {
+    [ "$(count_lines "$IFACE_LOG")" -eq 0 ] && [ "$(count_lines "$ROUTE_LOG")" -eq 0 ] \
+        && [ "$(count_lines "$HOSTNAME_LOG")" -eq 0 ] && [ "$(count_lines "$CHANGEPASS_COUNT_FILE")" -eq 0 ] \
+        && [ "$(count_lines "$RESTART_COUNT_FILE")" -eq 0 ] && [ "$(count_lines "$RELOAD_ALL_COUNT_FILE")" -eq 0 ] \
+        && [ "$(count_lines "$RESOLV_WRITE_COUNT_FILE")" -eq 0 ] && [ "$(count_lines "$AUTH_KEYS_WRITE_COUNT_FILE")" -eq 0 ] \
+        && [ "$(count_lines "$FORBIDDEN_OPS_LOG")" -eq 0 ] \
+        && [ "$(cur_default_gw)" = "10.0.0.1" ] && [ "$(cur_hostname)" = "old-host" ] \
+        && [ ! -e "$d/dns.pending" ] && [ ! -e "$d/pfcontext.dns.pending" ] && [ ! -e "$d/pfcontext.apply.pending" ] \
+        && [ "$(ev_count -name 'ev.*' -o -name 'retry.*' -o -name 'failed.*')" -eq 0 ] \
+        && [ ! -s "$d/firstboot" ] && [ ! -s "$PID" ]
+}
+
+t65() {
+    # An image without addresses becomes WAN+LAN with addresses, WANGW, DNS and hostname by XML alone.
+    setup_sandbox t65
+    t6x_none_image
+    t6x_early_nics
+    t6x_early_ctx 'PASSWORD="Strong!Pass65"
+SSH_PUBLIC_KEY="'"$SSH_TEST_KEY"'"'
+    _t65_hash=$(xsel "//user[name='admin']/bcrypt-hash" "$xml_file")
+    run_early || return 1
+    [ "$(xsel '//interfaces/wan/if' "$xml_file")" = "vtnet0" ] \
+        && [ "$(xsel '//interfaces/wan/ipaddr' "$xml_file")" = "46.8.79.131" ] \
+        && [ "$(xsel '//interfaces/wan/subnet' "$xml_file")" = "24" ] \
+        && [ "$(xsel '//interfaces/wan/spoofmac' "$xml_file")" = "02:00:2e:08:4f:83" ] \
+        && [ "$(xsel '//interfaces/wan/gateway' "$xml_file")" = "WANGW" ] \
+        && [ "$(xsel '//interfaces/lan/if' "$xml_file")" = "vtnet1" ] \
+        && [ "$(xsel '//interfaces/lan/ipaddr' "$xml_file")" = "192.168.201.36" ] \
+        && [ "$(xsel '//interfaces/lan/subnet' "$xml_file")" = "24" ] \
+        && [ "$(xcount '//interfaces/lan/enable' "$xml_file")" -eq 1 ] \
+        && [ "$(xsel "//gateways/gateway_item[name='WANGW']/gateway" "$xml_file")" = "46.8.79.1" ] \
+        && [ "$(xsel '//gateways/defaultgw4' "$xml_file")" = "WANGW" ] \
+        && [ "$(xsel '//system/hostname' "$xml_file")" = "early-host" ] \
+        && [ "$(xsel '//system/dnsserver' "$xml_file")" = "9.9.9.9" ] || return 1
+    t6x_no_live_ops || return 1
+    grep -q "Early context finished" "$LOG" || return 1
+    # Nothing but config.xml was touched by the password/SSH settings of the context.
+    [ -n "$_t65_hash" ] && [ "$(xsel "//user[name='admin']/bcrypt-hash" "$xml_file")" = "$_t65_hash" ] \
+        && [ "$(xcount '//authorizedkeys' "$xml_file")" -eq 0 ] || return 1
+    # A second early run does not rewrite config.xml and adds no backup.
+    _t65_md5=$(file_md5 "$xml_file")
+    _t65_bk=$(find "$d/backup" -type f | wc -l | awk '{print $1}')
+    run_early || return 1
+    [ "$(file_md5 "$xml_file")" = "$_t65_md5" ] && t6x_no_live_ops \
+        && [ "$(find "$d/backup" -type f | wc -l | awk '{print $1}')" -eq "$_t65_bk" ]
+}
+
+t66() {
+    # After pfSense applied the early XML, the boot-service run finds the network unchanged
+    # and only does the remaining work (password, SSH).
+    setup_sandbox t66
+    t6x_none_image
+    t6x_early_nics
+    t6x_early_ctx 'PASSWORD="Strong!Pass66"'
+    run_early || return 1
+    # What interfaces_configure/system_routing_configure would have done.
+    add_iface vtnet0 "02:00:2e:08:4f:83" UP "WAN" "46.8.79.131" "255.255.255.0"
+    add_iface vtnet1 "02:00:c0:a8:c9:24" UP "LAN" "192.168.201.36" "255.255.255.0"
+    printf 'default\t46.8.79.1\twan\n' > "$MOCK_ROUTES_FILE"
+    printf 'early-host\n' > "$MOCK_HOSTNAME_FILE"
+    printf 'nameserver 9.9.9.9\n' > "$d/resolv.conf"
+    reset_counters
+    PFCTX_EVENT_TYPE=boot run_sandbox || return 1
+    [ "$(count_lines "$IFACE_LOG")" -eq 0 ] && [ "$(count_lines "$ROUTE_LOG")" -eq 0 ] \
+        && [ "$(count_lines "$RESTART_COUNT_FILE")" -eq 0 ] && [ "$(count_lines "$RELOAD_ALL_COUNT_FILE")" -eq 0 ] \
+        && [ "$(count_lines "$HOSTNAME_LOG")" -eq 0 ] \
+        && [ "$(count_lines "$CHANGEPASS_COUNT_FILE")" -eq 1 ] \
+        && [ "$(xsel '//interfaces/wan/ipaddr' "$xml_file")" = "46.8.79.131" ] \
+        && [ "$(xsel '//interfaces/lan/ipaddr' "$xml_file")" = "192.168.201.36" ]
+}
+
+t67() {
+    # Invalid network context and a missing context device change nothing and queue nothing.
+    setup_sandbox t67
+    t6x_none_image
+    t6x_early_nics
+    _t67_md5=$(file_md5 "$xml_file")
+    t6x_early_ctx 'ETH9_MAC="not-a-mac"'
+    sed -i.bak 's/^WAN_IF="ETH0"/WAN_IF="ETH9"/' "$d/mnt/context.sh"
+    if run_early; then return 1; fi
+    [ "$(file_md5 "$xml_file")" = "$_t67_md5" ] && t6x_no_live_ops || return 1
+    t6x_early_ctx ''
+    rm -f "$d/cd0"
+    run_early || return 1
+    [ "$(file_md5 "$xml_file")" = "$_t67_md5" ] && t6x_no_live_ops && grep -q "Early context skipped" "$LOG"
+}
+
+t68() {
+    # Early mode is chosen only by the command line: context.sh cannot switch it off or on.
+    setup_sandbox t68
+    t6x_none_image
+    t6x_early_nics
+    t6x_early_ctx 'PASSWORD="Strong!Pass68"
+_ctx_early=0
+PFCTX_EARLY=0'
+    run_early || return 1
+    t6x_no_live_ops || return 1
+    setup_sandbox t68b
+    t6x_none_image
+    t6x_early_nics
+    t6x_early_ctx 'PASSWORD="Strong!Pass68"
+_ctx_early=1'
+    run_sandbox || return 1
+    [ "$(count_lines "$IFACE_LOG")" -gt 0 ] && [ "$(count_lines "$CHANGEPASS_COUNT_FILE")" -eq 1 ]
+}
+
+
+t69() {
+    # The clone of an image with a static WAN in another subnet (the case of 0.5.01): the early run
+    # replaces address and gateway in config.xml only, so no live address change can drop the route.
+    setup_sandbox t69
+    add_iface vtnet0 "02:00:2e:08:4f:83" UP "WAN" "109.248.231.28" "255.255.255.0"
+    add_iface vtnet1 "02:00:c0:a8:c9:24" UP "" "" ""
+    printf 'default\t109.248.231.1\twan\n' > "$MOCK_ROUTES_FILE"
+    "$REAL_XMLSTARLET" ed -L \
+        -s "//interfaces" -t elem -n wan -v "" \
+        -s "//interfaces/wan" -t elem -n if -v "vtnet0" \
+        -s "//interfaces/wan" -t elem -n descr -v "WAN" \
+        -s "//interfaces/wan" -t elem -n enable -v "" \
+        -s "//interfaces/wan" -t elem -n ipaddr -v "109.248.231.28" \
+        -s "//interfaces/wan" -t elem -n subnet -v "24" \
+        -s "//interfaces/wan" -t elem -n gateway -v "WANGW" \
+        -s "/pfsense" -t elem -n gateways -v "" \
+        -s "//gateways" -t elem -n gateway_item -v "" \
+        -s "//gateways/gateway_item" -t elem -n interface -v "wan" \
+        -s "//gateways/gateway_item" -t elem -n gateway -v "109.248.231.1" \
+        -s "//gateways/gateway_item" -t elem -n name -v "WANGW" \
+        -s "//gateways" -t elem -n defaultgw4 -v "WANGW" \
+        "$xml_file"
+    t6x_early_ctx ''
+    run_early || return 1
+    [ "$(xsel '//interfaces/wan/ipaddr' "$xml_file")" = "46.8.79.131" ] \
+        && [ "$(xsel "//gateways/gateway_item[name='WANGW']/gateway" "$xml_file")" = "46.8.79.1" ] \
+        && [ "$(xcount "//gateways/gateway_item[name='WANGW']" "$xml_file")" -eq 1 ] \
+        && [ "$(xsel '//interfaces/lan/ipaddr' "$xml_file")" = "192.168.201.36" ] \
+        && [ "$(count_lines "$IFACE_LOG")" -eq 0 ] && [ "$(count_lines "$ROUTE_LOG")" -eq 0 ] \
+        && [ "$(cur_default_gw)" = "109.248.231.1" ] \
+        && [ "$(ev_count -name 'ev.*' -o -name 'retry.*' -o -name 'failed.*')" -eq 0 ] \
+        && ! grep -q "Default route changed during ifconfig" "$LOG"
+}
+
+t70() {
+    # Early mode trusts only its own successful mount: a failed mount or a foreign mount of the
+    # mount point is skipped even though a valid context.sh sits there; a pending apply intent too.
+    setup_sandbox t70
+    t6x_none_image
+    t6x_early_nics
+    t6x_early_ctx ''
+    _t70_md5=$(file_md5 "$xml_file")
+    if MOCK_MOUNT_FAIL=1 run_early; then :; else return 1; fi
+    [ "$(file_md5 "$xml_file")" = "$_t70_md5" ] && t6x_no_live_ops && grep -q "cannot mount" "$LOG" || return 1
+    MOCK_MOUNTED_LINE="/dev/other on $d/mnt (cd9660, local)" run_early || return 1
+    [ "$(file_md5 "$xml_file")" = "$_t70_md5" ] && t6x_no_live_ops && grep -q "already mounted by someone else" "$LOG" || return 1
+    printf 'pending=1\n' > "$d/pfcontext.apply.pending"
+    run_early || return 1
+    [ "$(file_md5 "$xml_file")" = "$_t70_md5" ] && grep -q "apply intent is pending" "$LOG"
+}
+
+t71() {
+    # A gateway outside the planned WAN subnet and a role that the plan would drop are refused
+    # before any write; config.xml and the backup directory stay as they were.
+    setup_sandbox t71
+    t6x_none_image
+    t6x_early_nics
+    t6x_early_ctx ''
+    sed -i.bak 's/^ETH0_GATEWAY=.*/ETH0_GATEWAY="192.0.2.1"/' "$d/mnt/context.sh"
+    _t71_md5=$(file_md5 "$xml_file")
+    _t71_bk=$(find "$d/backup" -type f | wc -l | awk '{print $1}')
+    run_early && return 1
+    [ "$(file_md5 "$xml_file")" = "$_t71_md5" ] && t6x_no_live_ops \
+        && [ "$(find "$d/backup" -type f | wc -l | awk '{print $1}')" -eq "$_t71_bk" ] \
+        && grep -q "not on-link" "$LOG" || return 1
+    setup_sandbox t71b
+    t6x_none_image
+    "$REAL_XMLSTARLET" ed -L -s "//interfaces" -t elem -n opt1 -v "" -s "//interfaces/opt1" -t elem -n if -v "vtnet7" \
+        -s "//interfaces/opt1" -t elem -n spoofmac -v "02:00:00:00:07:07" -s "//interfaces/opt1" -t elem -n ipaddr -v "10.7.0.1" \
+        -s "//interfaces/opt1" -t elem -n subnet -v "24" "$xml_file"
+    t6x_early_nics
+    t6x_early_ctx ''
+    _t71_md5=$(file_md5 "$xml_file")
+    run_early && return 1
+    [ "$(file_md5 "$xml_file")" = "$_t71_md5" ] && [ "$(xcount '//interfaces/opt1' "$xml_file")" -eq 1 ] && t6x_no_live_ops
+}
+
+t72() {
+    # The WAN gateway that remains after the early run must be enabled and on-link: an inherited
+    # off-link or disabled WANGW (no gateway in the context) stops the write.
+    for _t72_mode in offlink disabled defaultgw; do
+        setup_sandbox t72
+        t6x_none_image
+        t6x_early_nics
+        "$REAL_XMLSTARLET" ed -L \
+            -s "/pfsense" -t elem -n gateways -v "" \
+            -s "//gateways" -t elem -n gateway_item -v "" \
+            -s "//gateways/gateway_item" -t elem -n interface -v "wan" \
+            -s "//gateways/gateway_item" -t elem -n gateway -v "$([ "$_t72_mode" = offlink ] && echo 192.0.2.1 || echo 46.8.79.1)" \
+            -s "//gateways/gateway_item" -t elem -n name -v "WANGW" \
+            "$xml_file"
+        [ "$_t72_mode" != disabled ] || "$REAL_XMLSTARLET" ed -L -s "//gateways/gateway_item" -t elem -n disabled -v "" "$xml_file"
+        "$REAL_XMLSTARLET" ed -L -s "//interfaces/wan" -t elem -n gateway -v WANGW "$xml_file"
+        if [ "$_t72_mode" = defaultgw ]; then
+            # WAN has an on-link gateway of its own, but the system default points off-link.
+            "$REAL_XMLSTARLET" ed -L -u "//gateways/gateway_item/gateway" -v 46.8.79.1 \
+                -s "//gateways" -t elem -n gateway_item -v "" \
+                -s "//gateways/gateway_item[last()]" -t elem -n interface -v wan \
+                -s "//gateways/gateway_item[last()]" -t elem -n gateway -v 192.0.2.1 \
+                -s "//gateways/gateway_item[last()]" -t elem -n name -v WAN_OLD \
+                -s "//gateways" -t elem -n defaultgw4 -v WAN_OLD "$xml_file"
+        fi
+        t6x_early_ctx ''
+        sed -i.bak '/^ETH0_GATEWAY=/d;/^WAN_GATEWAY=/d' "$d/mnt/context.sh"
+        _t72_md5=$(file_md5 "$xml_file")
+        run_early && return 1
+        [ "$(file_md5 "$xml_file")" = "$_t72_md5" ] && t6x_no_live_ops && grep -q "missing, disabled or not on-link" "$LOG" || return 1
+    done
+}
+
 run_case 1  "Полная идемпотентность повторного неизменённого контекста" t01
 run_case 2  "Идемпотентность с WebGUI-форматированием и дополнительными тегами XML" t02
 run_case 3  "Неизменный контекст при наличии net.pid без пересборки и рестарта" t03
@@ -2848,6 +3099,14 @@ run_case 61 "TYPE, перекрытый WAN_IF/LAN_IF, не отнимает р�
 run_case 62 "OPT карты, ушедшей в wan/lan по WAN_IF, не бронируется: вытесненная получает opt1" t62
 run_case 63 "Классы ошибок WAN_IF/LAN_IF, формат MAC и запасной ETHERNETx_MAC" t63
 run_case 64 "Шлюз берётся с нового WAN после переназначения WAN_IF" t64
+run_case 65 "0.5.02: ранний режим по образу без адресов пишет роли, адреса, WANGW, DNS и имя хоста только в XML" t65
+run_case 66 "0.5.02: после раннего XML штатный запуск не меняет сеть и делает остальное" t66
+run_case 67 "0.5.02: неверный контекст и отсутствие носителя не меняют ничего и не ставят события" t67
+run_case 68 "0.5.02: ранний режим задаётся только аргументом, context.sh его не переключает" t68
+run_case 69 "0.5.02: клон образа со статическим WAN другой подсети получает адрес и шлюз только в XML, маршрут не затрагивается" t69
+run_case 70 "0.5.02: ранний режим пропускает неудачный или чужой mount и отложенное применение" t70
+run_case 71 "0.5.02: шлюз вне подсети WAN и удаление роли отклоняются до записи" t71
+run_case 72 "0.5.02: унаследованный выключенный или внешний по подсети шлюз WAN останавливает ранний режим" t72
 
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]

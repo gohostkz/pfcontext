@@ -60,6 +60,10 @@ _gi_dns_pending="${PFCTX_DNS_PENDING_FILE:-/var/run/pfcontext.dns.pending}"
 export PFCTX_RUN_LOCK PFCTX_RESIZE_LOCK PFCTX_EVENT_DIR PFCTX_PKG_BUSY_FILE
 
 # Words that mark a leaf element of config.xml as a secret; found ones are only reported.
+# Assigned roles on physical NICs; VLAN, bridge, lagg, tunnel and PPP devices are not touched.
+_GI_PHYS="/pfsense/interfaces/*[normalize-space(if)!='' and not(starts-with(if,'pptp') or starts-with(if,'l2tp') or starts-with(if,'lo') or starts-with(if,'pflog') or starts-with(if,'pfsync') or starts-with(if,'vlan') or contains(if,'.') or starts-with(if,'bridge') or starts-with(if,'lagg') or starts-with(if,'gif') or starts-with(if,'gre') or starts-with(if,'ovpn') or starts-with(if,'ipsec') or starts-with(if,'wg') or starts-with(if,'tun') or starts-with(if,'tap') or starts-with(if,'ppp') or starts-with(if,'qinq') or starts-with(if,'enc'))]"
+# What the image must not carry: addresses, spoofed MAC, gateways, static routes, DNS servers.
+_GI_NET_XP="${_GI_PHYS}/*[self::ipaddr or self::subnet or self::gateway or self::ipaddrv6 or self::subnetv6 or self::gatewayv6 or self::spoofmac] | /pfsense/gateways/gateway_item | /pfsense/gateways/defaultgw4 | /pfsense/gateways/defaultgw6 | /pfsense/staticroutes/route | /pfsense/system/dnsserver"
 _GI_SECRET_XP="//*[not(*) and normalize-space(.)!='' and not(ancestor::revision) and not(self::prv and parent::cert/refid=/pfsense/system/webgui/ssl-certref) and (self::prv or self::privatekey or self::presharedkey or self::pre-shared-key or self::shared_key or self::tls or self::ldap_bindpw or self::bindpw or self::radius_secret or self::secret or self::password or self::ddnsdomainkey or self::apikey or self::token or self::encryption_password or self::auth_pass or self::proxypass or self::keydata or self::passphrase or self::sha512-hash or self::md5-hash or self::nt-hash or ancestor::apikeys)]"
 
 _gi_fails=0
@@ -79,7 +83,8 @@ Usage:
   pfcontext-golden-image --all [options]  FULL preparation, then power off:
         - replaces the admin password with an unstored random one (irreversible)
         - clears admin SSH keys, anonymizes the config revision, resets a
-          disabled SNMP community, clears pfcontext one-time state, the context
+          disabled SNMP community, removes addresses, spoofmac, gateways,
+          static routes and DNS servers of physical WAN/LAN/OPT roles, clears pfcontext one-time state, the context
           log, root shell history and the pkg cache, writes the manifest,
           and powers the VM off
   pfcontext-golden-image --verify-clone   read-only checks on a deployed clone
@@ -236,11 +241,43 @@ gi_check_secrets() {
     fi
 }
 
-# Decide which config.xml edits are pending. Sets _gi_do_ak, _gi_do_rev, _gi_do_snmp (0/1).
+# Report what keeps addresses or routes that --all cannot remove on its own. Paths and counts only.
+# Args: none. Returns: 0. Side effects: prints results.
+gi_check_network() {
+    if ! pfctx_xml_count "$_GI_NET_XP" "$xml_file" >/dev/null; then
+        gi_res FAIL "cannot check addresses and routes in $xml_file"
+        return 0
+    fi
+    for _gcn_x in \
+        "/pfsense/interfaces/*[ipaddr='pppoe' or ipaddr='pptp' or ipaddr='l2tp' or ipaddr='ppp' or starts-with(if,'pppoe') or starts-with(if,'ppp') or starts-with(if,'pptp') or starts-with(if,'l2tp')]|an interface uses a PPP-type connection (/pfsense/interfaces/*/ipaddr)" \
+        "/pfsense/gateways/gateway_group|gateway groups refer to the gateways that are removed (/pfsense/gateways/gateway_group)" \
+        "/pfsense/filter/rule[normalize-space(gateway)!='']|a firewall rule selects a gateway (/pfsense/filter/rule/gateway)" \
+        "/pfsense/virtualip/vip|virtual IPs keep addresses (/pfsense/virtualip/vip)" \
+        "/pfsense/dhcpd/*[enable]|an enabled DHCP server depends on an interface address (/pfsense/dhcpd)" \
+        "/pfsense/dhcpdv6/*[enable or (normalize-space(ramode)!='' and ramode!='disabled')]|an enabled DHCPv6 server or Router Advertisements depend on an interface address (/pfsense/dhcpdv6)"; do
+        _gcn_xp="${_gcn_x%%|*}"
+        _gcn_msg="${_gcn_x#*|}"
+        if ! _gcn_n=$(pfctx_xml_count "$_gcn_xp" "$xml_file"); then
+            gi_res FAIL "cannot check ${_gcn_xp} in $xml_file"
+        elif [ "$_gcn_n" -ne 0 ]; then
+            gi_res FAIL "${_gcn_msg}: ${_gcn_n}; it is not removed automatically, handle it first"
+        fi
+    done
+    for _gcn_xp in /pfsense/nat/rule /pfsense/nat/outbound/rule /pfsense/aliases/alias "/pfsense/dhcpd/*/staticmap" "/pfsense/dhcpdv6/*/staticmap" /pfsense/unbound/hosts /pfsense/dnsmasq/hosts "/pfsense/interfaces/*[starts-with(if,'vlan') or contains(if,'.') or starts-with(if,'bridge') or starts-with(if,'lagg')]"; do
+        _gcn_n=$(pfctx_xml_count "$_gcn_xp" "$xml_file") || continue
+        [ "$_gcn_n" -eq 0 ] || gi_res WARN "config.xml keeps ${_gcn_n} entry(ies) that can hold addresses of this template: ${_gcn_xp%%\[*} (not removed)"
+    done
+    return 0
+}
+
+# Decide which config.xml edits are pending. Sets _gi_do_ak, _gi_do_rev, _gi_do_snmp, _gi_do_net (0/1).
 gi_plan_xml() {
     _gi_do_ak=0
     _gi_do_rev=0
     _gi_do_snmp=0
+    _gi_do_net=0
+    _gpx_n=$(pfctx_xml_count "$_GI_NET_XP" "$xml_file") || _gpx_n=0
+    [ "${_gpx_n:-0}" = "0" ] || _gi_do_net=1
     _gpx_n=$(xml sel -t -v "count(/pfsense/system/user/authorizedkeys)" "$xml_file" 2>/dev/null) || _gpx_n=0
     [ "${_gpx_n:-0}" = "0" ] || _gi_do_ak=1
     for _gpx_e in username description; do
@@ -294,6 +331,7 @@ gi_checks() {
     fi
     gi_check_install_state
     gi_check_secrets
+    gi_check_network
     if [ "$K_PASS" -eq 1 ]; then
         gi_res INFO "admin password is kept (--keep-admin-password): clones without PASSWORD in the context keep the template password"
         if ! gi_hash_valid "$(gi_admin_hash "$xml_file")"; then
@@ -307,6 +345,7 @@ gi_checks() {
     [ "$_gi_do_ak" -eq 0 ] || gi_res INFO "config.xml: admin SSH keys will be cleared"
     [ "$_gi_do_rev" -eq 0 ] || gi_res INFO "config.xml: revision username/description will be anonymized"
     [ "$_gi_do_snmp" -eq 0 ] || gi_res INFO "config.xml: the disabled SNMP community will be reset to public"
+    [ "$_gi_do_net" -eq 0 ] || gi_res INFO "config.xml: interface addresses, MAC spoofing, gateways, static routes and DNS servers will be removed (the context sets them on a clone)"
     for _gc_old in "${LOG}".[0-9]* "${LOG}".*.bz2; do
         [ -e "$_gc_old" ] || continue
         gi_res WARN "old rotated log $_gc_old stays in the image (not removed)"
@@ -392,7 +431,7 @@ gi_reset_admin_password() {
 # through the shared atomic commit. Args: none. Returns: 0 on success or nothing to do, 1 on failure.
 gi_edit_config() {
     gi_plan_xml
-    if [ "$_gi_do_ak" -eq 0 ] && [ "$_gi_do_rev" -eq 0 ] && [ "$_gi_do_snmp" -eq 0 ]; then
+    if [ "$_gi_do_ak" -eq 0 ] && [ "$_gi_do_rev" -eq 0 ] && [ "$_gi_do_snmp" -eq 0 ] && [ "$_gi_do_net" -eq 0 ]; then
         gi_res OK "config.xml already clean; not rewritten"
         return 0
     fi
@@ -408,6 +447,9 @@ gi_edit_config() {
             xml ed -L -u "/pfsense/revision/${_gec_e}" -v "$_gi_rev_text" "$_gec_work" || { gi_err "xml ed failed (revision)"; return 1; }
         done
     fi
+    if [ "$_gi_do_net" -eq 1 ]; then
+        xml ed -L -d "$_GI_NET_XP" "$_gec_work" || { gi_err "xml ed failed (network)"; return 1; }
+    fi
     if [ "$_gi_do_snmp" -eq 1 ]; then
         xml ed -L -u "/pfsense/snmpd/rocommunity" -v "public" "$_gec_work" || { gi_err "xml ed failed (snmpd)"; return 1; }
     fi
@@ -420,7 +462,7 @@ gi_edit_config() {
         gi_err "config.xml was not saved (commit state: ${XML_COMMIT_STATE:-unknown})"
         return 1
     fi
-    gi_res OK "config.xml updated (admin SSH keys, revision, SNMP community)"
+    gi_res OK "config.xml updated (admin SSH keys, revision, SNMP community, interface addresses, gateways, routes, DNS servers)"
     gi_log "INFO" "golden-image" "CHANGED" 0 "config.xml sanitized for the image"
     return 0
 }
@@ -501,7 +543,7 @@ gi_run_all() {
         gi_err "the template is not ready; nothing was changed"
         exit 1
     fi
-    echo "Plan: clear pfcontext one-time state, context log, root history, pkg cache and admin SSH keys; anonymize the config revision; write the manifest"
+    echo "Plan: remove addresses, spoofmac, gateways, static routes and DNS servers of physical roles; clear pfcontext one-time state, context log, root history, pkg cache and admin SSH keys; anonymize the config revision; write the manifest"
     [ "$K_PASS" -eq 1 ] || echo "WARNING: admin password will be replaced with an unstored random password (irreversible) and admin SSH keys will be cleared. Clones will require PASSWORD, PASSWORD_ROOT, or SSH_PUBLIC_KEY from OpenNebula context (otherwise only console password reset is available). Existing /cf/conf/backup/* files (including the backup created by ChangePassTool) will still retain previous hashes unless removed separately."
     [ "$K_NOPOWER" -eq 0 ] || echo "WARNING: --no-poweroff: the VM stays running. Do not reboot it and do not close this session before running: shutdown -p now"
     if [ "$K_DRY" -eq 1 ]; then

@@ -59,6 +59,17 @@ CONTEXT_DEV="/dev/cd0"
 CONTEXT_FILE="$CONTEXT_MOUNT/context.sh"
 xml_file="/cf/conf/config.xml"
 
+# Early mode (only from the command line, never from context.sh): called by
+# /etc/rc.custom_boot_early before pfSense reads config.xml. It plans the network from
+# the context and writes only config.xml (roles, addresses, WAN gateway, DNS, hostname);
+# no ifconfig, route, password, service, reload, queue, retry or first-boot work.
+_ctx_early=0
+if [ "${1:-}" = "--early" ]; then
+    _ctx_early=1
+    PFCTX_EVENT_TYPE="early-boot"
+    export PFCTX_EVENT_TYPE
+fi
+
 # Locate and source a module from modules/<name> if sentinel function <cmd> is not yet defined.
 # Args: $1 - module filename, $2 - sentinel function name. Returns: 0 if loaded, 1 if not found.
 _ctx_load_module() {
@@ -158,6 +169,15 @@ export PFCTX_VERSION PFCTX_RUN_ID PFCTX_RERUN_COUNT PFCTX_MAX_RERUNS PFCTX_RUN_L
        PFCTX_PKG_BUSY_FILE PFCTX_BOOTING_FILE PFCTX_RESIZE_LOCK PFCTX_RESOLV_CONF PFCTX_VAR_ETC_DIR PFCTX_MAX_DNS_SERVERS \
        PFCTX_PFSENSE_INC_DIR PFCTX_DNS_RELOAD_CMD PFCTX_DNS_PHP_BIN PFCTX_DNS_PENDING_FILE PFCTX_APPLY_PENDING_FILE PFCTX_BACKUP_KEEP PFCTX_REQUIRE_DNS_RELOAD PFCTX_LOG_DEBUG
 
+# Early mode owns its mount of the context device: release it on every exit path, signals included.
+# Only a mount of CONTEXT_DEV on CONTEXT_MOUNT is released. Args: none. Returns: 0.
+_ctx_early_umount() {
+    [ "${_ctx_early:-0}" -eq 1 ] && [ "${_ctx_did_mount:-0}" -eq 1 ] || return 0
+    mount 9>&- 2>/dev/null | grep -Fq "$CONTEXT_DEV on $CONTEXT_MOUNT " || return 0
+    umount "$CONTEXT_MOUNT" 9>&- >/dev/null 2>&1 || pfctx_log "WARN" "ContextOnly" "ERROR" 1 "Early context: cannot unmount $CONTEXT_MOUNT"
+    return 0
+}
+
 # Clean up temporary snapshot/staging/lock resources on normal exit or fatal error.
 # Args: none. Side effects: removes XML_BASELINE_FILE, network snapshot dir, and module temps; releases fd 9.
 _ctx_on_exit() {
@@ -171,6 +191,7 @@ _ctx_on_exit() {
         rm -f "$_ctx_apply_prior_file" 2>/dev/null || true
     fi
     [ -n "${XML_BASELINE_FILE:-}" ] && rm -f "$XML_BASELINE_FILE" 2>/dev/null || true
+    _ctx_early_umount
     pfctx_flock_release 9 _pfctx_rl
 }
 
@@ -272,6 +293,7 @@ _ctx_on_signal() {
     if [ "${_ctx_apply_keep_prior:-0}" -eq 0 ] && [ -n "${_ctx_apply_prior_file:-}" ]; then
         rm -f "$_ctx_apply_prior_file" 2>/dev/null || true
     fi
+    _ctx_early_umount
     pfctx_flock_release 9 _pfctx_rl
     trap - EXIT INT TERM
     exit 130
@@ -490,7 +512,29 @@ _ctx_release_and_check_late() {
 
 # Acquire /var/run/pfcontext.lock (fd 9) before creating any XML copies or touching runtime state.
 # On exec() re-run within the same PID (PFCTX_LOCK_INHERITED=$$), fd 9 is already open and held.
-if [ "${PFCTX_LOCK_INHERITED:-}" = "$$" ] && [ -n "${_pfctx_rl_dir:-}" ]; then
+if [ "${_ctx_early:-0}" -eq 1 ]; then
+    # Early mode never queues, claims or retries events and leaves PFCTX_LOCK_INHERITED unset,
+    # so no failure path below writes retry/failed state; the boot service repeats the work.
+    if pfctx_pkg_is_busy "$PFCTX_PKG_BUSY_FILE"; then
+        pfctx_log "INFO" "ContextOnly" "SKIPPED" 0 "Early context skipped: package transaction in progress"
+        exit 0
+    fi
+    if [ ! -e "$CONTEXT_DEV" ]; then
+        pfctx_log "INFO" "ContextOnly" "SKIPPED" 0 "Early context skipped: $CONTEXT_DEV not present"
+        exit 0
+    fi
+    if [ -e "$PFCTX_APPLY_PENDING_FILE" ] || [ -L "$PFCTX_APPLY_PENDING_FILE" ]; then
+        pfctx_log "INFO" "ContextOnly" "SKIPPED" 0 "Early context skipped: an apply intent is pending; the boot service handles it"
+        exit 0
+    fi
+    _ctx_lrc=0
+    pfctx_flock_acquire "$PFCTX_RUN_LOCK" 0 9 _pfctx_rl 0644 || _ctx_lrc=$?
+    if [ "$_ctx_lrc" -ne 0 ]; then
+        pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "Early context skipped: run lock $PFCTX_RUN_LOCK not available (rc=$_ctx_lrc)"
+        exit 0
+    fi
+    pfctx_log "INFO" "ContextOnly" "OK" 0 "Acquired run lock $PFCTX_RUN_LOCK (event=${PFCTX_EVENT_TYPE})"
+elif [ "${PFCTX_LOCK_INHERITED:-}" = "$$" ] && [ -n "${_pfctx_rl_dir:-}" ]; then
     pfctx_log "INFO" "ContextOnly" "OK" 0 "Re-running ContextOnly for deferred event (rerun=${PFCTX_RERUN_COUNT}/${PFCTX_MAX_RERUNS}, event=${PFCTX_EVENT_TYPE})"
 else
     if pfctx_pkg_is_busy "$PFCTX_PKG_BUSY_FILE"; then
@@ -597,7 +641,7 @@ fi
 # Do not let a separate event bypass the backoff for an unfinished apply.
 # Keep any claimed events as inflight so they remain actionable when due.
 _ctx_direct_apply_retry=0
-if pfctx_apply_pending_delayed "$PFCTX_APPLY_PENDING_FILE" "$PFCTX_EVENT_DIR" "$(pfctx_now_epoch)"; then
+if [ "${_ctx_early:-0}" -eq 0 ] && pfctx_apply_pending_delayed "$PFCTX_APPLY_PENDING_FILE" "$PFCTX_EVENT_DIR" "$(pfctx_now_epoch)"; then
     # A direct invocation may retry immediately, but it must claim the
     # existing retry so a failure advances its attempt count.
     if [ "$PFCTX_EVENT_TYPE" = manual ] && [ -z "${PFCTX_CLAIMED_EVENTS:-}" ] \
@@ -630,6 +674,11 @@ trap '_ctx_on_signal TERM' TERM
 # A surviving apply intent can indicate a SIGKILL after XML rename and before
 # cache invalidation. Clear that cache under config.lock before any pfSense PHP
 # API, including ChangePassTool, can read and subsequently write stale data.
+if [ "${_ctx_early:-0}" -eq 1 ] && { [ -e "$PFCTX_APPLY_PENDING_FILE" ] || [ -L "$PFCTX_APPLY_PENDING_FILE" ]; }; then
+    # An apply intent appeared after the first check: leave everything to the boot service.
+    pfctx_log "INFO" "ContextOnly" "SKIPPED" 0 "Early context skipped: an apply intent is pending; the boot service handles it"
+    exit 0
+fi
 if [ -f "$PFCTX_APPLY_PENDING_FILE" ] && [ ! -L "$PFCTX_APPLY_PENDING_FILE" ]; then
     _ctx_early_cache="${PFCTX_CONFIG_CACHE:-/tmp/config.cache}"
     if [ -e "$_ctx_early_cache" ] || [ -L "$_ctx_early_cache" ]; then
@@ -733,12 +782,26 @@ fi
 mkdir -p "$CONTEXT_MOUNT" 2>/dev/null || true
 _ctx_mount_rc=0
 _ctx_did_mount=0
+if [ "${_ctx_early:-0}" -eq 1 ] && mount 9>&- | grep -q "on $CONTEXT_MOUNT "; then
+    # Early mode trusts only its own mount of the context device.
+    pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "Early context skipped: $CONTEXT_MOUNT is already mounted by someone else"
+    rm -f "$backup_xml_file" "${XML_BASELINE_FILE:-}" 2>/dev/null || true
+    exit 0
+fi
 if ! mount 9>&- | grep -q "on $CONTEXT_MOUNT "; then
+    # Claim ownership before mount(8) runs, so a signal right after it still releases the mount.
+    [ "${_ctx_early:-0}" -eq 1 ] && _ctx_did_mount=1
     if mount -t cd9660 "$CONTEXT_DEV" "$CONTEXT_MOUNT" 9>&- >/dev/null 2>&1; then
         _ctx_did_mount=1
     else
         _ctx_mount_rc=$?
+        [ "${_ctx_early:-0}" -eq 1 ] && _ctx_did_mount=0
     fi
+fi
+if [ "${_ctx_early:-0}" -eq 1 ] && [ "$_ctx_did_mount" -ne 1 ]; then
+    pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "Early context skipped: cannot mount $CONTEXT_DEV (rc=$_ctx_mount_rc); the boot service retries"
+    rm -f "$backup_xml_file" "${XML_BASELINE_FILE:-}" 2>/dev/null || true
+    exit 0
 fi
 
 # Mount the CD-ROM if it is not mounted yet
@@ -757,7 +820,7 @@ for _pfctx_pv in PATH TMPDIR CONTEXT_MOUNT CONTEXT_DEV CONTEXT_FILE xml_file bac
                  PFCTX_ERROR_CLASS PFCTX_ERROR_REASON \
                  PFCTX_VERSION PFCTX_LOCK_INHERITED PFCTX_MODULES_DIR PFCTX_CLAIMED_EVENTS PFCTX_CLAIM_GEN \
                  PFCTX_NET_SNAPSHOT_DIR PFCTX_NET_JOURNAL PFCTX_RECOVERY_STATE _ctx_network_committed _ctx_primary_sync _ctx_keep_snapshot _ctx_direct_apply_retry \
-                 _pfctx_rl_dir _pfctx_rl_pid _ctx_did_mount \
+                 _pfctx_rl_dir _pfctx_rl_pid _ctx_did_mount _ctx_early \
                  _ctx_pid_fp_start _ctx_if_fp_start _PFCTX_PARENT_EXIT_TRAP _PFCTX_PARENT_INT_TRAP _PFCTX_PARENT_TERM_TRAP; do
     eval "if [ \"\${${_pfctx_pv}+set}\" = set ]; then _pfctx_s_${_pfctx_pv}=1; _pfctx_v_${_pfctx_pv}=\$${_pfctx_pv}; else _pfctx_s_${_pfctx_pv}=0; _pfctx_v_${_pfctx_pv}=; fi"
 done
@@ -781,7 +844,7 @@ if [ -f "$CONTEXT_FILE" ] && [ ! -L "$CONTEXT_FILE" ]; then
                      PFCTX_ERROR_CLASS PFCTX_ERROR_REASON \
                      PFCTX_VERSION PFCTX_LOCK_INHERITED PFCTX_MODULES_DIR PFCTX_CLAIMED_EVENTS PFCTX_CLAIM_GEN \
                      PFCTX_NET_SNAPSHOT_DIR PFCTX_NET_JOURNAL PFCTX_RECOVERY_STATE _ctx_network_committed _ctx_primary_sync _ctx_keep_snapshot _ctx_direct_apply_retry \
-                     _pfctx_rl_dir _pfctx_rl_pid _ctx_did_mount \
+                     _pfctx_rl_dir _pfctx_rl_pid _ctx_did_mount _ctx_early \
                      _ctx_pid_fp_start _ctx_if_fp_start _PFCTX_PARENT_EXIT_TRAP _PFCTX_PARENT_INT_TRAP _PFCTX_PARENT_TERM_TRAP; do
         eval "if [ \"\$_pfctx_s_${_pfctx_pv}\" = 1 ]; then ${_pfctx_pv}=\"\$_pfctx_v_${_pfctx_pv}\"; else unset ${_pfctx_pv}; fi"
     done
@@ -871,7 +934,7 @@ fi
 
 _ctx_ssh_ready_hash=""
 _ctx_ssh_input_hash=""
-if [ -n "$SSH_PUBLIC_KEY" ]; then
+if [ -n "$SSH_PUBLIC_KEY" ] && [ "${_ctx_early:-0}" -eq 0 ]; then
     _ctx_ssh_input_hash=$(printf '%s' "$SSH_PUBLIC_KEY" | php -r 'echo hash("sha256", stream_get_contents(STDIN));') || _ctx_ssh_input_hash=""
 fi
 _ctx_ssh_key_hash=$(pfctx_event_read_field "$PFCTX_APPLY_PENDING_FILE" ssh_key_hash)
@@ -1538,6 +1601,21 @@ EOF
                 if ! pfctx_net_iface_exists "$_pl_if"; then
                     pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "Interface $_pl_if (MAC=$_pl_mac) detached before configuration; skipping stale interface"
                     _detached_midrun_roles="${_detached_midrun_roles}${_detached_midrun_roles:+ }${_pl_net}"
+                    if [ "${_ctx_early:-0}" -eq 1 ]; then
+                        XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
+                        break
+                    fi
+                    continue
+                fi
+                if [ "${_ctx_early:-0}" -eq 1 ]; then
+                    _ctx_e_mac=$(printf '%s' "$_pl_mac" | tr '[:upper:]' '[:lower:]')
+                    if [ -n "$_ctx_e_mac" ] && [ "$(pfctx_net_iface_mac "$_pl_if")" != "$_ctx_e_mac" ]; then
+                        pfctx_log "WARN" "ContextOnly" "SKIPPED" 1 "Early context: MAC mismatch on $_pl_if; nothing is written"
+                        XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
+                        break
+                    fi
+                    # Early mode: pfSense applies the addresses from config.xml itself.
+                    added_if_count=$((added_if_count + 1))
                     continue
                 fi
                 _ctx_if_rc=0
@@ -1565,6 +1643,13 @@ EOF
                 case " $_detached_midrun_roles " in
                     *" $_mr "*) _mr_keep=0 ;;
                 esac
+                if [ "$_mr_keep" -eq 0 ] && [ "${_ctx_early:-0}" -eq 1 ]; then
+                    # Early mode never drops a configured role: a partial plan means the context
+                    # and the NICs disagree, which the boot service resolves with live state.
+                    XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
+                    pfctx_log "WARN" "ContextOnly" "SKIPPED" 1 "Early context refuses to remove role $_mr; nothing is written"
+                    break
+                fi
                 if [ "$_mr_keep" -eq 0 ]; then
                     if ! xml ed -L -d "//interfaces/${_mr}" "$backup_xml_file" >/dev/null 2>&1; then
                         XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
@@ -1673,7 +1758,7 @@ pfctx_net_gw_checkpoint "after_ifconfig" >/dev/null
 # DNS (collected and pre-validated from ETHx_DNS / ETHERNETx_DNS; preserves third-party XML/DHCP settings)
 if [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ] && [ -n "${PFCTX_DNS_LIST:-}" ]; then
     _dns_res_rc=0
-    pfctx_dns_apply_resolvconf "$backup_xml_file" "$PFCTX_DNS_LIST" "$PFCTX_RESOLV_CONF" "$PFCTX_VAR_ETC_DIR" || _dns_res_rc=$?
+    [ "${_ctx_early:-0}" -eq 1 ] || pfctx_dns_apply_resolvconf "$backup_xml_file" "$PFCTX_DNS_LIST" "$PFCTX_RESOLV_CONF" "$PFCTX_VAR_ETC_DIR" || _dns_res_rc=$?
     if [ "$_dns_res_rc" -eq 1 ]; then
         XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
         pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Failed updating $PFCTX_RESOLV_CONF"
@@ -1704,7 +1789,7 @@ if [ -n "${SET_HOSTNAME:-}" ] && [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${C
         pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Invalid SET_HOSTNAME value '$SET_HOSTNAME', refusing hostname update"
     else
     _hn_cur=$(pfctx_net_get_hostname)
-    if [ "$_hn_cur" != "$SET_HOSTNAME" ]; then
+    if [ "${_ctx_early:-0}" -eq 0 ] && [ "$_hn_cur" != "$SET_HOSTNAME" ]; then
         # Journal intent before the child can mutate state and deliver a signal.
         if ! pfctx_net_record_change "HOSTNAME|${_hn_cur}|${SET_HOSTNAME}"; then
             XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
@@ -1941,7 +2026,9 @@ if [ -n "${_pfctx_pw_root:-${PASSWORD_ROOT:-}}" ]; then
 fi
 unset _pfctx_pw _pfctx_pw_root
 # Password admin (playback)
-if [ -n "${_ctx_target_pw:-}" ]; then
+if [ "${_ctx_early:-0}" -eq 1 ]; then
+    : # Early mode never touches the password; the boot service applies it.
+elif [ -n "${_ctx_target_pw:-}" ]; then
     old_hash=""
     xml_sel_rc=0
     old_hash=$(xml sel -t -m "//user[name='admin']" -v "bcrypt-hash" -n "$backup_xml_file" 2>/dev/null) || xml_sel_rc=$?
@@ -2247,7 +2334,29 @@ else
             _gw_rec_old="$_gw_snap_orig"
         fi
         _gw_route_ok=1
-        if [ "$current_gw" != "$WAN_GATEWAY" ]; then
+        if [ "${_ctx_early:-0}" -eq 1 ]; then
+            # Early mode: pfSense installs the default route from the gateway written to config.xml,
+            # so the gateway must be reachable from the planned WAN address (on-link), or nothing is written.
+            _gw_e_ok=0
+            if [ -n "${_plan_file:-}" ] && [ -f "$_plan_file" ]; then
+                _gw_e_line=$(awk -F'|' '$1=="wan" {print $4 "|" $6; exit}' "$_plan_file")
+                _gw_e_ip=${_gw_e_line%%|*}; _gw_e_pf=${_gw_e_line#*|}
+                if [ -n "$_gw_e_ip" ] && [ -n "$_gw_e_pf" ]; then
+                    _gw_e_ok=$(awk -v a="$_gw_e_ip" -v g="$WAN_GATEWAY" -v p="$_gw_e_pf" 'BEGIN {
+                        n = split(a, x, "."); m = split(g, y, ".")
+                        if (n != 4 || m != 4 || p < 1 || p > 32) { print 0; exit }
+                        sz = 2 ^ (32 - p)
+                        ai = ((x[1] * 256 + x[2]) * 256 + x[3]) * 256 + x[4]
+                        gi = ((y[1] * 256 + y[2]) * 256 + y[3]) * 256 + y[4]
+                        print (int(ai / sz) == int(gi / sz) && ai != gi) ? 1 : 0 }')
+                fi
+            fi
+            if [ "$_gw_e_ok" != "1" ]; then
+                _gw_route_ok=0
+                XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
+                pfctx_log "WARN" "ContextOnly" "SKIPPED" 1 "Early context: gateway $WAN_GATEWAY is not on-link for the planned WAN address; nothing is written"
+            fi
+        elif [ "$current_gw" != "$WAN_GATEWAY" ]; then
             _gw_signal=""
             pfctx_log "INFO" "ContextOnly" "OK" 0 "Current default gateway: ${current_gw:-"(none)"} differs from desired: $WAN_GATEWAY — updating route"
             if ! pfctx_net_record_change "ROUTE|${_gw_rec_old:-}|${WAN_GATEWAY}"; then
@@ -2471,7 +2580,7 @@ _ctx_apply_write_started=0
 _ctx_apply_had_prior=0
 _ctx_apply_keep_prior=0
 _ctx_apply_prior_file=""
-if [ "${PASSWORD_SYNC_FAILED:-NO}" != "YES" ] && [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ]; then
+if [ "${_ctx_early:-0}" -eq 0 ] && [ "${PASSWORD_SYNC_FAILED:-NO}" != "YES" ] && [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ]; then
     _ctx_dp_pre_rc=0
     pfctx_dns_pending_check "$PFCTX_DNS_PENDING_FILE" || _ctx_dp_pre_rc=$?
     case "$_ctx_dp_pre_rc" in
@@ -2513,6 +2622,35 @@ if [ "${PASSWORD_SYNC_FAILED:-NO}" != "YES" ] && [ "${XML_SYNC_FAILED:-NO}" != "
         fi
     fi
 fi
+# Early mode: the gateway that the WAN will really use (also an inherited one) must be enabled
+# and on-link for the planned WAN address; otherwise nothing is written.
+if [ "${_ctx_early:-0}" -eq 1 ] && [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ] \
+    && [ -n "${_plan_file:-}" ] && [ -f "$_plan_file" ]; then
+    _ge_line=$(awk -F'|' '$1=="wan" {print $4 "|" $6; exit}' "$_plan_file")
+    _ge_ip=${_ge_line%%|*}; _ge_pf=${_ge_line#*|}
+    # Both the WAN gateway and the system IPv4 default (defaultgw4) that pfSense will pick.
+    _ge_names=$(xml sel -t -v "//interfaces/wan/gateway" -n -v "//gateways/defaultgw4" "$backup_xml_file" 2>/dev/null | sort -u || true)
+    for _ge_name in $_ge_names; do
+        [ -n "$_ge_ip" ] || break
+        case "$_ge_name" in -|*[!A-Za-z0-9_.-]*) continue ;; esac
+        _ge_if=$(xml sel -t -v "//gateways/gateway_item[name='${_ge_name}']/interface" "$backup_xml_file" 2>/dev/null || true)
+        # A default on another interface or a dynamic one does not depend on the planned WAN address.
+        [ -z "$_ge_if" ] || [ "$_ge_if" = "wan" ] || continue
+        _ge_gw=$(xml sel -t -v "//gateways/gateway_item[name='${_ge_name}' and not(disabled)]/gateway" "$backup_xml_file" 2>/dev/null || true)
+        _ge_ok=$(awk -v a="$_ge_ip" -v g="$_ge_gw" -v p="$_ge_pf" 'BEGIN {
+            n = split(a, x, "."); m = split(g, y, ".")
+            if (n != 4 || m != 4 || p < 1 || p > 32) { print 0; exit }
+            sz = 2 ^ (32 - p)
+            ai = ((x[1] * 256 + x[2]) * 256 + x[3]) * 256 + x[4]
+            gi = ((y[1] * 256 + y[2]) * 256 + y[3]) * 256 + y[4]
+            print (int(ai / sz) == int(gi / sz) && ai != gi) ? 1 : 0 }')
+        if [ "$_ge_ok" != "1" ]; then
+            XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
+            pfctx_log "WARN" "ContextOnly" "SKIPPED" 1 "Early context: WAN gateway ${_ge_name} is missing, disabled or not on-link for the planned address; nothing is written"
+            break
+        fi
+    done
+fi
 # 2. Sync config.xml (if there are changes)
 # shellcheck disable=SC1091
 . /etc/context.d/modules/sync-conf.sh
@@ -2532,7 +2670,7 @@ if [ "${XML_COMMIT_STATE:-}" = "NOT_SAVED" ]; then
             pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Failed cleaning transient DNS pending marker $PFCTX_DNS_PENDING_FILE after NOT_SAVED"
         fi
     fi
-elif [ "${PASSWORD_SYNC_FAILED:-NO}" != "YES" ] && [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ]; then
+elif [ "${_ctx_early:-0}" -eq 0 ] && [ "${PASSWORD_SYNC_FAILED:-NO}" != "YES" ] && [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ]; then
     case "${XML_COMMIT_STATE:-}" in
         SAVED|UNCHANGED|"")
             _ctx_dp_post_rc=0
@@ -2566,6 +2704,23 @@ elif [ "${PASSWORD_SYNC_FAILED:-NO}" != "YES" ] && [ "${XML_SYNC_FAILED:-NO}" !=
 fi
 export RC_RELOAD_ALL RC_RELOAD_IFACE RC_RELOAD_DNS
 _ctx_gw_pre_reload=$(pfctx_net_gw_checkpoint "after_xml_sync")
+# Early mode ends here: config.xml is saved (or proven unchanged); the boot service applies
+# everything else (live state, password, SSH, services, first boot) and finds the network unchanged.
+# It never reaches the live rollback: nothing live was changed, so there is nothing to roll back.
+if [ "${_ctx_early:-0}" -eq 1 ]; then
+    if [ "${XML_COMMIT_STATE:-}" = "SAVED" ] || [ "${XML_COMMIT_STATE:-}" = "UNCHANGED" ]; then
+        if [ "${CONTEXT_ERROR:-NO}" != "YES" ] && [ "${XML_SYNC_FAILED:-NO}" != "YES" ]; then
+            pfctx_log "INFO" "ContextOnly" "OK" 0 "Early context finished (xml=${XML_COMMIT_STATE}, planned interfaces: ${added_if_count:-0})"
+            exit 0
+        fi
+    fi
+    case "${XML_COMMIT_STATE:-}" in
+        SAVED|UNCHANGED|SAVED_UNVERIFIED|UNKNOWN) : ;;
+        *) rm -f "$backup_xml_file" 2>/dev/null || true ;;
+    esac
+    pfctx_log "WARN" "ContextOnly" "SKIPPED" 1 "Early context not applied (xml=${XML_COMMIT_STATE:-unknown}); the boot service applies the context"
+    exit 1
+fi
 # Targeted recovery / XML_COMMIT_STATE policy dispatch (before service reload):
 # - NOT_SAVED (or failure before save): roll back only current-run runtime changes safely;
 # - SAVED_UNVERIFIED / UNKNOWN: inspect or keep diagnostics, NEVER roll back blindly or reload services.

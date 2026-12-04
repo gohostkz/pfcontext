@@ -142,7 +142,8 @@ _sync_on_signal() {
 # immediately after the child has replaced XML and before the shell resumes.
 # Args: $1 - staging file, $2 - destination. Returns: mv status; sets XML_COMMIT_STATE.
 _sync_replace_xml() {
-    if [ "${_ctx_primary_sync:-0}" -eq 1 ] && [ -n "${_PFCTX_PARENT_TERM_TRAP:-}" ] && [ -n "${PFCTX_APPLY_PENDING_FILE:-}" ]; then
+    # Early mode (ContextOnly --early) reloads nothing, so it leaves no apply intent behind.
+    if [ "${_ctx_primary_sync:-0}" -eq 1 ] && [ "${_ctx_early:-0}" -eq 0 ] && [ -n "${_PFCTX_PARENT_TERM_TRAP:-}" ] && [ -n "${PFCTX_APPLY_PENDING_FILE:-}" ]; then
         _ctx_apply_write_started=1
         if ! pfctx_apply_pending_write "$PFCTX_APPLY_PENDING_FILE" "$_cc_src_hash" "${RC_RELOAD_ALL:-NO}" "${RC_RELOAD_IFACE:-NO}" \
             "${_ctx_ssh_key_hash:-}" "$_cc_expect"; then
