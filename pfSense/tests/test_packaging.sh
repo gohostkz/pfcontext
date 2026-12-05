@@ -233,8 +233,7 @@ t01() {
         && grep -q 'pkg delete' "$INSTALL_DOC" \
         && grep -q 'pkg add -f' "$INSTALL_DOC" \
         && grep -q 'pkg update -f -r pfcontext-local' "$INSTALL_DOC" \
-        && grep -q 'pkg which -q /etc/rc.initial' "$INSTALL_DOC" \
-        && grep -q 'PFCTL=NO' "$INSTALL_DOC" \
+        && grep -q 'PFCTL=NO' "$OPS_DOC" \
         && grep -q 'pfcontext-local.conf' "$INSTALL_DOC"
 }
 

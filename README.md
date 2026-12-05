@@ -37,7 +37,7 @@ All variables, their values and what is ignored: [pfSense/CONTEXT.md](pfSense/CO
 | --- | --- |
 | [pfSense/CONTEXT.md](pfSense/CONTEXT.md) | Context variables: network, system, firewall, ignored OpenNebula variables, trust |
 | [pfSense/INSTALL.md](pfSense/INSTALL.md) | Install, upgrade, rollback, golden image (VM template) |
-| [pfSense/OPERATIONS.md](pfSense/OPERATIONS.md) | Build, package contents, diagnostics, log format and rotation |
+| [pfSense/OPERATIONS.md](pfSense/OPERATIONS.md) | Build, package contents, package behaviour, keeping a certificate, diagnostics |
 | [RELEASE_NOTES.md](RELEASE_NOTES.md) | Current release: changes, what is verified, known limitations |
 | [pfSense/CHANGELOG.md](pfSense/CHANGELOG.md) | History of releases |
 | [pfSense/ROADMAP.md](pfSense/ROADMAP.md) | Open tasks and verification plan |

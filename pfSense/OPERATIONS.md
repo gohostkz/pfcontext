@@ -88,3 +88,42 @@ newsyslog -n -v /var/log/context.log
 ls -la /var/run/pfcontext.* /var/run/pfcontext.events/ /etc/context.d/firstboot
 PFCTX_LOG_DEBUG=1 /etc/context.d/ContextOnly
 ```
+
+## 3. Package behaviour on install, upgrade and delete
+
+| Area | Behaviour |
+| --- | --- |
+| `/etc/rc.initial` | Never modified or packaged. Boot runs once via `/usr/local/etc/rc.d/pfcontext.sh` (non-blocking, no daemon). |
+| Preserved on install, upgrade and delete | `/cf/conf/config.xml`, `/cf/conf/backup/*`, `/var/log/context.log*`, `/root/.ssh/authorized_keys`, `/etc/context.d/firstboot`. |
+| Concurrency | `pkg-pre-install` and `pkg-pre-deinstall` set `/var/run/pfcontext.pkg.busy` and wait for the pfcontext locks. |
+| `devd` | After `install`/`upgrade` the `devd` reload is scheduled (`/var/run/pfcontext.devd.reload`). After `pkg delete` restart it manually: `pkill -TERM -x devd; /sbin/devd -q -f /etc/pfSense-devd.conf`. |
+| Early boot hook | `install`/`upgrade` adds two marked lines to `/etc/rc.custom_boot_early`: `iface-remap.sh` (corrects device names, removes unused default `optN` assignments of NICs removed while the VM was off) and `ContextOnly --early` (writes the network, the host name and the WAN blocks from the context into `config.xml` only; see [CONTEXT.md](CONTEXT.md)). Other content is kept; `pkg delete` removes only these two lines. A disabled, non-`/bin/sh` or symlinked file is left unchanged with a warning. |
+| One-time DHCP cleanup | A fresh installation (not an upgrade) schedules the one-time removal of the LAN DHCP and DHCPv6 installer defaults (see [CONTEXT.md](CONTEXT.md#62-lan-dhcp)); `queue-runner.sh` does it via cron within a minute, no reboot needed. Skipped if `/etc/context.d/dhcp.cleanup.done` exists, also after a reinstall. |
+| Web GUI certificate | A fresh installation remembers the certificate. After the next boot the recorded `GUI default` certificate is replaced and a web GUI restart is requested; the old certificate is deleted only if nothing uses it. |
+| SSH host keys | Remembered by a fresh installation and replaced once after the next boot: keys unchanged since the installation, and keys of a type that did not exist then but was created before that boot; a key changed after the installation is kept (all new keys are generated before an old one is overwritten; a reload of `sshd` is requested, the service is not enabled). Marker `/etc/context.d/sshkeys.installed`. |
+| Delete with `PFCTL=NO` | Removes `/var/run/pfctlcontext.pid` without calling `pfctl -e`, keeping admin access. Check the rules before re-enabling `pf` or rebooting. |
+
+## 4. Keep the certificate and SSH host keys on one VM (one-time)
+
+A fresh installation replaces them after the next boot. To keep them on a particular VM, delete the installation records **before that boot** (delete one record to keep only that item):
+
+```sh
+pkg install -y xmlstarlet
+VERSION=0.5.04   # the version to install
+pkg add "https://github.com/gohostkz/pfcontext/releases/download/v${VERSION}/pfcontext-${VERSION}-freebsd16.pkg"
+rm /etc/context.d/webgui.cert.installed /etc/context.d/sshkeys.installed
+ls /etc/context.d/*.installed   # expected: No such file or directory
+```
+
+To confirm, run before and after the reboot; the fingerprints must match and `/var/log/context.log` must get no new `Web GUI certificate` or `SSH host keys` line:
+
+```sh
+openssl x509 -in /var/etc/cert.crt -noout -fingerprint -sha256
+ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+```
+
+- Until the reboot `/var/run/pfcontext.cert.hold` blocks the replacement; leave it in place.
+- The effect lasts until pfcontext is removed and installed again. Skipping the replacement this way has not been tested on pfSense.
+- **Do not do this on a template VM:** all clones would share the same private keys.
+- A certificate whose description does not start with `GUI default` is kept without these steps.
+- A replaced certificate can be returned from **Diagnostics > Backup & Restore > Config History** (this restores the whole configuration of that revision; not verified). Replaced SSH host keys cannot be returned.

@@ -428,11 +428,7 @@ t01() {
         && grep -q 'PFCTX_EVENT_TYPE=ifattach' "$DEVD_CONF" \
         && grep -q 'PFCTX_EVENT_TYPE=ifdetach' "$DEVD_CONF" || return 1
     [ -f "$INSTALL_DOC" ] || return 1
-    grep -q 'pfcontext.sh' "$INSTALL_DOC" \
-        && grep -q 'pfSense-base' "$INSTALL_DOC" \
-        && grep -q 'rc.initial' "$INSTALL_DOC" \
-        && grep -Fq '^(\.?/)?etc/rc\.initial$' "$INSTALL_DOC" \
-        && grep -q 'mktemp' "$INSTALL_DOC"
+    grep -q 'pfcontext.sh' "$INSTALL_DOC"
 }
 
 # ---------------------------------------------------------------- 2

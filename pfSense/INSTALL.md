@@ -4,7 +4,7 @@ Native FreeBSD `pkg(8)` package for OpenNebula contextualization on pfSense. Con
 
 ## 1. Target
 
-pfSense CE 2.9.x (`FreeBSD:16:amd64`). CE 2.8.x is not supported. Build and package contents: [OPERATIONS.md](OPERATIONS.md).
+pfSense CE 2.9.x (`FreeBSD:16:amd64`); CE 2.8.x is not supported. Boot runs once via `/usr/local/etc/rc.d/pfcontext.sh`; `/etc/rc.initial` is not used. Build, package contents and diagnostics: [OPERATIONS.md](OPERATIONS.md).
 
 ## 2. Install, upgrade, remove, rollback
 
@@ -60,20 +60,6 @@ ssh root@host "pkg update -f -r pfcontext-local && pkg install -y pfcontext"
 ```
 
 Disable the local repo: `rm -f /usr/local/etc/pkg/repos/pfcontext-local.conf`.
-
-### What the package does
-
-| Area | Behaviour |
-| --- | --- |
-| `/etc/rc.initial` | Never modified or packaged. Boot runs once via `/usr/local/etc/rc.d/pfcontext.sh` (non-blocking, no daemon). |
-| Preserved on install, upgrade and delete | `/cf/conf/config.xml`, `/cf/conf/backup/*`, `/var/log/context.log*`, `/root/.ssh/authorized_keys`, `/etc/context.d/firstboot`. |
-| Concurrency | `pkg-pre-install` and `pkg-pre-deinstall` set `/var/run/pfcontext.pkg.busy` and wait for the pfcontext locks. |
-| `devd` | After `install`/`upgrade` the `devd` reload is scheduled (`/var/run/pfcontext.devd.reload`). After `pkg delete` restart it manually: `pkill -TERM -x devd; /sbin/devd -q -f /etc/pfSense-devd.conf`. |
-| Early boot hook | `install`/`upgrade` adds two marked lines to `/etc/rc.custom_boot_early`: `iface-remap.sh` (corrects device names, removes unused default `optN` assignments of NICs removed while the VM was off) and `ContextOnly --early` (writes the network, the host name and the WAN blocks from the context into `config.xml` only; see [CONTEXT.md](CONTEXT.md)). Other content is kept; `pkg delete` removes only these two lines. A disabled, non-`/bin/sh` or symlinked file is left unchanged with a warning. |
-| One-time DHCP cleanup | A fresh installation (not an upgrade) schedules the one-time removal of the LAN DHCP and DHCPv6 installer defaults (see [CONTEXT.md](CONTEXT.md#62-lan-dhcp)); `queue-runner.sh` does it via cron within a minute, no reboot needed. Skipped if `/etc/context.d/dhcp.cleanup.done` exists, also after a reinstall. |
-| Web GUI certificate | A fresh installation remembers the certificate. After the next boot the recorded `GUI default` certificate is replaced and a web GUI restart is requested; the old certificate is deleted only if nothing uses it. |
-| SSH host keys | Remembered by a fresh installation and replaced once after the next boot: keys unchanged since the installation, and keys of a type that did not exist then but was created before that boot; a key changed after the installation is kept (all new keys are generated before an old one is overwritten; a reload of `sshd` is requested, the service is not enabled). Marker `/etc/context.d/sshkeys.installed`. |
-| Delete with `PFCTL=NO` | Removes `/var/run/pfctlcontext.pid` without calling `pfctl -e`, keeping admin access. Check the rules before re-enabling `pf` or rebooting. |
 
 ## 3. Golden image (VM template)
 
@@ -147,64 +133,3 @@ Take the image after the power-off.
 On a deployed VM, `pfcontext-golden-image --verify-clone` (read-only) compares the certificate of `config.xml` and the SSH host key files that are present with the manifest (a missing key file is skipped), and checks the installation records, failed, retry and in-flight events in the queue, duplicated interface roles, whether `/var/run/pfcontext.cert.hold` is absent, and whether `firstboot` exists (a warning if not); a key absent from the manifest or from disk is skipped. It does not check the key the running `sshd` serves, addresses, routes or a clean application of the context. Compare `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` between clones.
 
 What was checked on pfSense: [RELEASE_NOTES.md](../RELEASE_NOTES.md#verification).
-
-## 4. Keep the certificate and SSH host keys on one VM (one-time)
-
-A fresh installation replaces them after the next boot. To keep them on a particular VM, delete the installation records **before that boot** (delete one record to keep only that item):
-
-```sh
-pkg install -y xmlstarlet
-VERSION=0.5.04   # the version to install
-pkg add "https://github.com/gohostkz/pfcontext/releases/download/v${VERSION}/pfcontext-${VERSION}-freebsd16.pkg"
-rm /etc/context.d/webgui.cert.installed /etc/context.d/sshkeys.installed
-ls /etc/context.d/*.installed   # expected: No such file or directory
-```
-
-To confirm, run before and after the reboot; the fingerprints must match and `/var/log/context.log` must get no new `Web GUI certificate` or `SSH host keys` line:
-
-```sh
-openssl x509 -in /var/etc/cert.crt -noout -fingerprint -sha256
-ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
-```
-
-- Until the reboot `/var/run/pfcontext.cert.hold` blocks the replacement; leave it in place.
-- The effect lasts until pfcontext is removed and installed again. Skipping the replacement this way has not been tested on pfSense.
-- **Do not do this on a template VM:** all clones would share the same private keys.
-- A certificate whose description does not start with `GUI default` is kept without these steps.
-- A replaced certificate can be returned from **Diagnostics > Backup & Restore > Config History** (this restores the whole configuration of that revision; not verified). Replaced SSH host keys cannot be returned.
-
-## 5. Hosts with a modified `/etc/rc.initial`
-
-Only for hosts where an old manual installation modified `/etc/rc.initial`; `pkg-pre-install` warns about old insertions without editing the file.
-
-1. Check and back up:
-   ```sh
-   grep -E 'contextallrun_started|/etc/context\.d/(ContextOnly|(modules/)?ResizeZfs)' /etc/rc.initial
-   cp -p /etc/rc.initial /root/rc.initial.pfcontext.bak
-   ```
-2. Restore the stock file from the owning package (`pfSense-rc` on CE 2.9.x, `pfSense-base` on older builds), in POSIX `/bin/sh`:
-   ```sh
-   /bin/sh
-   PKG_NV=$(pkg which -q /etc/rc.initial)
-   test -n "$PKG_NV" || { echo "ERROR: owner package for /etc/rc.initial not found"; exit 1; }
-   PKG_NAME=$(pkg query '%n' "$PKG_NV")
-
-   pkg fetch -y "$PKG_NV" && \
-   PKG_TXZ=$(find /var/cache/pkg -maxdepth 1 \( -name "${PKG_NV}.pkg" -o -name "${PKG_NV}~*.pkg" -o -name "${PKG_NV}.txz" -o -name "${PKG_NV}~*.txz" \) | head -n 1) && \
-   test -n "$PKG_TXZ" || { echo "ERROR: package archive not found"; exit 1; }
-
-   RC_MEMBER=$(tar -tf "$PKG_TXZ" | grep -E '^(\.?/)?etc/rc\.initial$' | head -n 1) && \
-   test -n "$RC_MEMBER" || { echo "ERROR: etc/rc.initial not found in $PKG_TXZ"; exit 1; }
-   STOCK_TMP=$(mktemp /tmp/rc.initial.stock.XXXXXX) && \
-   test -n "$STOCK_TMP" || { echo "ERROR: mktemp failed"; exit 1; }
-
-   tar -xOf "$PKG_TXZ" "$RC_MEMBER" > "$STOCK_TMP" && \
-   test -s "$STOCK_TMP" && \
-   sh -n "$STOCK_TMP" && \
-   ! grep -qE 'contextallrun_started|/etc/context\.d/(ContextOnly|(modules/)?ResizeZfs)' "$STOCK_TMP" && \
-   install -m 0755 -o root -g wheel "$STOCK_TMP" /etc/rc.initial && \
-   rm -f "$STOCK_TMP" && \
-   pkg check -s "$PKG_NAME" || { echo "ERROR: failed restoring stock /etc/rc.initial"; rm -f "$STOCK_TMP"; exit 1; }
-   ```
-   Offline VM: use only an archive matching `cat /etc/version`.
-3. Install `pfcontext` (section 2). On an already initialized VM make sure `/etc/context.d/firstboot` exists (`touch /etc/context.d/firstboot`).
