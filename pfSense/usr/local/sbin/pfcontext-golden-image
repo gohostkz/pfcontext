@@ -10,13 +10,13 @@
 # Usage: pfcontext-golden-image                (no arguments: help, exit 0)
 #        pfcontext-golden-image --check        (read-only readiness report)
 #        pfcontext-golden-image --all [--keep-admin-password] [--no-poweroff]
-#                                     [--dry-run] [--yes]
+#                                     [--clean-backups] [--dry-run] [--yes]
 #        pfcontext-golden-image --verify-clone (read-only, run on a deployed VM)
 # Inputs (optional overrides for tests): PFCTX_MODULES_DIR, PFCTX_STATE_DIR,
 #   PFCTX_XML_FILE, PFCTX_RUN_LOCK, PFCTX_RESIZE_LOCK, PFCTX_CONFIG_LOCK,
 #   PFCTX_EVENT_DIR, PFCTX_FIRSTBOOT_FLAG, PFCTX_PKG_BUSY_FILE, PFCTX_CERT_HOLD,
 #   PFCTX_CERT_STATE, PFCTX_SSHKEY_STATE, PFCTX_SSH_DIR, PFCTX_APPLY_PENDING_FILE,
-#   PFCTX_DNS_PENDING_FILE, PFCTX_CHANGEPASS, PFCTX_ROOT_HOME, PFCTX_LOG,
+#   PFCTX_DNS_PENDING_FILE, PFCTX_CHANGEPASS, PFCTX_ROOT_HOME, PFCTX_LOG, PFCTX_LOG_DIR,
 #   PFCTX_GI_ALLOW_NONROOT=1, PFCTX_GI_ASSUME_TTY=1.
 # Outputs / Exit codes:
 #   0 ok (also help); 1 a check or step failed; 2 invalid arguments; 75 a pfcontext
@@ -25,10 +25,12 @@
 #   php and pfSsh.php (admin password reset), sha256 or sha256sum, shutdown.
 # Modified system files (--all): /cf/conf/config.xml (via _cfg_commit_file under
 #   /tmp/config.lock), the admin password, /root/.ssh/authorized_keys, root shell
-#   history, /var/log/context.log, pkg cache, pfcontext one-time state files and
-#   /etc/context.d/golden-image.manifest.
+#   history, the logs of /var/log, pkg cache, pfcontext one-time state files,
+#   /etc/context.d/golden-image.manifest and (--clean-backups) /cf/conf/backup/*.
 # Never touched: webgui.cert.installed, sshkeys.installed, pfcontext.cert.hold,
-#   lock files, /etc/rc.custom_boot_early, /cf/conf/backup/*, other /var/log/* and /tmp.
+#   lock files, /etc/rc.custom_boot_early, dhcp.cleanup.done and /tmp. /cf/conf/backup/* is
+#   removed only with --clean-backups; the logs of /var/log (and /var/log/nginx) are emptied
+#   by --all (the last step, after the final context.log line).
 # =============================================================================
 
 PATH="${PATH:-/usr/bin:/bin}:/sbin:/usr/sbin:/usr/local/sbin:/usr/local/bin"
@@ -49,6 +51,8 @@ _gi_ssh_state="${PFCTX_SSHKEY_STATE:-${_gi_state_dir}/sshkeys.installed}"
 _gi_hold="${PFCTX_CERT_HOLD:-/var/run/pfcontext.cert.hold}"
 _gi_ssh_dir="${PFCTX_SSH_DIR:-/etc/ssh}"
 _gi_root_home="${PFCTX_ROOT_HOME:-/root}"
+_gi_log_dir="${PFCTX_LOG_DIR:-/var/log}"
+while [ "${_gi_log_dir%/}" != "$_gi_log_dir" ] && [ "$_gi_log_dir" != "/" ]; do _gi_log_dir="${_gi_log_dir%/}"; done
 _gi_changepass="${PFCTX_CHANGEPASS:-/etc/phpshellsessions/ChangePassTool}"
 PFCTX_RUN_LOCK="${PFCTX_RUN_LOCK:-/var/run/pfcontext.lock}"
 PFCTX_RESIZE_LOCK="${PFCTX_RESIZE_LOCK:-/var/run/pfcontext.resize.lock}"
@@ -71,6 +75,7 @@ _gi_warns=0
 _gi_reset_done=0
 _gi_tmp_dir=""
 _gi_locks_held=0
+_gi_clean_errs=0
 
 # Print the help text. Args: none. Returns: 0.
 gi_usage() {
@@ -84,13 +89,17 @@ Usage:
         - replaces the admin password with an unstored random one (irreversible)
         - clears admin SSH keys, anonymizes the config revision, resets a
           disabled SNMP community, removes addresses, spoofmac, gateways,
-          static routes and DNS servers of physical WAN/LAN/OPT roles, clears pfcontext one-time state, the context
-          log, root shell history and the pkg cache, writes the manifest,
-          and powers the VM off
+          static routes and DNS servers of physical WAN/LAN/OPT roles, clears
+          pfcontext one-time state, root shell history and the pkg cache,
+          writes the manifest, empties the logs of /var/log (system, auth,
+          filter, gateways, context and the others, login records, rotated
+          copies) and powers the VM off
   pfcontext-golden-image --verify-clone   read-only checks on a deployed clone
 
 Options (only with --all):
   --keep-admin-password  do not change the admin password
+  --clean-backups        also delete the configuration backups of /cf/conf/backup
+                         (they keep old password hashes, keys and addresses)
   --no-poweroff          do not power off (then run: shutdown -p now, no reboot)
   --dry-run              show what would be done, change nothing
   --yes                  do not ask for confirmation (needed without a terminal)
@@ -308,6 +317,32 @@ gi_reset_deps() {
     return "$_grd_rc"
 }
 
+# Refuse paths that the cleanup would reach through a link, before anything is written (the password
+# step and the log lines also write there): a symlink instead of the log directory, of its nginx
+# subdirectory, of the directory of the context log or of the backup directory (pfSense writes its
+# backups there at the password step), a symlink or a hard-linked file inside the backup directory, and a context log with
+# several hard links. Args: none. Returns: 0. Side effects: prints results.
+gi_check_clean_paths() {
+    _gcp_prev=""
+    for _gcp_d in "$(dirname -- "$LOG")" "$_gi_log_dir" "$_gi_log_dir/nginx"; do
+        [ "$_gcp_d" = "$_gcp_prev" ] && continue
+        _gcp_prev="$_gcp_d"
+        [ ! -L "$_gcp_d" ] || gi_res FAIL "$_gcp_d is a symlink; the logs in it cannot be emptied safely (use a real directory)"
+    done
+    if [ ! -L "$LOG" ] && [ -f "$LOG" ] && [ -n "$(find "$LOG" -maxdepth 0 -links +1 2>/dev/null)" ]; then
+        gi_res FAIL "$LOG has several hard links; emptying it would change another path"
+    fi
+    _gcp_b="$(dirname -- "$xml_file")/backup"
+    if [ -L "$_gcp_b" ]; then
+        gi_res FAIL "$_gcp_b is a symlink; pfSense writes its backups there (password step), and --clean-backups cannot work on it"
+    elif [ -d "$_gcp_b" ] && [ -n "$(find "$_gcp_b" -maxdepth 1 -type l 2>/dev/null | head -n 1)" ]; then
+        gi_res FAIL "$_gcp_b contains a symlink (for example backup.cache); pfSense would write through it"
+    elif [ -d "$_gcp_b" ] && [ -n "$(find "$_gcp_b" -maxdepth 1 -type f -links +1 2>/dev/null | head -n 1)" ]; then
+        gi_res FAIL "$_gcp_b contains a file with several hard links (for example backup.cache); pfSense would change it under the other name too"
+    fi
+    return 0
+}
+
 # Read-only readiness checks shared by --check and --all. Args: none.
 # Returns: 0 ready, 1 not ready. Side effects: prints results, sets _gi_do_* via gi_plan_xml.
 gi_checks() {
@@ -332,6 +367,7 @@ gi_checks() {
     gi_check_install_state
     gi_check_secrets
     gi_check_network
+    gi_check_clean_paths
     if [ "$K_PASS" -eq 1 ]; then
         gi_res INFO "admin password is kept (--keep-admin-password): clones without PASSWORD in the context keep the template password"
         if ! gi_hash_valid "$(gi_admin_hash "$xml_file")"; then
@@ -346,13 +382,8 @@ gi_checks() {
     [ "$_gi_do_rev" -eq 0 ] || gi_res INFO "config.xml: revision username/description will be anonymized"
     [ "$_gi_do_snmp" -eq 0 ] || gi_res INFO "config.xml: the disabled SNMP community will be reset to public"
     [ "$_gi_do_net" -eq 0 ] || gi_res INFO "config.xml: interface addresses, MAC spoofing, gateways, static routes and DNS servers will be removed (the context sets them on a clone)"
-    for _gc_old in "${LOG}".[0-9]* "${LOG}".*.bz2; do
-        [ -e "$_gc_old" ] || continue
-        gi_res WARN "old rotated log $_gc_old stays in the image (not removed)"
-        break
-    done
     _gc_bk=$(find "$(dirname -- "$xml_file")/backup" -maxdepth 1 -type f 2>/dev/null | head -n 1)
-    [ -z "$_gc_bk" ] || gi_res WARN "$(dirname -- "$xml_file")/backup/ keeps older configurations, including old hashes and keys (not removed)"
+    [ -z "$_gc_bk" ] || gi_res WARN "$(dirname -- "$xml_file")/backup/ keeps older configurations, including old hashes and keys (--all --clean-backups deletes them; without it they stay in the image)"
     [ "$_gi_fails" -eq 0 ]
 }
 
@@ -402,7 +433,7 @@ gi_die() {
     gi_err "$1"
     gi_log "ERROR" "golden-image" "ERROR" 1 "$1"
     if [ "$_gi_reset_done" -eq 1 ]; then
-        gi_err "the admin password was already replaced (irreversible). Fix the error and run again: pfcontext-golden-image --all --keep-admin-password$([ "$K_NOPOWER" -eq 1 ] && echo ' --no-poweroff')"
+        gi_err "the admin password was already replaced (irreversible). Fix the error and run again: pfcontext-golden-image --all --keep-admin-password$([ "$K_NOPOWER" -eq 1 ] && echo ' --no-poweroff')$([ "$K_BK" -eq 1 ] && echo ' --clean-backups')"
     fi
     gi_cleanup
     exit 1
@@ -467,7 +498,7 @@ gi_edit_config() {
     return 0
 }
 
-# Remove pfcontext one-time state, root history and the pkg cache; truncate the context log.
+# Remove pfcontext one-time state, root history and the pkg cache.
 # Args: none. Returns: 0.
 gi_clean_state() {
     gi_rm_file "${_gi_root_home}/.ssh/authorized_keys"
@@ -489,10 +520,132 @@ gi_clean_state() {
     else
         gi_res WARN "pkg clean -a -y failed; the pkg cache was left as it is"
     fi
-    if [ -L "$LOG" ]; then
-        gi_res WARN "skipped symlink $LOG"
-    elif [ -f "$LOG" ]; then
-        : > "$LOG" && printf '[ OK ] truncated %s\n' "$LOG"
+    return 0
+}
+
+# Empty one log file or delete one rotated copy. Symlinks and files with several hard links are
+# skipped with a warning (the content belongs to another path); a failed rm or truncation counts
+# in _gi_clean_errs. Args: $1 - path, $2 - "empty" or "delete". Returns: 0.
+gi_clear_log_file() {
+    if [ -L "$1" ]; then
+        gi_res WARN "skipped symlink $1"
+    elif [ -f "$1" ]; then
+        if [ -n "$(find "$1" -maxdepth 0 -links +1 2>/dev/null)" ]; then
+            gi_res WARN "skipped $1: it has several hard links"
+        elif [ "$2" = "delete" ]; then
+            if rm -f "$1"; then
+                printf '[ OK ] removed %s\n' "$1"
+            else
+                gi_res FAIL "cannot remove $1"
+                _gi_clean_errs=$((_gi_clean_errs + 1))
+            fi
+        elif ( : > "$1" ) 2>/dev/null; then
+            printf '[ OK ] emptied %s\n' "$1"
+        else
+            gi_res FAIL "cannot empty $1"
+            _gi_clean_errs=$((_gi_clean_errs + 1))
+        fi
+    fi
+    return 0
+}
+
+# Delete the rotated copies of the logs of one directory: name.N, name.NN, name.NNN (N is a digit),
+# also with .bz2, .gz, .xz or .zst, whether or not the log itself exists.
+# Args: $1 - directory (a symlink is the caller's business), $2 - file name or glob,
+#   $3 - "lit" when $2 is a literal name (no glob characters are interpreted). Returns: 0.
+gi_clear_rotations() {
+    for _gcr_e in "" .bz2 .gz .xz .zst; do
+        if [ "${3:-}" = "lit" ]; then
+            _gcr_l="$1/$2"
+            for _gcr_f in "$_gcr_l".[0-9]"$_gcr_e" "$_gcr_l".[0-9][0-9]"$_gcr_e" "$_gcr_l".[0-9][0-9][0-9]"$_gcr_e"; do
+                [ -e "$_gcr_f" ] || [ -L "$_gcr_f" ] || continue
+                gi_clear_log_file "$_gcr_f" delete
+            done
+            continue
+        fi
+        # shellcheck disable=SC2231 # $2 is a glob on purpose; the directory stays quoted
+        for _gcr_f in "$1"/$2.[0-9]"$_gcr_e" "$1"/$2.[0-9][0-9]"$_gcr_e" "$1"/$2.[0-9][0-9][0-9]"$_gcr_e"; do
+            [ -e "$_gcr_f" ] || [ -L "$_gcr_f" ] || continue
+            gi_clear_log_file "$_gcr_f" delete
+        done
+    done
+    return 0
+}
+
+# A symlink (the path itself or its directory) is an error: the logs behind it are not emptied
+# and the VM must not be powered off as if they were. Args: $1 - directory. Returns: 0 if usable, 1 not.
+gi_log_dir_ok() {
+    if [ -L "$1" ]; then
+        gi_res FAIL "$1 is a symlink; the logs in it were not emptied"
+        _gi_clean_errs=$((_gi_clean_errs + 1))
+        return 1
+    fi
+    [ -d "$1" ]
+}
+
+# Empty the logs that tell about the template (the last step of --all, after the last log line):
+# the context log, the *.log files of the log directory and of its nginx subdirectory, the
+# account and login records; rotated copies are deleted. syslogd and the daemons keep the empty
+# files open and append to them; what they or the shutdown write afterwards stays.
+# Args: none. Returns: 0.
+gi_clean_logs() {
+    _gcl_ld=$(dirname -- "$LOG")
+    if [ "$_gcl_ld" != "$_gi_log_dir" ] && gi_log_dir_ok "$_gcl_ld"; then
+        gi_clear_log_file "$LOG" empty
+        gi_clear_rotations "$_gcl_ld" "$(basename -- "$LOG")" lit
+    fi
+    if gi_log_dir_ok "$_gi_log_dir"; then
+        if [ "$_gcl_ld" = "$_gi_log_dir" ]; then
+            gi_clear_log_file "$LOG" empty
+            gi_clear_rotations "$_gcl_ld" "$(basename -- "$LOG")" lit
+        fi
+        for _gcl_f in "$_gi_log_dir"/*.log "$_gi_log_dir/userlog" "$_gi_log_dir/utx.log" "$_gi_log_dir/utx.lastlogin"; do
+            [ "$_gcl_f" = "$LOG" ] && continue
+            gi_clear_log_file "$_gcl_f" empty
+        done
+        gi_clear_rotations "$_gi_log_dir" "*.log"
+        gi_clear_rotations "$_gi_log_dir" "userlog"
+        gi_clear_rotations "$_gi_log_dir" "utx.log"
+        if [ -L "$_gi_log_dir/nginx" ] || [ -d "$_gi_log_dir/nginx" ]; then
+            if gi_log_dir_ok "$_gi_log_dir/nginx"; then
+                for _gcl_f in "$_gi_log_dir/nginx"/*.log; do
+                    gi_clear_log_file "$_gcl_f" empty
+                done
+                gi_clear_rotations "$_gi_log_dir/nginx" "*.log"
+            fi
+        fi
+    fi
+    return 0
+}
+
+# Delete the configuration backups next to config.xml: pfSense copies (config-*.xml, backup.cache)
+# and pfcontext copies (config.xml.*). They hold the old admin hash, keys and addresses. Only with
+# --clean-backups, after the last write to config.xml. A failed removal counts in _gi_clean_errs.
+# Args: none. Returns: 0.
+gi_clean_backups() {
+    _gcb_dir="$(dirname -- "$xml_file")/backup"
+    if [ -L "$_gcb_dir" ]; then
+        gi_res FAIL "$_gcb_dir is a symlink; the backups were not removed"
+        _gi_clean_errs=$((_gi_clean_errs + 1))
+        return 0
+    fi
+    [ -d "$_gcb_dir" ] || return 0
+    _gcb_n=0
+    _gcb_e0=$_gi_clean_errs
+    for _gcb_f in "$_gcb_dir"/config-*.xml "$_gcb_dir"/config.xml.* "$_gcb_dir"/backup.cache; do
+        if [ -L "$_gcb_f" ]; then
+            gi_res WARN "skipped symlink $_gcb_f"
+        elif [ -f "$_gcb_f" ]; then
+            if rm -f "$_gcb_f"; then
+                _gcb_n=$((_gcb_n + 1))
+            else
+                gi_res FAIL "cannot remove $_gcb_f"
+                _gi_clean_errs=$((_gi_clean_errs + 1))
+            fi
+        fi
+    done
+    if [ "$_gi_clean_errs" -eq "$_gcb_e0" ]; then
+        gi_res OK "configuration backups removed from $_gcb_dir: ${_gcb_n} file(s)"
     fi
     return 0
 }
@@ -514,7 +667,13 @@ ssh_${_gwm_t}_sha256=${_gwm_s}"
         _gwm_n=$((_gwm_n + 1))
     done
     _gwm_pw=yes
-    [ "$K_PASS" -eq 0 ] || _gwm_pw=no
+    if [ "$K_PASS" -eq 1 ]; then
+        _gwm_pw=no
+        # A repeat with --keep-admin-password after a run that replaced the password keeps the fact.
+        if [ -f "$_gi_manifest" ] && [ ! -L "$_gi_manifest" ] && grep -q '^admin_password_reset=yes$' "$_gi_manifest"; then
+            _gwm_pw=yes
+        fi
+    fi
     _gwm_body="${_gwm_body}
 ssh_keys_count=${_gwm_n}
 admin_password_reset=${_gwm_pw}"
@@ -543,8 +702,13 @@ gi_run_all() {
         gi_err "the template is not ready; nothing was changed"
         exit 1
     fi
-    echo "Plan: remove addresses, spoofmac, gateways, static routes and DNS servers of physical roles; clear pfcontext one-time state, context log, root history, pkg cache and admin SSH keys; anonymize the config revision; write the manifest"
-    [ "$K_PASS" -eq 1 ] || echo "WARNING: admin password will be replaced with an unstored random password (irreversible) and admin SSH keys will be cleared. Clones will require PASSWORD, PASSWORD_ROOT, or SSH_PUBLIC_KEY from OpenNebula context (otherwise only console password reset is available). Existing /cf/conf/backup/* files (including the backup created by ChangePassTool) will still retain previous hashes unless removed separately."
+    echo "Plan: remove addresses, spoofmac, gateways, static routes and DNS servers of physical roles; clear pfcontext one-time state, root history, pkg cache and admin SSH keys; anonymize the config revision; write the manifest; empty the logs of ${_gi_log_dir} and the context log"
+    if [ "$K_BK" -eq 1 ]; then
+        echo "Plan: delete the configuration backups next to config.xml (--clean-backups)"
+    else
+        echo "NOTE: the configuration backups next to config.xml stay in the image with old hashes, keys and addresses; add --clean-backups to delete them"
+    fi
+    [ "$K_PASS" -eq 1 ] || echo "WARNING: admin password will be replaced with an unstored random password (irreversible) and admin SSH keys will be cleared. Clones will require PASSWORD, PASSWORD_ROOT, or SSH_PUBLIC_KEY from OpenNebula context (otherwise only console password reset is available). The backups in /cf/conf/backup/ (including the one ChangePassTool creates) keep the previous hash unless --clean-backups is used."
     [ "$K_NOPOWER" -eq 0 ] || echo "WARNING: --no-poweroff: the VM stays running. Do not reboot it and do not close this session before running: shutdown -p now"
     if [ "$K_DRY" -eq 1 ]; then
         echo "dry-run: nothing was changed"
@@ -582,7 +746,10 @@ gi_run_all() {
     _gi_locks_held=1
     # The state may have changed while waiting for the locks.
     if pfctx_pkg_is_busy "$PFCTX_PKG_BUSY_FILE" || ! gi_checks >/dev/null; then
-        gi_die "the template changed while the locks were taken; run --check"
+        # No log write here: the new state may be a link (gi_log only knows the log file itself).
+        gi_err "the template changed while the locks were taken; nothing was changed; run --check"
+        gi_cleanup
+        exit 1
     fi
     gi_log "INFO" "golden-image" "OK" 0 "Preparation started (keep_admin_password=${K_PASS})"
 
@@ -594,6 +761,10 @@ gi_run_all() {
     gi_write_manifest || gi_die "cannot write $_gi_manifest"
     gi_res OK "manifest written: $_gi_manifest"
     gi_log "INFO" "golden-image" "OK" 0 "Golden image prepared (admin_password_reset=$([ "$K_PASS" -eq 1 ] && echo no || echo yes), poweroff=$([ "$K_NOPOWER" -eq 1 ] && echo no || echo yes))"
+    # The last steps: nothing may write to config.xml or to the logs after them.
+    [ "$K_BK" -eq 0 ] || gi_clean_backups
+    gi_clean_logs
+    [ "$_gi_clean_errs" -eq 0 ] || gi_die "cleanup incomplete (${_gi_clean_errs} error(s) above): the VM was NOT powered off; fix the cause and run --all again (add --keep-admin-password if the password was replaced)"
     gi_cleanup
     if [ "$K_NOPOWER" -eq 1 ]; then
         echo "Prepared. The VM is NOT powered off: run shutdown -p now (no reboot) before taking the image."
@@ -677,6 +848,7 @@ gi_run_verify() {
 MODE=""
 K_PASS=0
 K_NOPOWER=0
+K_BK=0
 K_DRY=0
 K_YES=0
 if [ $# -eq 0 ]; then
@@ -699,6 +871,7 @@ for _gi_a in "$@"; do
             MODE="$_gi_a" ;;
         --keep-admin-password) K_PASS=1; _gi_mod=1 ;;
         --no-poweroff) K_NOPOWER=1; _gi_mod=1 ;;
+        --clean-backups) K_BK=1; _gi_mod=1 ;;
         --dry-run) K_DRY=1; _gi_mod=1 ;;
         --yes) K_YES=1; _gi_mod=1 ;;
         *) gi_err "unknown argument: $_gi_a (run without arguments for help)"; exit 2 ;;
@@ -709,7 +882,7 @@ if [ -z "$MODE" ]; then
     exit 2
 fi
 if [ "$_gi_mod" -eq 1 ] && [ "$MODE" != "--all" ]; then
-    gi_err "--keep-admin-password, --no-poweroff, --dry-run and --yes are only valid with --all"
+    gi_err "--keep-admin-password, --no-poweroff, --clean-backups, --dry-run and --yes are only valid with --all"
     exit 2
 fi
 

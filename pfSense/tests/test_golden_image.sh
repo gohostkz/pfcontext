@@ -37,6 +37,7 @@ EOF
 cat > "$BIN/shutdown" <<'EOF'
 #!/bin/sh
 echo "$*" >> "$MOCK_DIR/shutdown.calls"
+{ [ -s "$PFCTX_LOG" ] && echo logfull || echo logempty; ls "$(dirname "$PFCTX_XML_FILE")/backup" | grep -c 'config-' ; } > "$MOCK_DIR/shutdown.state"
 find "$TMPDIR" -mindepth 1 -maxdepth 1 \( -name 'pfctx_lock.*' -o -name 'pfctx_gi.*' \) | wc -l | tr -d ' ' > "$MOCK_DIR/shutdown.leftovers"
 exit 0
 EOF
@@ -51,11 +52,19 @@ case "${MOCK_CP_MODE:-ok}" in
     slow) : > "$MOCK_DIR/cp.started"; sleep 3; exit 1 ;;
 esac
 [ -n "$pw" ] || exit 1
+cp "$PFCTX_XML_FILE" "$(dirname "$PFCTX_XML_FILE")/backup/config-cp.xml"
 xml ed -L -u "//user[name='admin']/bcrypt-hash" -v '$2y$10$ZZZZZZZZZZZZZZZZZZZZZuK5Rr4mAmKQmTfBu1eQXqJ0nYKPyU2eO' "$PFCTX_XML_FILE" || exit 1
 xml ed -L -u "/pfsense/revision/username" -v "(system)" -u "/pfsense/revision/description" -v "password changed" "$PFCTX_XML_FILE" || exit 1
 echo "Changing password for 'admin'."
 EOF
-chmod 755 "$BIN/xml" "$BIN/php" "$BIN/pkg" "$BIN/shutdown" "$BIN/pfSsh.php"
+cat > "$BIN/rm" <<'EOF'
+#!/bin/sh
+if [ "${MOCK_RM_FAIL:-0}" = "1" ]; then
+    for _a in "$@"; do case "$_a" in */config-1796462493.xml|*/system.log.0) exit 1 ;; esac; done
+fi
+exec /bin/rm "$@"
+EOF
+chmod 755 "$BIN/rm" "$BIN/xml" "$BIN/php" "$BIN/pkg" "$BIN/shutdown" "$BIN/pfSsh.php"
 
 OLD_HASH='$2y$10$abcdefghijklmnopqrstuuK5Rr4mAmKQmTfBu1eQXqJ0nYKPyU2eO'
 CRT_B64=$(printf '%s' "-----BEGIN CERTIFICATE-----TESTCRT-----END CERTIFICATE-----" | base64 | tr -d '\n')
@@ -106,9 +115,20 @@ mk_sandbox() {
     echo oldlog > "$S/log"
     echo keep > "$S/conf/backup/config-1.xml"
     echo other > "$S/other.log"
+    mkdir -p "$S/logs/nginx"
+    for _lf in system.log auth.log filter.log userlog utx.log utx.lastlogin nginx/nginx.log nginx/access.log; do
+        echo "template-trace" > "$S/logs/$_lf"
+    done
+    echo old > "$S/logs/system.log.0"
+    echo old > "$S/logs/filter.log.1.bz2"
+    echo old > "$S/log.0"
+    echo notalog > "$S/logs/dmesg.boot"
+    echo cache > "$S/conf/backup/backup.cache"
+    echo old > "$S/conf/backup/config-1796462493.xml"
+    echo old > "$S/conf/backup/config.xml.2026-12-05_09-41-04.549"
     export PATH="$BIN:$PATH" MOCK_DIR="$S/mock" TMPDIR="$S/tmp"
     export PFCTX_MODULES_DIR="$MODULES" PFCTX_STATE_DIR="$S/state" PFCTX_XML_FILE="$S/conf/config.xml"
-    export PFCTX_LOG="$S/log" PFCTX_EVENT_DIR="$S/ev" PFCTX_SSH_DIR="$S/ssh" PFCTX_CERT_HOLD="$S/run/hold"
+    export PFCTX_LOG="$S/log" PFCTX_LOG_DIR="$S/logs" PFCTX_EVENT_DIR="$S/ev" PFCTX_SSH_DIR="$S/ssh" PFCTX_CERT_HOLD="$S/run/hold"
     export PFCTX_RUN_LOCK="$S/run/l1" PFCTX_RESIZE_LOCK="$S/run/l2" PFCTX_CONFIG_LOCK="$S/run/cl"
     export PFCTX_ROOT_HOME="$S/root" PFCTX_PKG_BUSY_FILE="$S/run/busy" PFCTX_GI_ALLOW_NONROOT=1
     export PFCTX_APPLY_PENDING_FILE="$S/run/ap" PFCTX_DNS_PENDING_FILE="$S/run/dp" PFCTX_CHANGEPASS="$S/cp"
@@ -326,8 +346,7 @@ t10() {
         "$S/run/ap" "$S/run/dp" "$S/root/.history" "$S/root/.sh_history"; do
         [ ! -e "$_gone" ] || return 1
     done
-    [ ! -s "$S/log" ] || [ "$(grep -c . "$S/log")" -le 3 ] || return 1
-    grep -q 'Golden image prepared' "$S/log" && ! grep -q 'oldlog' "$S/log" || return 1
+    [ ! -s "$S/log" ] || return 1
     grep -q '^clean -a -y$' "$S/mock/pkg.calls" || return 1
     # kept: records, hold, locks, backups, unrelated logs
     [ -f "$S/state/webgui.cert.installed" ] && [ -f "$S/state/sshkeys.installed" ] && [ -e "$S/run/hold" ] \
@@ -652,6 +671,155 @@ t23() {
 }
 
 
+# ---------------------------------------------------------------- 24
+# 0.5.04: --all empties the logs of the log directory (also nginx/), the login records and the
+# context log (the last step, so no "prepared" line is left), deletes rotated copies and keeps
+# what is not a log; symlinks are neither followed nor removed.
+t24() {
+    mk_sandbox t24
+    ln -s "$S/other.log" "$S/logs/evil.log"
+    gi --all --yes --keep-admin-password --no-poweroff
+    [ "$RC" -eq 0 ] || return 1
+    for _lf in system.log auth.log filter.log userlog utx.log utx.lastlogin nginx/nginx.log nginx/access.log; do
+        [ -f "$S/logs/$_lf" ] && [ ! -s "$S/logs/$_lf" ] || return 1
+    done
+    [ ! -e "$S/logs/system.log.0" ] && [ ! -e "$S/logs/filter.log.1.bz2" ] && [ ! -e "$S/log.0" ] || return 1
+    [ ! -s "$S/log" ] || return 1
+    [ "$(cat "$S/logs/dmesg.boot")" = "notalog" ] && [ "$(cat "$S/other.log")" = "other" ] || return 1
+    [ -L "$S/logs/evil.log" ] && grep -q 'skipped symlink' "$OUT" || return 1
+    # --check only reports and does not touch the logs
+    mk_sandbox t24c
+    gi --check
+    [ "$RC" -eq 0 ] && [ "$(cat "$S/logs/system.log")" = "template-trace" ] && [ "$(cat "$S/log.0")" = "old" ]
+}
+
+# ---------------------------------------------------------------- 25
+# 0.5.04: configuration backups stay by default (with a note) and are deleted only with
+# --clean-backups, after the last write to config.xml; --dry-run deletes nothing; the option is
+# --all only; a symlink in the backup directory is refused (see t26).
+t25() {
+    mk_sandbox t25
+    gi --all --yes --keep-admin-password --no-poweroff
+    [ "$RC" -eq 0 ] && grep -q 'add --clean-backups' "$OUT" || return 1
+    [ -f "$S/conf/backup/config-1796462493.xml" ] && [ -f "$S/conf/backup/backup.cache" ] || return 1
+    mk_sandbox t25d
+    gi --all --yes --clean-backups --dry-run
+    [ "$RC" -eq 0 ] && grep -q 'delete the configuration backups' "$OUT" && [ -f "$S/conf/backup/config-1.xml" ] || return 1
+    mk_sandbox t25b
+    echo secret > "$S/keepme"
+    mkdir -p "$S/conf/backup/sub"
+    echo sub > "$S/conf/backup/sub/config-3.xml"
+    gi --all --yes --clean-backups --no-poweroff
+    [ "$RC" -eq 0 ] || return 1
+    for _bf in config-1.xml config-1796462493.xml config.xml.2026-12-05_09-41-04.549 backup.cache; do
+        [ ! -e "$S/conf/backup/$_bf" ] || return 1
+    done
+    [ "$(cat "$S/keepme")" = "secret" ] && [ -f "$S/conf/backup/sub/config-3.xml" ] || return 1
+    # the password step wrote a backup-style change last: config.xml itself is kept and valid
+    [ -s "$S/conf/config.xml" ] && grep -q 'removed' "$OUT" && grep -q 'configuration backups removed' "$OUT" || return 1
+    # only with --all
+    gi --check --clean-backups
+    [ "$RC" -eq 2 ]
+}
+
+# ---------------------------------------------------------------- 26
+# 0.5.04 review: a failed removal stops --all before the power-off; the shutdown starts with
+# empty logs and without backups; hard links, a symlinked log directory and look-alike names
+# are left alone; only real rotations are deleted.
+t26() {
+    mk_sandbox t26
+    echo keepme > "$S/hard.txt"
+    ln "$S/hard.txt" "$S/logs/hardlink.log"
+    echo n > "$S/logs/system.log.manual.gz"
+    echo n > "$S/logs/system.log.1.notes"
+    echo r > "$S/logs/system.log.12.xz"
+    gi --all --yes --clean-backups
+    [ "$RC" -eq 0 ] || return 1
+    [ "$(sed -n 1p "$S/mock/shutdown.state")" = "logempty" ] && [ "$(sed -n 2p "$S/mock/shutdown.state")" = "0" ] || return 1
+    [ "$(cat "$S/hard.txt")" = "keepme" ] && grep -q 'several hard links' "$OUT" || return 1
+    [ -f "$S/logs/system.log.manual.gz" ] && [ -f "$S/logs/system.log.1.notes" ] && [ ! -e "$S/logs/system.log.12.xz" ] || return 1
+    # failure of a removal: error, no power-off
+    mk_sandbox t26b
+    export MOCK_RM_FAIL=1
+    gi --all --yes --clean-backups
+    unset MOCK_RM_FAIL
+    [ "$RC" -eq 1 ] && [ ! -e "$S/mock/shutdown.calls" ] && grep -q 'cleanup incomplete' "$OUT" || return 1
+    # a symlinked log directory is skipped
+    mk_sandbox t26c
+    mv "$S/logs" "$S/reallogs"
+    ln -s "$S/reallogs" "$S/logs"
+    gi --all --yes --keep-admin-password --no-poweroff
+    [ "$RC" -eq 1 ] && grep -q 'is a symlink' "$OUT" && [ ! -e "$S/mock/shutdown.calls" ] \
+        && [ "$(cat "$S/reallogs/system.log")" = "template-trace" ] && [ "$(cat "$S/reallogs/nginx/nginx.log")" = "template-trace" ] || return 1
+    # refused before any write: password, log and config stay as they were
+    [ "$(admin_hash)" = "$OLD_HASH" ] && [ ! -e "$S/mock/cp.pwlen" ] || return 1
+    mk_sandbox t26g
+    mv "$S/logs" "$S/reallogs"
+    ln -s "$S/reallogs" "$S/logs"
+    export PFCTX_LOG="$S/logs/context.log"
+    echo ctxold > "$S/reallogs/context.log"
+    gi --all --yes
+    [ "$RC" -eq 1 ] && [ "$(cat "$S/reallogs/context.log")" = "ctxold" ] && [ "$(admin_hash)" = "$OLD_HASH" ] || return 1
+    gi --check
+    [ "$RC" -eq 1 ] || return 1
+    # a hard-linked context log
+    mk_sandbox t26h
+    echo ctxold > "$S/log"
+    ln "$S/log" "$S/log.hard"
+    gi --all --yes
+    [ "$RC" -eq 1 ] && [ "$(cat "$S/log.hard")" = "ctxold" ] && grep -q 'several hard links' "$OUT" || return 1
+    # a symlinked backup directory or a symlink inside it is refused also without --clean-backups
+    mk_sandbox t26k
+    rm -f "$S/conf/backup/backup.cache"
+    echo t > "$S/keepme2"
+    ln -s "$S/keepme2" "$S/conf/backup/backup.cache"
+    gi --check
+    [ "$RC" -eq 1 ] && grep -q 'contains a symlink' "$OUT" || return 1
+    gi --all --yes
+    [ "$RC" -eq 1 ] && [ "$(admin_hash)" = "$OLD_HASH" ] && [ "$(cat "$S/keepme2")" = "t" ] || return 1
+    # a hard-linked backup file is refused as well
+    mk_sandbox t26l
+    echo t > "$S/keepme3"
+    rm -f "$S/conf/backup/backup.cache"
+    ln "$S/keepme3" "$S/conf/backup/backup.cache"
+    gi --all --yes
+    [ "$RC" -eq 1 ] && grep -q 'several hard links' "$OUT" && [ "$(admin_hash)" = "$OLD_HASH" ] && [ "$(cat "$S/keepme3")" = "t" ] || return 1
+    # the same for a symlink instead of the backup directory, and an orphan rotation
+    mk_sandbox t26d
+    mv "$S/conf/backup" "$S/conf/realbackup"
+    ln -s "$S/conf/realbackup" "$S/conf/backup"
+    gi --all --yes --clean-backups --keep-admin-password
+    [ "$RC" -eq 1 ] && grep -q 'is a symlink' "$OUT" && [ ! -e "$S/mock/shutdown.calls" ] && [ -f "$S/conf/realbackup/config-1.xml" ] || return 1
+    mk_sandbox t26e
+    echo o > "$S/logs/nginx/error.log.0.bz2"
+    echo o > "$S/logs/dhcpd.log.3"
+    gi --all --yes --keep-admin-password --no-poweroff
+    [ "$RC" -eq 0 ] && [ ! -e "$S/logs/nginx/error.log.0.bz2" ] && [ ! -e "$S/logs/dhcpd.log.3" ] || return 1
+    # a repeat with --keep-admin-password keeps the fact that the password was replaced
+    mk_sandbox t26i
+    gi --all --yes --no-poweroff
+    [ "$RC" -eq 0 ] && grep -q '^admin_password_reset=yes$' "$S/state/golden-image.manifest" || return 1
+    gi --all --yes --keep-admin-password --no-poweroff
+    [ "$RC" -eq 0 ] && grep -q '^admin_password_reset=yes$' "$S/state/golden-image.manifest" || return 1
+    # a log named with glob characters is rotated literally
+    mk_sandbox t26j
+    mkdir -p "$S/other"
+    export PFCTX_LOG="$S/other/a b*.log"
+    echo x > "$S/other/a b*.log"
+    echo keep > "$S/other/a bc.log.1"
+    echo gone > "$S/other/a b*.log.1"
+    gi --all --yes --keep-admin-password --no-poweroff
+    [ "$RC" -eq 0 ] && [ ! -e "$S/other/a b*.log.1" ] && [ ! -s "$S/other/a b*.log" ] && [ "$(cat "$S/other/a bc.log.1")" = "keep" ] || return 1
+    # a failing truncation (read-only target) is an error, not a silent exit of the shell;
+    # as root the permission bits do not stop it, so this last branch runs only for other users
+    [ "$(id -u)" = "0" ] && return 0
+    mk_sandbox t26f
+    chmod 444 "$S/logs/auth.log"
+    gi --all --yes --keep-admin-password
+    chmod 644 "$S/logs/auth.log"
+    [ "$RC" -eq 1 ] && grep -q 'cannot empty' "$OUT" && grep -q 'cleanup incomplete' "$OUT" && [ ! -e "$S/mock/shutdown.calls" ]
+}
+
 run_case 1  "Без параметров и -h/--help: справка, код 0, ничего не меняется" t1
 run_case 2  "Неизвестные и конфликтующие параметры, модификаторы без --all: код 2" t2
 run_case 3  "--check на готовом шаблоне: код 0, только чтение, без секретов в выводе" t3
@@ -675,6 +843,9 @@ run_case 20 "--verify-clone: шаблон отклонён, клон приня�
 run_case 21 "Без eval, sh -n/dash -n/shellcheck, имя скрипта в защите sync-conf.sh" t21
 run_case 22 "0.5.02: --all убирает адреса, spoofmac, шлюзы, маршруты и DNS физических ролей одним коммитом" t22
 run_case 23 "0.5.02: PPP, группы шлюзов, VIP и DHCP-сервер отклоняют запуск; остальное только предупреждает" t23
+run_case 24 "0.5.04: --all опустошает журналы /var/log и nginx, записи входов и context.log последним шагом; ротации удаляются" t24
+run_case 25 "0.5.04: --clean-backups удаляет копии конфигурации, по умолчанию они остаются с пометкой; только с --all" t25
+run_case 26 "0.5.04: сбой очистки не выключает ВМ; жёсткие ссылки, ссылка вместо каталога и похожие имена не трогаются; состояние на входе в shutdown" t26
 
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]
