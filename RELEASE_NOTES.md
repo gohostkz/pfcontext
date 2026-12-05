@@ -55,7 +55,7 @@
 - pfSense CE 2.8.x is no longer supported; no package is published for it.
 
 ## Known limitations
-- OpenNebula context variables that pfcontext does not read are ignored without a warning, for example `ETHx_METHOD`, `ETHx_IP6*`, `DNS`, `START_SCRIPT`, `FILES_DS`, `REPORT_READY`, `PASSWORD_BASE64` and `GROW_ROOTFS="NO"` (it does not stop the disk expansion). The full table of the OpenNebula context variables, with the meaning and what pfcontext does with each, is in the README, section "All OpenNebula context variables".
+- OpenNebula context variables that pfcontext does not read are ignored without a warning, for example `ETHx_METHOD`, `ETHx_IP6*`, `DNS`, `START_SCRIPT`, `FILES_DS`, `REPORT_READY`, `PASSWORD_BASE64` and `GROW_ROOTFS="NO"` (it does not stop the disk expansion). The list is in the README, section "OpenNebula variables that are not supported".
 - A different `PASSWORD` from the context can be written by the boot service even when a network step was refused (for example by `ignored_<role>_if_conflict` or `role_nic_conflict`); the password is never rolled back.
 - A wrong `WAN_IF`/`LAN_IF` is ignored and the role follows `TYPE` or `config.xml`; on an image the roles keep their `<if>`, so a NIC still gets its address from `ETHx_IP`.
 - Not covered in the early step: several inherited gateways with an automatic default gateway; the delivery of a signal during the mount has no test.
