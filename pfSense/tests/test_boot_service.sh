@@ -1,7 +1,7 @@
 #!/bin/sh
 # Stage 6.0 (0.4.14): Native pfSense rc.d boot service (/usr/local/etc/rc.d/pfcontext.sh),
 # once-per-boot atomic guard, ResizeZfs -> ContextOnly boot ordering, removal of rc.initial
-# and uptime/cron @reboot 180s hacks, FIRST_BOOT persistence, queue-runner.sh SIGTERM/SIGINT
+# and uptime/cron @reboot 180s hacks, first-boot marker persistence, queue-runner.sh SIGTERM/SIGINT
 # handling, and INSTALL upgrade contract (16 cases).
 set -u
 
@@ -697,7 +697,7 @@ EOF
 }
 
 # ---------------------------------------------------------------- 12
-# FIRST_BOOT lifecycle without cron @reboot / 180s delay + context.sh override protection
+# first-boot marker lifecycle without cron @reboot / 180s delay + context.sh override protection
 t12() {
     setup_sandbox t12
     cat > "$d/mnt/context.sh" <<EOF
@@ -721,14 +721,14 @@ EOF
     sh "$d/ContextOnly" || return 1
     grep -q 'Not first boot' "$LOG" && ! grep -q 'First boot operations completed' "$LOG" || return 1
 
-    # Forced FIRST_BOOT=YES on already-initialized host
+    # FIRST_BOOT is no longer read: the value changes nothing, the marker stays
     : > "$LOG"
     cat > "$d/mnt/context.sh" <<'EOF'
 SET_HOSTNAME="firstboot-12"
 FIRST_BOOT="YES"
 EOF
     sh "$d/ContextOnly" || return 1
-    grep -q 'FIRST_BOOT=YES' "$LOG" && [ -f "$PFCTX_FIRSTBOOT_FLAG" ]
+    grep -q 'Not first boot' "$LOG" && ! grep -q 'First boot operations completed' "$LOG" && [ -f "$PFCTX_FIRSTBOOT_FLAG" ]
 }
 
 # ---------------------------------------------------------------- 13

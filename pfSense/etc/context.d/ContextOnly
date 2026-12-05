@@ -333,7 +333,7 @@ _ctx_exec_rerun() {
     export PFCTX_RERUN_COUNT PFCTX_EVENT_TYPE PFCTX_LOCK_INHERITED _pfctx_rl_dir _pfctx_rl_pid PFCTX_RUN_ID PFCTX_CLAIMED_EVENTS PFCTX_CLAIM_GEN
     for _cer_v in WAN_GATEWAY WAN_IF LAN_IF PASSWORD PASSWORD_ROOT _pfctx_pw _pfctx_pw_root _ctx_target_pw \
                    BLOCK_PRIVATE_NETWORKS BLOCK_BOGON_NETWORKS \
-                   RC_RELOAD_ALL RC_RELOAD_IFACE RC_RELOAD_DNS SSH_PUBLIC_KEY SSH_ENABLE PFCTL FIRST_BOOT SET_HOSTNAME \
+                   RC_RELOAD_ALL RC_RELOAD_IFACE RC_RELOAD_DNS SSH_PUBLIC_KEY SSH_ENABLE PFCTL SET_HOSTNAME \
                    PASSWORD_SYNC_FAILED XML_SYNC_FAILED CONTEXT_ERROR XML_COMMIT_STATE \
                    XML_BASELINE_FILE XML_BASELINE_HASH XML_BASELINE_TRACKED \
                    PFCTX_DNS_LIST PFCTX_DNS_COUNT PFCTX_DNS_INVALID_TOKEN \
@@ -761,7 +761,6 @@ export XML_BASELINE_FILE XML_BASELINE_HASH XML_BASELINE_TRACKED
 RC_RELOAD_DNS="NO" # set to YES only when //system/dnsserver actually changes
 : "${SSH_PUBLIC_KEY:=}" # public key for root access
 : "${PFCTL:=}" # empty = leave pf unchanged; NO/0 disables, YES/1 enables
-: "${FIRST_BOOT:=NO}" # optional context.sh override to force first-boot block
 : "${PASSWORD_SYNC_FAILED:=NO}" # set to YES if backup XML hash sync fails after password change
 : "${XML_SYNC_FAILED:=NO}" # set to YES on non-password XML errors to block config.xml sync
 : "${CONTEXT_ERROR:=NO}" # set to YES on critical errors during contextualization
@@ -2844,7 +2843,7 @@ fi
 # shellcheck disable=SC1091
 [ -n "${SSH_ENABLE:-}" ] && . /etc/context.d/modules/sshd.sh
 
-# FIRST RUN — EXECUTE ON FIRST INITIALIZATION OR WHEN FIRST_BOOT=YES
+# FIRST RUN — write the persistent initialization marker
 # Persistent marker $FIRSTBOOT_FLAG is written atomically only after a clean run (no cron @reboot 180s hack).
 if [ "${PASSWORD_SYNC_FAILED:-NO}" = "YES" ] || [ "${XML_SYNC_FAILED:-NO}" = "YES" ] || [ "${CONTEXT_ERROR:-NO}" = "YES" ]; then
     if [ ! -e "$FIRSTBOOT_FLAG" ] && [ ! -L "$FIRSTBOOT_FLAG" ]; then
@@ -2856,9 +2855,6 @@ elif [ -L "$FIRSTBOOT_FLAG" ] || [ -d "$FIRSTBOOT_FLAG" ] || { [ -e "$FIRSTBOOT_
     pfctx_set_error_class "PERMANENT" "invalid_firstboot_flag"
     pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Refusing non-regular or symlink firstboot marker $FIRSTBOOT_FLAG"
 elif [ ! -f "$FIRSTBOOT_FLAG" ]; then
-    # Placeholder for first boot modules / operations
-    :
-
     _fb_dir=$(dirname -- "$FIRSTBOOT_FLAG")
     _fb_boot_id=$(pfctx_boot_id)
     _fb_now=$(pfctx_now_epoch)
@@ -2874,13 +2870,8 @@ elif [ ! -f "$FIRSTBOOT_FLAG" ]; then
         pfctx_set_error_class "TRANSIENT" "firstboot_flag_write_failed"
         pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Failed persisting firstboot marker $FIRSTBOOT_FLAG"
     fi
-elif [ "${FIRST_BOOT:-NO}" = "YES" ]; then
-    # Placeholder for forced first boot modules / operations
-    :
-
-    pfctx_log "INFO" "ContextOnly" "OK" 0 "First boot operations completed (FIRST_BOOT=YES, $FIRSTBOOT_FLAG preserved)"
 else
-    pfctx_log "INFO" "ContextOnly" "SKIPPED" 0 "Not first boot ($FIRSTBOOT_FLAG exists, FIRST_BOOT=${FIRST_BOOT:-NO}), skipping first boot modules"
+    pfctx_log "INFO" "ContextOnly" "SKIPPED" 0 "Not first boot ($FIRSTBOOT_FLAG exists), skipping first boot modules"
 fi
 
 # Remove the PID file after successful completion of operations 
