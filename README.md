@@ -25,7 +25,7 @@ Contextualization runs at the next boot; to run it now: `/etc/context.d/ContextO
 
 ### Example
 
-OpenNebula VM template. With `NETWORK="YES"` OpenNebula generates the `ETHx_*` values of every NIC; pfcontext applies only `ETHx_MAC`, `ETHx_IP`, `ETHx_MASK`, `ETHx_GATEWAY` and `ETHx_DNS` of them (see **OpenNebula variables that are not supported**); the interface roles are added by hand:
+OpenNebula VM template. With `NETWORK="YES"` OpenNebula generates the `ETHx_*` values of every NIC; pfcontext applies only `ETHx_MAC`, `ETHx_IP`, `ETHx_MASK`, `ETHx_GATEWAY` and `ETHx_DNS` of them (see **All OpenNebula context variables**); the interface roles are added by hand:
 
 ```text
 CONTEXT = [
@@ -102,23 +102,81 @@ Before pfSense checks interfaces at boot, an early script updates device names i
 
 Disk: the root GPT ZFS/UFS partition is expanded automatically; no variables are required and none is read (`GROW_ROOTFS="NO"` and `GROW_FS` do not switch it off). Each run checks the actual disk; for ZFS it also runs `zpool online -e`, which is safe to repeat. Unfinished or failed work is retried by the queue service.
 
-### OpenNebula variables that are not supported
+### All OpenNebula context variables
 
-`pfcontext` reads only the variables of the tables above. Every other name in `context.sh` is **ignored without a warning or an error** (the run still ends with code 0), even when OpenNebula generates it from the template or the Sunstone wizard offers it. A name that is exported by `context.sh` stays in the environment of the child processes of that run.
+Checked against the OpenNebula 7.4 documentation on 2026-12-05. The table lists every variable of the `CONTEXT` section of the OpenNebula VM template ([template reference](https://docs.opennebula.io/7.4/product/operation_references/configuration_references/template/#context-section)), the guest contextualization pages ([Linux](https://github.com/OpenNebula/one-apps/wiki/linux_feature), [Windows](https://github.com/OpenNebula/one-apps/wiki/win_feature)) and the fields that OpenNebula itself generates (OneGate, virtual router, devices), with its meaning in OpenNebula and what `pfcontext` does with it. **Supported** means applied as described in the tables above; **Partly** has the limit given in the last column; **Ignored** means that the variable is not read at all. Every name that is not in this document or in the tables above is **ignored without a warning or an error** (the run still ends with code 0), even when OpenNebula generates it or the Sunstone wizard offers it. A name exported by `context.sh` stays in the environment of the child processes of that run.
 
-| Group | Ignored variables | What to use instead |
-| --- | --- | --- |
-| IPv4 method | `ETHx_METHOD` (`dhcp`, `skip`, `static`) | `ETHx_IP` and `ETHx_MASK` only. `dhcp` is not started; with a valid `IP` and `MASK` a static address is applied even if `ETHx_METHOD` says `skip`. |
-| IPv6 on a NIC | `ETHx_IP6`, `ETHx_IPV6`, `ETHx_IP6_PREFIX_LENGTH`, `ETHx_IP6_ULA`, `ETHx_IP6_METHOD`, `ETHx_IP6_METRIC`, `ETHx_GATEWAY6`, `ETHx_IP6_GATEWAY` | Nothing: IPv6 addresses, gateways, SLAAC and DHCPv6 are not applied. IPv6 is supported only in the `ETHx_DNS` list. |
-| Other NIC settings | `ETHx_NETWORK`, `ETHx_MTU`, `ETHx_METRIC`, `ETHx_ROUTES`, `ETHx_SEARCH_DOMAIN`, `ETHx_VLAN_ID`, `ETHx_EXTERNAL`, `ETHx_ALIASy_*`, `ETHx_VROUTER_*`, `VROUTER_*` | Nothing. The mask is not derived from `ETHx_NETWORK`; no MTU, metric, route, search domain, VLAN, alias or virtual router is created. |
-| DNS and host name | `DNS` (global), `SEARCH_DOMAIN`, `HOSTNAME`, `DNS_HOSTNAME` | `ETHx_DNS` and `SET_HOSTNAME` only. |
-| Users and passwords | `USERNAME`, `PASSWORD_BASE64`, `CRYPTED_PASSWORD`, `CRYPTED_PASSWORD_BASE64` | Plain `PASSWORD` (or `PASSWORD_ROOT`) for the existing `admin` user. A clone prepared with `pfcontext-golden-image --all` has a random password, so an encoded password in the context leaves only `SSH_PUBLIC_KEY` or the console. |
-| SSH | `SSH_PUBLIC_KEY_EXCLUSIVE`, `ENABLE_SSH`, `SECURETTY` | `SSH_ENABLE`. Keys are only added; a key removed from the context stays in pfSense. |
-| Scripts and files | `START_SCRIPT`, `START_SCRIPT_BASE64`, `INIT_SCRIPTS`, `USER_DATA`, `USERDATA`, `USER_DATA_ENCODING`, `FILES`, `FILES_DS` | Nothing. Files and scripts of the ISO are not copied or run. `context.sh` itself is run as a shell script (see the trust note below). |
-| OneGate | `TOKEN`, `ONEGATE_ENDPOINT`, `REPORT_READY`, `READY_SCRIPT`, `READY_SCRIPT_PATH`, `VMID` | Nothing. `token.txt` is not read and no ready signal is sent; `FIRST_BOOT` is a local marker only. |
-| Guest options | `GROW_ROOTFS`, `GROW_FS`, `TIMEZONE`, `NETCFG_TYPE`, `NETCFG_NETPLAN_RENDERER`, `IGNORE_SWAP`, `RECREATE_RUN`, `EJECT_CDROM`, `WINADMIN`, `DISKx_*`, `PCIx_*`, `TARGET`, `DEV_PREFIX` | Nothing. In particular `GROW_ROOTFS="NO"` does **not** stop the disk expansion (see **Disk** below). The ISO must be on `/dev/cd0`. |
+| Variable | Meaning in OpenNebula | pfcontext | Note |
+| --- | --- | --- | --- |
+| **General and network generation** | | | |
+| `NETWORK` | `YES` makes OpenNebula generate the `ETHx_*` values for the NICs. | Ignored | A setting of the template; the guest never reads it, and `NETWORK="NO"` does not switch pfcontext off. |
+| `NETCFG_TYPE` | Network configuration service of a Linux/BSD guest (`bsd`, `interfaces`, `netplan`, `networkd`, `nm`, `scripts`; empty: detect). | Ignored | pfSense configures its own interfaces. |
+| `NETCFG_NETPLAN_RENDERER` | Netplan renderer (`networkd` or `NetworkManager`), Linux only. | Ignored | Not applicable. |
+| `SET_HOSTNAME` | Host name of the VM. | Supported | See **System** above. |
+| `DNS_HOSTNAME` | `YES`: host name from the reverse DNS name of the first IP. | Ignored | Use `SET_HOSTNAME`. |
+| `DNS` | DNS server of the VM (global). | Ignored | Use `ETHx_DNS`. |
+| `VARIABLE` | An arbitrary variable of the template (the name is yours; `$NIC[...]`, `$NETWORK[...]`, `$IMAGE[...]`, `$USER[...]` are expanded by OpenNebula before the ISO is made). | Ignored | Read only if the final name is one of the pfcontext variables of this document. |
+| **Network interface `ETHx_*` (x = 0, 1, …)** | | | |
+| `ETHx_MAC` | Finds the interface (MAC address). | Supported | Physical NIC only; see **Network interfaces** above. |
+| `ETHx_IP` | IPv4 address of the interface. | Supported | Static, together with `ETHx_MASK`. |
+| `ETHx_MASK` | Network mask. | Supported | Contiguous mask in dotted decimal. |
+| `ETHx_GATEWAY` | Default IPv4 gateway of the interface. | Partly | Applied to the WAN role only; ignored on other roles. |
+| `ETHx_DNS` | DNS servers of the network. | Partly | Merged into one system DNS list (IPv4 and IPv6, at most 4); not per interface. |
+| `ETHx_METHOD` | IPv4 method: empty or `static`, `dhcp`, `skip`. | Ignored | `dhcp` is not started; a valid `IP` and `MASK` are applied even if the method says `skip`. |
+| `ETHx_NETWORK` | Network address. | Ignored | The mask is not derived from it. |
+| `ETHx_IP6`, `ETHx_IPV6` | IPv6 address (`IPV6` is the legacy name). | Ignored | IPv6 addresses are not applied. |
+| `ETHx_IP6_PREFIX_LENGTH` | IPv6 prefix length. | Ignored | Not applied. |
+| `ETHx_IP6_ULA`, `ETHx_IP6_GLOBAL` | IPv6 unique local address / global address generated by OpenNebula. | Ignored | Not applied. |
+| `ETHx_IP6_METRIC` | Metric of the IPv6 default route (Linux). | Ignored | Not applied. |
+| `ETHx_IP6_METHOD` | IPv6 method: `static`, `auto`, `dhcp`, `disable`, `skip`. | Ignored | SLAAC and DHCPv6 are not started. |
+| `ETHx_GATEWAY6`, `ETHx_IP6_GATEWAY` | Default IPv6 gateway (the second name is what OpenNebula generates). | Ignored | Not applied. |
+| `ETHx_ROUTES` | Custom routes: `<network> via <gateway>`, comma-separated. | Ignored | No routes are created. |
+| `ETHx_MTU` | MTU of the interface. | Ignored | The MTU is not changed. |
+| `ETHx_METRIC` | Metric of the IPv4 default route. | Ignored | Not applied. |
+| `ETHx_SEARCH_DOMAIN` | DNS search domain from the NIC, address range or virtual network. | Ignored | Not applied. |
+| `ETHx_VLAN_ID` | VLAN ID of the NIC or network. | Ignored | No VLAN is created. |
+| `ETHx_EXTERNAL` | Marks an external NIC. | Ignored | Not used. |
+| `ETHx_CONTEXT_FORCE_IPV4` | Forces the IPv4 context on an IPv6 or dual-stack network. | Ignored | Not used. |
+| `ETHx_VROUTER_IP`, `ETHx_VROUTER_IP6`, `ETHx_VROUTER_IP6_GLOBAL`, `ETHx_VROUTER_MANAGEMENT` | Floating IPv4/IPv6 address and management flag of a virtual router. | Ignored | Not used. |
+| `ETHx_ALIASy_MAC`, `_IP`, `_MASK`, `_NETWORK` | MAC, IPv4 address, mask and network of the alias y of NIC x. | Ignored | No alias address is created. The MAC is still found in `context.sh` by `iface-remap.sh` (see **Trust** below). |
+| `ETHx_ALIASy_IP6`, `_IPV6`, `_IP6_ULA`, `_IP6_PREFIX_LENGTH`, `_IP6_METHOD`, `_IP6_METRIC` | IPv6 address (legacy name), ULA, prefix length, method and metric of the alias. | Ignored | Not applied. |
+| `ETHx_ALIASy_GATEWAY`, `_GATEWAY6`, `_MTU`, `_METHOD`, `_METRIC`, `_DNS` | Gateway, IPv6 gateway, MTU, method, metric and DNS of the alias (the documentation marks them as not supported for the alias). | Ignored | Not applied. |
+| `ETHx_ALIASy_IP6_GATEWAY`, `_ROUTES`, `_SEARCH_DOMAIN`, `_VLAN_ID`, `_EXTERNAL`, `_CONTEXT_FORCE_IPV4`, `_VROUTER_*` | Further fields that OpenNebula generates for an alias (not in the template reference). | Ignored | Not applied. |
+| **Users, passwords, SSH** | | | |
+| `USERNAME` | User created or changed by the credentials below (Linux; default `root`). | Ignored | Only the existing `admin` user is set. |
+| `PASSWORD` | Plain password of `USERNAME`. | Partly | Sets the `admin` password only (up to 72 bytes); see **System** above. |
+| `PASSWORD_BASE64` | Base64 password. | Ignored | Use `PASSWORD`. A clone of a prepared image has a random password, so this leaves only `SSH_PUBLIC_KEY` or the console. |
+| `CRYPTED_PASSWORD`, `CRYPTED_PASSWORD_BASE64` | Password hash (Linux), plain or Base64. | Ignored | Use `PASSWORD`. |
+| `SSH_PUBLIC_KEY` | Public keys of `USERNAME`/`root`, one per line; OpenNebula 7.4 keeps them in a managed block and removes keys that left the context. | Partly | Keys are only added, to the `admin` user in `config.xml` and to `/root/.ssh/authorized_keys`; a removed key stays. Does not enable SSH (see `SSH_ENABLE`). |
+| `SSH_PUBLIC_KEY_EXCLUSIVE` | `YES`: the context is the only source of keys (Linux). | Ignored | Keys are never removed. |
+| `ENABLE_SSH` | `NO` disables the automatic start of `sshd` (Windows). | Ignored | Use `SSH_ENABLE`. |
+| `WINADMIN` | `NO`: treat the Windows user as a standard user (Windows). | Ignored | Not applicable. |
+| `SECURETTY` | PAM `securetty` check (Linux). | Ignored | Not applicable. |
+| **Scripts, files, cloud-init** | | | |
+| `START_SCRIPT`, `START_SCRIPT_BASE64` | Script run at boot, plain or Base64. | Ignored | Not run. |
+| `INIT_SCRIPTS` | List and order of the ISO scripts (default `init.sh`). | Ignored | Not run. |
+| `FILES`, `FILES_DS` | Files or File images added to the context ISO. | Ignored | Not copied and not run. |
+| `USER_DATA`, `USERDATA`, `USER_DATA_ENCODING` | cloud-config data, its compatibility alias and the encoding (Linux). | Ignored | Not read. |
+| `TARGET`, `DEV_PREFIX` | Device and device prefix of the context ISO. | Ignored | The ISO is expected on `/dev/cd0`. |
+| **Guest options** | | | |
+| `TIMEZONE` | Time zone (zoneinfo name on Linux, `tzutil` name on Windows). | Ignored | Not set. |
+| `GROW_ROOTFS`, `GROW_FS` | Disable the growing of the root file system / list of extra mount points or drives to grow. | Ignored | The root GPT ZFS/UFS partition is always expanded (see **Disk** above); `GROW_ROOTFS="NO"` does not stop it. |
+| `IGNORE_SWAP`, `RECREATE_RUN` | Skip swap auto-mounting / restore `/run` (Linux). | Ignored | Not applicable. |
+| `EJECT_CDROM` | Eject the context CD when done (Windows). | Ignored | The CD is not ejected. |
+| **OneGate** | | | |
+| `TOKEN`, `ONEGATE_ENDPOINT` | `YES` creates `token.txt` / OneGate API address (added automatically with `TOKEN=YES`). | Ignored | `token.txt` is not read. |
+| `REPORT_READY` | Send `READY=YES` to OneGate. | Ignored | No ready signal is sent. |
+| `READY_SCRIPT`, `READY_SCRIPT_PATH` | Script (inline or in the guest) that must succeed before `READY=YES` is sent (Linux). | Ignored | Not run. |
+| `RETRY_COUNT`, `RETRY_INTERVAL` | Number of `REPORT_READY` attempts and the pause in seconds (Linux). | Ignored | Not used. |
+| `VMID`, `DISK_ID` | ID of the VM / of the context disk, generated by OpenNebula. | Ignored | Not used. |
+| **Virtual router and devices (generated by OpenNebula)** | | | |
+| `VROUTER_ID`, `VROUTER_KEEPALIVED_ID`, `VROUTER_KEEPALIVED_PASSWORD` | Virtual router ID, VRRP ID (1–255) and keepalived password. | Ignored | Not used. |
+| `DISKx_MOUNT_TAG`, `DISKx_MOUNT_POINT` | Tag and mount point of a file-system volume. | Ignored | Not mounted. |
+| `PCIx_ADDRESS` and the other `PCIx_*` | Guest PCI address and parameters of a PCI NIC. | Ignored | Not used. |
 
-`NETWORK` is a setting of the OpenNebula template (it makes OpenNebula generate the `ETHx_*` values); the guest never reads it, and `NETWORK="NO"` does not switch pfcontext off.
+`pfcontext` has its own variables that OpenNebula does not define: `WAN_IF`, `LAN_IF`, `ETHx_TYPE` / `ETHERNETx_TYPE`, `WAN_GATEWAY`, `PASSWORD_ROOT`, `SSH_ENABLE`, `PFCTL`, `BLOCK_PRIVATE_NETWORKS`, `BLOCK_BOGON_NETWORKS`, `RC_RELOAD_IFACE`, `RC_RELOAD_ALL`, `FIRST_BOOT`; the `ETHERNETx_*` names (`MAC`, `IP`, `MASK`, `GATEWAY`, `DNS`) are accepted as aliases of `ETHx_*`. They are described in the tables above. Names that appear only in some contextualization packages or in other products and are not in the template reference, such as `HOSTNAME` (the old name of `SET_HOSTNAME`), the global `SEARCH_DOMAIN`, `GATEWAY_IFACE`, `RDP_PORT` and `RDP_SECURITY` (used by Sunstone remote access), `ZONE` or `ZONE_ID`, are ignored too.
+
+**MAC addresses in the context:** at boot `iface-remap.sh` reads `context.sh` as text and takes every MAC-like string in it, whatever the variable is called (also an ignored one such as `ETHx_ALIASy_MAC`). An `optN` assignment with the default description whose MAC is on no NIC is removed only if that MAC is nowhere in the context; a MAC that stays in the context, even in an ignored variable, keeps the assignment.
 
 **Trust:** `context.sh` is run (`.`) as root in the shell of `ContextOnly` with `set -a`, and the status of that command is not checked. A fixed list of the variables of pfcontext itself is saved before and restored after, so the context cannot override them by accident; this is not a sandbox, and functions, traps or other variables of the file are not isolated. Use only the ISO that OpenNebula generated and do not put unused secrets into the context. If a regular file `/mnt/context/context.sh` already exists, a normal run reads it even when the mount of the CD-ROM failed (by the code; not observed on a stand).
 
