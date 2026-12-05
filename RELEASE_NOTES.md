@@ -1,6 +1,7 @@
-# pfcontext 0.5.04
+# pfcontext 0.5.05
 
 ## Behaviour changes since 0.4.29
+- **The context variable `FIRST_BOOT` is removed (0.5.05).** It did nothing but write a log line; a value in `context.sh` is ignored. The first-boot marker `/etc/context.d/firstboot` is unchanged.
 - **`pfcontext-golden-image --all` empties the logs and can delete the configuration backups (0.5.04).** Before the shutdown it empties `context.log`, `/var/log/*.log`, `/var/log/nginx/*.log`, `userlog` and the login records, and deletes rotated copies; the new `--clean-backups` also deletes the `config-*.xml`, `backup.cache` and `config.xml.*` copies of `/cf/conf/backup/` (they keep the old admin hash and addresses; without the option they stay). A symlink instead of a log directory or of the backup directory (or a symlink or hard-linked file inside it), a hard-linked `context.log` and a failed emptying or removal stop the run (symlinks and hard links before the first change) and the VM is not powered off. A repeat with `--keep-admin-password` keeps `admin_password_reset=yes` of an earlier manifest. The manifest, the installation records and `dhcp.cleanup.done` stay; entries written by the shutdown itself stay too.
 - **`WAN_IF`/`LAN_IF` are strict and a wrong one is ignored (0.5.03).** Only `ETH0`–`ETH50` in upper case, without blanks or quotes, is valid. A wrong variable (format, missing or bad `ETHx_MAC`, MAC declared twice) is logged as ignored with its reason code (for example `invalid_wan_if`) and the other, correct variable is applied; the ignored role follows `TYPE` or `config.xml`. A conflict where the valid variable takes the NIC of the other role is refused whole.
 - **The network from the context is written to `config.xml` before pfSense starts (0.5.02).** `ContextOnly --early` runs in `/etc/rc.custom_boot_early` after `iface-remap.sh`: roles, addresses, the WAN gateway, DNS servers, the host name and the WAN `blockpriv`/`blockbogons` flags go into `config.xml` only, so pfSense configures the interfaces from them and the first console menu shows the context addresses. Nothing live is changed there; password, SSH and the rest stay with the boot service, which finds the network unchanged. Without the CD-ROM or with an invalid network context the early step changes nothing. The package adds a second marked line to `/etc/rc.custom_boot_early` (also on upgrade) and `pkg delete` removes both.
@@ -26,6 +27,7 @@
 - After a NIC is removed or renamed by the OS, the boot no longer stops at the interface assignment prompt in the verified cases (0.4.35–0.4.36).
 
 ## Verification
+- Automated tests on 0.5.05: 533 passed, 0 failed, 0 skipped. 0.5.05 is not checked on pfSense; it differs from 0.5.04 only by the removal of `FIRST_BOOT` and one warning text.
 - Automated tests on 0.5.04: 533 passed, 0 failed, 0 skipped. The role conflicts (0.5.03) are verified only by automated tests.
 - On pfSense CE 2.9.2 with 0.5.04 (one template prepared with `--all`, one clone, snapshot and console; the flags of the preparation run were not recorded, the backups are removed only by `--clean-backups`): the clone took WAN/LAN addresses, gateway and DNS from the context, replaced the web GUI certificate and created its own SSH host keys; `--verify-clone` passed. The clone held no template revisions in `/cf/conf/backup/` and no log lines from before its start. What stays: the shutdown lines in `system.log`/`auth.log`, the shutdown record of `utx.log`, the manifest, `dhcp.cleanup.done`, the package install date and the pool history.
 - On pfSense CE 2.9.2 with 0.5.03 (one clone, snapshot and console): with valid `WAN_IF`/`LAN_IF` nothing changed; a swap of the roles by `ETHx_MAC` after the NIC order changed worked (early step `xml=SAVED`, boot run exit 0, default route through the new WAN NIC, `iface-remap.sh` left `config.xml` unchanged with a warning); `WAN_IF='eth2'` with a valid `LAN_IF` was ignored (`ignored (invalid_wan_if)` in the early step and in the boot run), the roles and addresses stayed, exit 0. Not checked on pfSense: the role conflicts (`ignored_<role>_if_conflict`, `role_nic_conflict`) need a third NIC, a missing `ETHx_MAC`, a wrong `LAN_IF`.
@@ -47,4 +49,4 @@
 - It is not tested whether `/etc/rc.custom_boot_early` survives a pfSense upgrade.
 
 ## Files
-In [`packages/`](packages/): `pfcontext-0.5.04-freebsd16.pkg` (CE 2.9.x), `SHA256SUMS`. Full history: `pfSense/CHANGELOG.md`.
+In [`packages/`](packages/): `pfcontext-0.5.05-freebsd16.pkg` (CE 2.9.x), `SHA256SUMS`. Full history: `pfSense/CHANGELOG.md`.

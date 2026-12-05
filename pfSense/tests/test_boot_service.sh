@@ -712,10 +712,9 @@ EOF
     : > "$LOG"
     cat > "$d/mnt/context.sh" <<'EOF'
 SET_HOSTNAME="firstboot-12"
-FIRST_BOOT="NO"
 EOF
     sh "$d/ContextOnly" || return 1
-    grep -q 'Not first boot' "$LOG" && ! grep -q 'First boot operations completed' "$LOG" || return 1
+    grep -q 'Not first boot' "$LOG" && ! grep -q 'First boot operations completed' "$LOG" && ! grep -q 'FIRST_BOOT' "$LOG" || return 1
 
     # FIRST_BOOT is no longer read: the value changes nothing, the marker stays
     : > "$LOG"
@@ -724,7 +723,8 @@ SET_HOSTNAME="firstboot-12"
 FIRST_BOOT="YES"
 EOF
     sh "$d/ContextOnly" || return 1
-    grep -q 'Not first boot' "$LOG" && ! grep -q 'First boot operations completed' "$LOG" && [ -f "$PFCTX_FIRSTBOOT_FLAG" ]
+    grep -q 'Not first boot' "$LOG" && ! grep -q 'First boot operations completed' "$LOG" \
+        && ! grep -q 'FIRST_BOOT' "$LOG" && grep -q '^state=INITIALIZED$' "$PFCTX_FIRSTBOOT_FLAG"
 }
 
 # ---------------------------------------------------------------- 13
@@ -921,7 +921,7 @@ run_case 8  "Постоянная ошибка ContextOnly при загрузк
 run_case 9  "Конкуренция загрузки с devd ContextOnly: отложенный boot обрабатывается без потерь" t09
 run_case 10 "Перезагрузка ОС (очистка /var/run при сохранённом firstboot)" t10
 run_case 11 "Перезагрузка ОС (смена PFCTX_BOOT_ID при наличии файла состояния)" t11
-run_case 12 "Жизненный цикл FIRST_BOOT без cron @reboot/180s и защита от подмены" t12
+run_case 12 "Жизненный цикл маркера firstboot без cron @reboot/180s, защита от подмены, FIRST_BOOT игнорируется" t12
 run_case 13 "Отказ при симлинках boot state, boot lock и firstboot" t13
 run_case 14 "queue-runner.sh: SIGTERM под блокировкой освобождает lock и не запускает ContextOnly" t14
 run_case 15 "queue-runner.sh: SIGINT под блокировкой завершается с 130 и не запускает ContextOnly" t15

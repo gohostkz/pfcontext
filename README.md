@@ -10,7 +10,7 @@ On pfSense CE 2.9.x, as `root`:
 
 ```sh
 pkg install -y xmlstarlet
-pkg add https://github.com/gohostkz/pfcontext/releases/download/v0.5.04/pfcontext-0.5.04-freebsd16.pkg
+pkg add https://github.com/gohostkz/pfcontext/releases/download/v0.5.05/pfcontext-0.5.05-freebsd16.pkg
 ```
 
 Contextualization runs at the next boot; to run it now: `/etc/context.d/ContextOnly`.
@@ -45,11 +45,11 @@ All variables, their values and what is ignored: [pfSense/CONTEXT.md](pfSense/CO
 
 ## Status
 
-0.5.04 is a release. What was checked on pfSense CE 2.9.2, and what was not, is in [RELEASE_NOTES.md](RELEASE_NOTES.md#verification) and [pfSense/ROADMAP.md](pfSense/ROADMAP.md).
+0.5.05 is a release. What was checked on pfSense CE 2.9.2, and what was not, is in [RELEASE_NOTES.md](RELEASE_NOTES.md#verification) and [pfSense/ROADMAP.md](pfSense/ROADMAP.md).
 
 ## Build and test
 
-Full instructions: [pfSense/INSTALL.md](pfSense/INSTALL.md).
+Build options: `./pfSense/build-package.sh --help`; tests: [pfSense/tests/README.md](pfSense/tests/README.md).
 
 ```sh
 # Build the package and local repo for CE 2.9.x

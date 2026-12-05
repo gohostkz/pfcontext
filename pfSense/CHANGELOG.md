@@ -2,6 +2,12 @@
 
 Short history of pfcontext. Versions 0.4.02–0.4.26 were experimental development builds without customer installations; upgrade compatibility is guaranteed only starting from the first published stable release. "Not tested" means no run on a real pfSense system.
 
+## [0.5.05] - 2026-12-06
+- Removed the context variable `FIRST_BOOT`: it only forced an empty first-boot block and wrote a log line. A value in `context.sh` is now ignored. The marker `/etc/context.d/firstboot` is written as before after the first run without errors, and `pfcontext-golden-image` still uses it. The log line of a repeated run is now "Not first boot (… exists), skipping first boot modules".
+- `pkg-pre-install`: the warning about legacy `/etc/rc.initial` hooks no longer refers to a section of `INSTALL.md` that does not exist.
+- Documentation: new `pfSense/CONTEXT.md` (reference of the supported context variables), shorter `README.md` and `INSTALL.md` (installation, upgrade and golden image only); outdated history removed from `ROADMAP.md`, `RELEASE_NOTES.md` and `CHANGELOG.md`.
+- 533 automated test cases passed in a full run. Not tested on pfSense.
+
 ## [0.5.04] - 2026-12-05
 - Found on a clone of a 0.5.03 image: the template's traces stayed in the VM (old configuration backups with the old password hash and addresses, system/auth/filter/gateway logs with the installation and the template's login, login records, the first line of `context.log`).
 - `pfcontext-golden-image --all` now empties as its last step (before the shutdown) `/var/log/context.log`, every `/var/log/*.log`, `/var/log/nginx/*.log`, `userlog`, `utx.log` and `utx.lastlogin`, and deletes rotated copies (`name.N`, `name.NN`, `name.NNN`, also `.bz2`, `.gz`, `.xz`, `.zst`, also without the log itself). The final `Golden image prepared` line is written before the emptying, so `context.log` of the image is empty; the manifest stays (`--verify-clone` needs it).

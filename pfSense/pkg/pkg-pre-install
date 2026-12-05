@@ -209,7 +209,7 @@ done
 if [ -f "$_rc_initial" ] && [ ! -L "$_rc_initial" ]; then
     if grep -qE 'contextallrun_started|/etc/context\.d/(ContextOnly|(modules/)?ResizeZfs)' "$_rc_initial" 2>/dev/null; then
         printf '%s\n' "pfcontext: WARNING: legacy pfcontext hooks detected in ${_rc_initial}." >&2
-        printf '%s\n' "pfcontext: /etc/rc.initial is NOT modified by this package. Restore stock /etc/rc.initial from pfSense-rc / pfSense-base (see INSTALL)." >&2
+        printf '%s\n' "pfcontext: /etc/rc.initial is NOT modified by this package. Restore stock /etc/rc.initial from pfSense-rc / pfSense-base." >&2
     fi
 fi
 
