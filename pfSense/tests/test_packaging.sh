@@ -14,7 +14,6 @@ SRC_DIR="${PFCTX_SRC_DIR:-$REPO_DIR}"
 
 BUILD_SCRIPT="$SRC_DIR/build-package.sh"
 INSTALL_DOC="$SRC_DIR/INSTALL.md"
-OPS_DOC="$SRC_DIR/OPERATIONS.md"
 AGENTS_DOC="$SRC_DIR/AGENTS.md"
 FIXTURE_XML="$SCRIPT_DIR/fixtures/config.xml"
 
@@ -43,7 +42,7 @@ if [ -z "$BSDTAR_BIN" ] || [ -z "$SHA256_BIN" ] || [ -z "$REAL_FLOCK" ]; then
     exit 0
 fi
 
-for req in "$BUILD_SCRIPT" "$INSTALL_DOC" "$OPS_DOC" "$AGENTS_DOC" "$FIXTURE_XML" \
+for req in "$BUILD_SCRIPT" "$INSTALL_DOC" "$AGENTS_DOC" "$FIXTURE_XML" \
     "$SRC_DIR/pkg/pkg-pre-install" "$SRC_DIR/pkg/pkg-post-install" \
     "$SRC_DIR/pkg/pkg-pre-deinstall" "$SRC_DIR/pkg/pkg-post-deinstall"; do
     if [ ! -f "$req" ]; then
@@ -225,16 +224,9 @@ t01() {
         [ -f "$SRC_DIR/pkg/$h" ] && sh -n "$SRC_DIR/pkg/$h" || return 1
     done
     sh -n "$BUILD_SCRIPT" || return 1
-    grep -q 'build-package.sh' "$OPS_DOC" \
-        && grep -q 'pfsense-2.8-freebsd15' "$OPS_DOC" \
-        && grep -q 'pfsense-2.9-freebsd16' "$OPS_DOC" \
-        && grep -q 'pkg install' "$INSTALL_DOC" \
-        && grep -q 'pkg upgrade' "$INSTALL_DOC" \
+    grep -q 'pkg add' "$INSTALL_DOC" \
         && grep -q 'pkg delete' "$INSTALL_DOC" \
-        && grep -q 'pkg add -f' "$INSTALL_DOC" \
-        && grep -q 'pkg update -f -r pfcontext-local' "$INSTALL_DOC" \
-        && grep -q 'PFCTL=NO' "$OPS_DOC" \
-        && grep -q 'pfcontext-local.conf' "$INSTALL_DOC"
+        && grep -q 'pkg add -f' "$INSTALL_DOC"
 }
 
 # ---------------------------------------------------------------- 2

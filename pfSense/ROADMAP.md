@@ -164,7 +164,7 @@ Acceptance: bridges survive reboot, an unchanged context changes nothing, runtim
 
 ### 9. Release
 
-- [ ] Align `README.md`, `CONTEXT.md`, `INSTALL.md`, `OPERATIONS.md`, `RELEASE_NOTES.md` and `tests/README.md` with the code.
+- [ ] Align `README.md`, `CONTEXT.md`, `INSTALL.md`, `RELEASE_NOTES.md` and `tests/README.md` with the code.
 - [ ] Verify install, upgrade, rollback and removal of the package, including preservation of the policy file, `config.xml`, SSH keys and `firstboot`.
 
 ## 8. Open decisions
@@ -186,6 +186,6 @@ Acceptance: bridges survive reboot, an unchanged context changes nothing, runtim
 1. Rebuild the golden image with the current package (`packages/`, 0.5.04) using `pfcontext-golden-image --all`, deploy clones and compare certificates and SSH host keys (0.4.41).
    Check `ResizeZfs` (0.4.42–0.4.44) on a CE 2.9.2 VM with a snapshot and console: still open.
    Then finish MAC matching for clones (reproduced on CE 2.9.2 with 0.4.40): the `ContextOnly` part (matching by `hwaddr`, setting the active address) is in 0.4.45 and waits for a check on a clone; replacing an inherited `spoofmac` early at boot is still open.
-2. Make the project CE 2.9.x only: remove the CE 2.8.x target from `build-package.sh`, its tests and `OPERATIONS.md`.
+2. Make the project CE 2.9.x only: remove the CE 2.8.x target from `build-package.sh`, and its tests.
 3. Fix bridge references (1.6) and run the native checks for 1.2–1.4.
 4. Start stage 2 with baseline measurements.

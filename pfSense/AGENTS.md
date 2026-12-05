@@ -202,7 +202,7 @@ If `shellcheck disable` is used, state why the warning is suppressed.
 Do not present a missing analyzer as a passed check.
 
 ## 16. Logging requirements
-The log format is implemented (`pfctx_log` in `modules/lock.sh`; fields, levels and results are described in `OPERATIONS.md`, "Log format"). Keep it consistent:
+The log format is implemented (`pfctx_log` in `modules/lock.sh`; fields, levels and results are visible in `/var/log/context.log`). Keep it consistent:
 - Never output passwords, bcrypt hashes, private keys or other sensitive data.
 - Do not report an operation as successful when it is not; distinguish changed, unchanged, skipped, error, partial and recovered.
 - Check for duplicate messages.

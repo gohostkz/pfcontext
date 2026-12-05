@@ -97,7 +97,7 @@ Before pfSense checks interfaces at boot, an early script updates device names i
 
 ### 6.1 Web GUI certificate and SSH host keys
 
-pfcontext remembers both when it is installed and replaces them once after the next boot, so VMs deployed from one image do not share private keys. Prepare the template with `pfcontext-golden-image --all` after installing the package (it checks that the template was not rebooted, replaces the `admin` password with an unstored random one unless `--keep-admin-password` is given, empties the logs, deletes the configuration backups with `--clean-backups`, and powers off), without a reboot in between. A certificate that is not the pfSense `GUI default` one and host keys changed after the installation are kept; SSH clients will report the new host key. Steps: [golden image](INSTALL.md#3-golden-image-vm-template), [keeping them on one VM](OPERATIONS.md#4-keep-the-certificate-and-ssh-host-keys-on-one-vm-one-time).
+pfcontext remembers both when it is installed and replaces them once after the next boot, so VMs deployed from one image do not share private keys. Prepare the template with `pfcontext-golden-image --all` after installing the package (it checks that the template was not rebooted, replaces the `admin` password with an unstored random one unless `--keep-admin-password` is given, empties the logs, deletes the configuration backups with `--clean-backups`, and powers off), without a reboot in between. A certificate that is not the pfSense `GUI default` one and host keys changed after the installation are kept; SSH clients will report the new host key. Steps: [golden image](INSTALL.md#3-golden-image-vm-template).
 
 ### 6.2 LAN DHCP
 

@@ -4,7 +4,7 @@ Native FreeBSD `pkg(8)` package for OpenNebula contextualization on pfSense. Con
 
 ## 1. Target
 
-pfSense CE 2.9.x (`FreeBSD:16:amd64`); CE 2.8.x is not supported. Boot runs once via `/usr/local/etc/rc.d/pfcontext.sh`; `/etc/rc.initial` is not used. Build, package contents and diagnostics: [OPERATIONS.md](OPERATIONS.md).
+pfSense CE 2.9.x (`FreeBSD:16:amd64`); CE 2.8.x is not supported. Boot runs once via `/usr/local/etc/rc.d/pfcontext.sh`; `/etc/rc.initial` is not used.
 
 ## 2. Install, upgrade, remove, rollback
 
@@ -18,48 +18,12 @@ pkg add "https://github.com/gohostkz/pfcontext/releases/download/v${VERSION}/pfc
 
 | Action | Command on pfSense (`root`) |
 | --- | --- |
-| Install (local repo) | `pkg update -f -r pfcontext-local && pkg install -y pfcontext` |
-| Install (direct `.pkg`) | `pkg add /root/pfcontext-repo/pfcontext-<VERSION>.pkg` (replace `<VERSION>` by the version) |
-| Upgrade (local repo) | `pkg update -f -r pfcontext-local && pkg upgrade -y pfcontext` |
-| Reinstall (restore the 22 files) | local repo: `pkg install -f -y pfcontext`; direct `.pkg`: `pkg add -f <path-or-url>` |
+| Install | `pkg add` of the release package (above) |
+| Upgrade, reinstall (restores the 22 files) | `pkg add -f "https://github.com/gohostkz/pfcontext/releases/download/v${VERSION}/pfcontext-${VERSION}-freebsd16.pkg"` |
 | Remove | `pkg delete -y pfcontext` |
-| Rollback (archive, same ABI) | `pkg add -f /path/to/pfcontext-<OLD_VERSION>.pkg` |
-| Rollback (local repo) | `pkg update -f -r pfcontext-local && pkg install -f -y -r pfcontext-local pfcontext-<OLD_VERSION>`; works only if that version is in the repo index (build with `PFCTX_REPO_KEEP_OLD=1`), otherwise use the archive |
+| Rollback (same ABI) | `pkg add -f <path-or-url of pfcontext-<OLD_VERSION>-freebsd16.pkg>` |
 
 After an install, upgrade or rollback: `pkg info pfcontext && cat /etc/context.d/VERSION`.
-
-### Local repository
-
-Enable SSH on pfSense (`System -> Advanced -> Enable Secure Shell`).
-
-```sh
-TARGET_DIR="dist/pfsense-2.9-freebsd16"
-VERSION=0.5.04   # the version to install
-
-# 1. Copy the new repo next to the current one and verify the checksum
-ssh root@host "rm -rf /root/pfcontext-repo.new && mkdir -p /root/pfcontext-repo.new"
-scp -r "${TARGET_DIR}/repo/." root@host:/root/pfcontext-repo.new/
-scp "${TARGET_DIR}/pfcontext-${VERSION}.pkg.sha256" root@host:/root/pfcontext-repo.new/
-# FreeBSD without sha256sum:
-# sha256 -c "$(awk '{print $1}' pfcontext-${VERSION}.pkg.sha256)" pfcontext-${VERSION}.pkg
-# Switch only if the check passed; the previous repo is kept under a unique name
-ssh root@host "cd /root/pfcontext-repo.new && sha256sum -c pfcontext-${VERSION}.pkg.sha256" \
-  && ssh root@host 'if [ -d /root/pfcontext-repo ]; then mv /root/pfcontext-repo "/root/pfcontext-repo.old.$(date +%Y%m%d%H%M%S)" || exit 1; fi; mv /root/pfcontext-repo.new /root/pfcontext-repo'
-
-# 2. Register the repo (do not edit the stock pfSense.conf)
-ssh root@host 'mkdir -p /usr/local/etc/pkg/repos && cat > /usr/local/etc/pkg/repos/pfcontext-local.conf << "EOF"
-pfcontext-local: {
-  url: "file:///root/pfcontext-repo",
-  enabled: yes,
-  mirror_type: "none"
-}
-EOF'
-
-# 3. Install or upgrade
-ssh root@host "pkg update -f -r pfcontext-local && pkg install -y pfcontext"
-```
-
-Disable the local repo: `rm -f /usr/local/etc/pkg/repos/pfcontext-local.conf`.
 
 ## 3. Golden image (VM template)
 
