@@ -1,4 +1,4 @@
-# pfcontext 0.5.04 (pre-release)
+# pfcontext 0.5.04
 
 ## Behaviour changes since 0.4.29
 - **`pfcontext-golden-image --all` empties the logs and can delete the configuration backups (0.5.04).** Before the shutdown it empties `context.log`, `/var/log/*.log`, `/var/log/nginx/*.log`, `userlog` and the login records, and deletes rotated copies; the new `--clean-backups` also deletes the `config-*.xml`, `backup.cache` and `config.xml.*` copies of `/cf/conf/backup/` (they keep the old admin hash and addresses; without the option they stay). A symlink instead of a log directory or of the backup directory (or a symlink or hard-linked file inside it), a hard-linked `context.log` and a failed emptying or removal stop the run (symlinks and hard links before the first change) and the VM is not powered off. A repeat with `--keep-admin-password` keeps `admin_password_reset=yes` of an earlier manifest. The manifest, the installation records and `dhcp.cleanup.done` stay; entries written by the shutdown itself stay too.

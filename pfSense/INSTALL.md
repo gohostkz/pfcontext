@@ -130,7 +130,7 @@ Two separate steps on the template VM, as `root`, from the console or SSH.
 ```sh
 pkg delete -y pfcontext     # skip if not installed
 pkg install -y xmlstarlet
-pkg add https://raw.githubusercontent.com/gohostkz/pfcontext/builds/packages/pfcontext-<VERSION>-freebsd16.pkg
+pkg add https://github.com/gohostkz/pfcontext/releases/download/v<VERSION>/pfcontext-<VERSION>-freebsd16.pkg
 ```
 
 **2. Prepare the image** with `pfcontext-golden-image` (part of the package; no arguments prints the help):
@@ -166,7 +166,7 @@ A fresh installation replaces the web GUI certificate and the SSH host keys afte
 
 ```sh
 pkg install -y xmlstarlet
-pkg add https://raw.githubusercontent.com/gohostkz/pfcontext/builds/packages/pfcontext-<VERSION>-freebsd16.pkg
+pkg add https://github.com/gohostkz/pfcontext/releases/download/v<VERSION>/pfcontext-<VERSION>-freebsd16.pkg
 rm /etc/context.d/webgui.cert.installed /etc/context.d/sshkeys.installed
 ls /etc/context.d/*.installed   # expected: No such file or directory
 ```
