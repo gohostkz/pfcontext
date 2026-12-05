@@ -202,42 +202,11 @@ If `shellcheck disable` is used, state why the warning is suppressed.
 Do not present a missing analyzer as a passed check.
 
 ## 16. Logging requirements
-During further stabilization, bring logging to a single format.
-
-Proposed format:
-
-```text
-2026-11-25 15:51:53 [INFO] [pfcontext:0.4.08] [PID:89162] [ContextOnly] Context processing started
-```
-
-Include:
-- Date and time.
-- Message level.
-- pfcontext version.
-- Process PID.
-- Run identifier.
-- Module name.
-- Trigger source, if it can be determined reliably.
-- Operation result.
-- Return code on error.
-
-Support the levels `INFO`, `WARN`, `ERROR` and `DEBUG`.
-
-Distinguish the states:
-- Changed.
-- Unchanged.
-- Skipped.
-- Error.
-- Partially completed.
-- Recovered.
-
-Eliminate false messages about successful operations.
-
-Do not output passwords, bcrypt hashes, private keys or other sensitive data.
-
-Check for duplicate messages.
-
-Do not change the whole logging mechanism within the current stage if that goes beyond its scope. Record a separate roadmap task.
+The log format is implemented (`pfctx_log` in `modules/lock.sh`; fields, levels and results are described in `OPERATIONS.md`, "Log format"). Keep it consistent:
+- Never output passwords, bcrypt hashes, private keys or other sensitive data.
+- Do not report an operation as successful when it is not; distinguish changed, unchanged, skipped, error, partial and recovered.
+- Check for duplicate messages.
+- Do not change the whole logging mechanism within a stage if that goes beyond its scope; record a separate roadmap task.
 
 ## 17. Runtime invariants and regression requirements
 Maintain the following runtime guarantees across all changes:

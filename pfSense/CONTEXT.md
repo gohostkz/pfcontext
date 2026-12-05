@@ -25,17 +25,7 @@ Variables marked "not in the early step" below are applied only by the normal ru
 
 ## 2. Example
 
-OpenNebula VM template. With `NETWORK="YES"` OpenNebula generates the `ETHx_*` values of every NIC; pfcontext uses `ETHx_MAC`, `ETHx_IP`, `ETHx_MASK`, `ETHx_GATEWAY` and `ETHx_DNS` of them; the interface roles are added by hand:
-
-```text
-CONTEXT = [
-  NETWORK        = "YES",
-  WAN_IF         = "ETH0",
-  LAN_IF         = "ETH1",
-  SET_HOSTNAME   = "fw01",
-  SSH_PUBLIC_KEY = "$USER[SSH_PUBLIC_KEY]",
-  PASSWORD       = "change-me" ]
-```
+A template example is in the [README](../README.md#quick-start). With `NETWORK="YES"` OpenNebula generates the `ETHx_*` values of every NIC; pfcontext uses `ETHx_MAC`, `ETHx_IP`, `ETHx_MASK`, `ETHx_GATEWAY` and `ETHx_DNS` of them; the interface roles (`WAN_IF`, `LAN_IF`) are added by hand.
 
 ## 3. Network interfaces
 
@@ -66,7 +56,7 @@ CONTEXT = [
 - A `TYPE` that contradicts them is ignored with a warning: any `TYPE` on the selected NIC, or a `wan`/`lan` `TYPE` on another NIC.
 - A role moves to another NIC only if that NIC has `IP` and `MASK`, or if `config.xml` already binds the role to it. The `ETHx_DNS` of the `WAN_IF` NIC come first.
 
-**Migration.** existing `TYPE` settings keep working, also together with `WAN_IF`/`LAN_IF`. To move over, add `WAN_IF`/`LAN_IF` that point at the same NICs, then remove the `wan`/`lan` `TYPE` lines; `TYPE` stays valid for `optN`. Removing the `wan`/`lan` `TYPE` is not planned before the first stable release. **Limit.** if a WAN or LAN NIC is replaced while the VM is off and `WAN_IF`/`LAN_IF` change at the same time, the boot can stop at the interface assignment prompt, as it already can when a WAN or LAN NIC is replaced without them.
+**Migration.** existing `TYPE` settings keep working, also together with `WAN_IF`/`LAN_IF`. To move over, add `WAN_IF`/`LAN_IF` that point at the same NICs, then remove the `wan`/`lan` `TYPE` lines; `TYPE` stays valid for `optN`. **Limit.** if a WAN or LAN NIC is replaced while the VM is off and `WAN_IF`/`LAN_IF` change at the same time, the boot can stop at the interface assignment prompt, as it already can when a WAN or LAN NIC is replaced without them.
 
 ### 3.3 Matching NICs and `optN` roles
 
@@ -97,7 +87,7 @@ Before pfSense checks interfaces at boot, an early script updates device names i
 | Variable | Values | Default | Behaviour |
 | --- | --- | --- | --- |
 | `SSH_ENABLE` | `YES`/`1`, `NO`/`0` (case-insensitive) | not set | `YES` sets `system/ssh/enable` in `config.xml`, reloads `sshd` and the packet filter; `NO` removes the flag and asks the listener to stop (the code does not touch established sessions). It does not edit any firewall rule and does not open port 22 on WAN by itself: the pfSense rules apply (a reload of the filter can refresh the automatic rules of pfSense). Unset or empty: SSH is not touched. Whitespace and quotes are removed from the whole value before the comparison (only blanks or quotes count as empty); other values only log a warning. Applied in every normal run (boot, event or queue, manual), not in the early step. Skipped, `NO` too, when an earlier step of the same run set an error flag (password, XML or context error); an ignored `WAN_IF`/`LAN_IF` sets none. If `config.xml` and the running `sshd` already match, nothing is written or restarted (`UNCHANGED`). A failed apply is `TRANSIENT` (`sshd_apply_failed`), the queue retries it and earlier changes are not rolled back; `CHANGED` in the log means the pfSense script reported success, not a successful login. |
-| `PFCTL` | `YES`/`1`, `NO`/`0` (case-insensitive) | not set | `NO` **disables** `pf` and keeps it disabled; `YES` enables it. **Unset or empty: `pf` is not touched** (since 0.4.29; earlier versions disabled it). Other values change nothing (blanks and quotes are not removed: `"NO "` is not `NO`). An earlier `NO` stays in effect until `YES` or a reboot. Applied in every normal run, not in the early step; skipped after an earlier error of the same run. This switch is the pf kernel state; `BLOCK_*` below are WAN flags in `config.xml`. |
+| `PFCTL` | `YES`/`1`, `NO`/`0` (case-insensitive) | not set | `NO` **disables** `pf` and keeps it disabled; `YES` enables it. **Unset or empty: `pf` is not touched.** Other values change nothing (blanks and quotes are not removed: `"NO "` is not `NO`). An earlier `NO` stays in effect until `YES` or a reboot. Applied in every normal run, not in the early step; skipped after an earlier error of the same run. This switch is the pf kernel state; `BLOCK_*` below are WAN flags in `config.xml`. |
 | `BLOCK_PRIVATE_NETWORKS` | `YES`, `NO` (exactly, upper case) | `YES` | `YES` blocks private networks on WAN (an empty value is `YES` too). Any other value refuses the update (`PERMANENT`, `invalid_block_private_networks`). Also written in the early step. Without a `wan` role: warning, skipped. |
 | `BLOCK_BOGON_NETWORKS` | `YES`, `NO` (exactly, upper case) | `YES` | `YES` blocks bogon networks on WAN (an empty value is `YES` too). Any other value refuses the update (`PERMANENT`, `invalid_block_bogon_networks`). Also written in the early step. Without a `wan` role: warning, skipped. |
 | `RC_RELOAD_IFACE` | `YES`, `NO` | `NO` | Only the exact `YES` forces `restartallwan`; any other value is `NO` without a warning, and `NO` does not stop the automatic restart when interfaces change. Applied in every normal run, not in the early step. |

@@ -17,6 +17,7 @@ RC_SERVICE="$SRC_DIR/usr/local/etc/rc.d/pfcontext.sh"
 DEVD_CONF="$SRC_DIR/etc/devd/context.conf"
 NEWSYSLOG_CONF="$SRC_DIR/usr/local/etc/newsyslog.conf.d/pfcontext.conf"
 INSTALL_DOC="$SRC_DIR/INSTALL.md"
+OPS_DOC="$SRC_DIR/OPERATIONS.md"
 TESTS_README="$SRC_DIR/tests/README.md"
 BUILD_SCRIPT="$SRC_DIR/build-package.sh"
 CHANGEPASS="$SRC_DIR/etc/phpshellsessions/ChangePassTool"
@@ -893,18 +894,18 @@ EOF
 # ---------------------------------------------------------------- 14
 # INSTALL & documentation consistency: no mass deletion of logs/backups, accurate diagnostics & rotation docs
 t14() {
-    [ -f "$INSTALL_DOC" ] && [ -f "$TESTS_README" ] || return 1
+    [ -f "$INSTALL_DOC" ] && [ -f "$OPS_DOC" ] && [ -f "$TESTS_README" ] || return 1
     # The documented package file count must match the one build-package.sh enforces.
     _t14_n=$(sed -n 's/.*"$_bvp_cnt" -eq \([0-9][0-9]*\) .*/\1/p' "$SRC_DIR/build-package.sh")
-    [ -n "$_t14_n" ] && grep -Fq "Package Contents ($_t14_n files" "$INSTALL_DOC" || return 1
-    ! grep -qE 'find[[:space:]]+/var/log.*-exec[[:space:]]+rm|rm[[:space:]]+-rf?[[:space:]]+/cf/conf/backup/\*' "$INSTALL_DOC" || return 1
+    [ -n "$_t14_n" ] && grep -Fq "Package Contents ($_t14_n files" "$OPS_DOC" || return 1
+    ! grep -qE 'find[[:space:]]+/var/log.*-exec[[:space:]]+rm|rm[[:space:]]+-rf?[[:space:]]+/cf/conf/backup/\*' "$INSTALL_DOC" "$OPS_DOC" || return 1
 
-    grep -q 'newsyslog' "$INSTALL_DOC" \
-        && grep -q '/usr/local/etc/newsyslog.conf.d/pfcontext.conf' "$INSTALL_DOC" \
-        && grep -q '/var/etc/newsyslog.conf.d/pfcontext.conf' "$INSTALL_DOC" \
-        && grep -q 'JBCN' "$INSTALL_DOC" \
-        && grep -q 'PFCTX_LOG_DEBUG=1' "$INSTALL_DOC" \
-        && grep -q 'pfcontext.sh status' "$INSTALL_DOC" \
+    grep -q 'newsyslog' "$OPS_DOC" \
+        && grep -q '/usr/local/etc/newsyslog.conf.d/pfcontext.conf' "$OPS_DOC" \
+        && grep -q '/var/etc/newsyslog.conf.d/pfcontext.conf' "$OPS_DOC" \
+        && grep -q 'JBCN' "$OPS_DOC" \
+        && grep -q 'PFCTX_LOG_DEBUG=1' "$OPS_DOC" \
+        && grep -q 'pfcontext.sh status' "$OPS_DOC" \
         && grep -q 'test_logging_rotation.sh' "$TESTS_README"
 }
 

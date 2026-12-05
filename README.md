@@ -36,7 +36,8 @@ All variables, their values and what is ignored: [pfSense/CONTEXT.md](pfSense/CO
 | Document | Contents |
 | --- | --- |
 | [pfSense/CONTEXT.md](pfSense/CONTEXT.md) | Context variables: network, system, firewall, ignored OpenNebula variables, trust |
-| [pfSense/INSTALL.md](pfSense/INSTALL.md) | Build, install, upgrade, rollback, golden image, legacy migration, diagnostics |
+| [pfSense/INSTALL.md](pfSense/INSTALL.md) | Install, upgrade, rollback, golden image (VM template) |
+| [pfSense/OPERATIONS.md](pfSense/OPERATIONS.md) | Build, package contents, diagnostics, log format and rotation |
 | [RELEASE_NOTES.md](RELEASE_NOTES.md) | Current release: changes, what is verified, known limitations |
 | [pfSense/CHANGELOG.md](pfSense/CHANGELOG.md) | History of releases |
 | [pfSense/ROADMAP.md](pfSense/ROADMAP.md) | Open tasks and verification plan |
@@ -49,7 +50,7 @@ All variables, their values and what is ignored: [pfSense/CONTEXT.md](pfSense/CO
 
 ## Build and test
 
-Full instructions: [pfSense/INSTALL.md](pfSense/INSTALL.md).
+Full instructions: [pfSense/OPERATIONS.md](pfSense/OPERATIONS.md).
 
 ```sh
 # Build the package and local repo for CE 2.9.x

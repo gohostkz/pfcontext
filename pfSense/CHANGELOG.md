@@ -81,13 +81,11 @@ Short history of pfcontext. Versions 0.4.02–0.4.26 were experimental developme
 ## [0.4.35] - 2026-11-30
 - Fixed: after a NIC is removed, device names in `config.xml` are corrected by hardware MAC early at boot (via `/etc/rc.custom_boot_early`), so pfSense should not stop at the interface assignment prompt.
 - Limitation: nothing is changed when the match is ambiguous (stale assignment on a reused name, VLAN/QinQ/LAGG/PPP references).
-- Known issue: if a NIC is removed while the VM is off, the boot still stops at the console assignment prompt, because its saved assignment is removed too late.
 - 466 automated test cases passed in a full run. On pfSense CE 2.9.2: names were corrected at boot after a hot NIC removal and after a change of NIC model (Realtek to VirtIO). CE 2.8.x not tested.
 
 ## [0.4.34] - 2026-11-30
 - Fixed: an OPT role is now bound to the NIC MAC address. Removing a NIC no longer shifts the following ones (previously `opt2` became `opt1` and took over its interface settings).
 - Behaviour change: a new NIC gets the lowest free OPT number, including a gap left by a removed NIC. An explicit `TYPE=optN` still takes priority.
-- Known issue: after a NIC is removed, a reboot that renames the remaining devices can stop pfSense at the console interface assignment prompt.
 - 463 automated test cases passed in a full run. On pfSense CE 2.9.2: NIC removal, addition and a reboot without hardware changes passed. CE 2.8.x not tested.
 
 ## [0.4.33] - 2026-11-30
@@ -126,81 +124,6 @@ Short history of pfcontext. Versions 0.4.02–0.4.26 were experimental developme
 - Rollback deletes the default route only when both the gateway and the interface match what this run installed.
 - `authorized_keys` is not overwritten if the WebGUI changed it concurrently.
 
-## [0.4.26] - 2026-11-27
-- Safer GPT handling and disk lock retention while a disk tool is still running.
-- `pkg` hooks hardened against concurrent transactions, PID reuse and the `pkg` process reaper.
-- Safe migration of the legacy `/etc/cron.d/context.pkgsave`; atomic package repository build.
+## 0.4.02–0.4.26
 
-## [0.4.25] - 2026-11-27
-- Disk expansion: correct geometry for 4Kn and disks over 2 TiB, handling of delayed GEOM updates, fail-closed treatment of GPT `[MODIFIED]`.
-- Result statuses are reported only after measured size changes; hardened lock and process life cycle.
-
-## [0.4.24] - 2026-11-27
-- Fixed saving of `config.xml` after a password change.
-- Consistency between the XML commit and runtime apply, targeted rollback on signals, bounded backup rotation, no secrets in process arguments or environment.
-
-## [0.4.23] - 2026-11-27
-- Recovery of a stale boot state, safer event acknowledgement, `devd` rule priorities, `pf` marker crash window.
-
-## [0.4.22] - 2026-11-27
-- Protection of interface assignments when the interface list is incomplete; resize lock held for the lifetime of the disk tool; consistent `pf` state and marker.
-
-## [0.4.21] - 2026-11-27
-- Internal cleanup: fewer duplicate functions and external processes; shared test helpers.
-
-## [0.4.20] - 2026-11-27
-- Root disk expansion rebuilt: the device is detected from the mounted `/`, sizes are verified before and after, recovery after interruption.
-
-## [0.4.19] - 2026-11-26
-- Unified logging with secret redaction and native log rotation through `newsyslog`.
-
-## [0.4.18] - 2026-11-26
-- Pending DNS changes survive failures and are no longer reported as successful when they are not.
-
-## [0.4.17] - 2026-11-26
-- DNS handling aligned with pfSense (resolver, forwarder, DHCP), with rollback of `resolv.conf`.
-
-## [0.4.16] - 2026-11-26
-- Separate builds for CE 2.8.x and CE 2.9.x; protection against races between package operations and running scripts; safe removal with `PFCTL=NO`.
-
-## [0.4.15] - 2026-11-26
-- First FreeBSD `pkg` packaging with lifecycle hooks and a local repository.
-
-## [0.4.14] - 2026-11-26
-- `/etc/rc.initial` is no longer modified; start-up moved to a native `rc.d` service.
-
-## [0.4.13] - 2026-11-26
-- Reliable `pf` enable/disable with state verification and a safe marker file.
-
-## [0.4.12] - 2026-11-26
-- Idempotent reconciliation: no restarts or rewrites when nothing changed; interface matching by MAC address.
-
-## [0.4.11] - 2026-11-26
-- Persistent event queue with retries and a once-a-minute queue runner.
-
-## [0.4.10] - 2026-11-25
-- Snapshot and rollback of the runtime network state when saving the configuration fails.
-
-## [0.4.09] - 2026-11-25
-- Shared locking module and serialization of concurrent runs.
-
-## [0.4.08] - 2026-11-25
-- Consistent configuration snapshot and integration with the pfSense configuration lock.
-
-## [0.4.07] - 2026-11-25
-- Atomic saving of `config.xml`.
-
-## [0.4.06] - 2026-11-25
-- Stable handling of the WAN gateway and default route.
-
-## [0.4.05] - 2026-11-25
-- Stricter error checks in firewall flag handling and configuration synchronization.
-
-## [0.4.04] - 2026-11-25
-- Idempotent WAN `blockpriv`/`blockbogons` handling.
-
-## [0.4.03] - 2026-11-25
-- Fixed password handling: no shell or PHP injection, no passwords in process arguments, `bcrypt` length limit.
-
-## [0.4.02] - 2026-11-20
-- Initial state of the project.
+Experimental development builds without customer installations; the history is in git (`git log`).
