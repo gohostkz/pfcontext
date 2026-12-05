@@ -11,7 +11,6 @@ Reference of the `context.sh` variables that pfcontext reads, and of what it ign
 5. [Firewall and services](#5-firewall-and-services)
 6. [Behaviour without variables](#6-behaviour-without-variables)
 7. [Trust](#7-trust)
-8. [Variables that are not supported](#8-variables-that-are-not-supported)
 
 ## 1. How the context is read
 
@@ -22,11 +21,11 @@ Reference of the `context.sh` variables that pfcontext reads, and of what it ign
 | **Early** (`ContextOnly --early`) | Before pfSense configures interfaces | Writes `config.xml` only: roles, addresses, WAN gateway, DNS, host name, WAN blocks. Nothing live. |
 | **Normal** (boot service, `devd` events, queue, manual `/etc/context.d/ContextOnly`) | After the interfaces are set up | The rest: password, SSH keys, `SSH_ENABLE`, `PFCTL`, reloads, disk expansion. It finds the network unchanged if the early step succeeded. |
 
-Variables marked "not in the early step" below are applied only by the normal run.
+Variables marked "not in the early step" below are applied only by the normal run. Only the variables described in this document are read; any other name in `context.sh` has no effect.
 
 ## 2. Example
 
-OpenNebula VM template. With `NETWORK="YES"` OpenNebula generates the `ETHx_*` values of every NIC; pfcontext applies only `ETHx_MAC`, `ETHx_IP`, `ETHx_MASK`, `ETHx_GATEWAY` and `ETHx_DNS` of them (see [Variables that are not supported](#8-variables-that-are-not-supported)); the interface roles are added by hand:
+OpenNebula VM template. With `NETWORK="YES"` OpenNebula generates the `ETHx_*` values of every NIC; pfcontext uses `ETHx_MAC`, `ETHx_IP`, `ETHx_MASK`, `ETHx_GATEWAY` and `ETHx_DNS` of them; the interface roles are added by hand:
 
 ```text
 CONTEXT = [
@@ -89,9 +88,9 @@ Before pfSense checks interfaces at boot, an early script updates device names i
 | --- | --- | --- |
 | `SET_HOSTNAME` | letters, digits, `-`, `.`; at most 253 characters | Sets the system hostname (in `config.xml` also in the early step). No leading or trailing `.` or `-`, no `..`, `.-` or `-.`, no blanks or quotes; the length of one label is not checked. An invalid value refuses the update (`PERMANENT`, `invalid_hostname`): `config.xml` is not synchronised. |
 | `WAN_GATEWAY` | IPv4 address | Used only when the WAN interface has no `GATEWAY`. A non-empty value must be a valid IPv4 address even when `ETHx_GATEWAY` is set: an invalid one refuses the whole update (`PERMANENT`, `invalid_wan_gateway`). |
-| `PASSWORD` | up to 72 bytes | `admin` password (plain text only: `USERNAME`, `PASSWORD_BASE64` and `CRYPTED_PASSWORD*` are ignored), applied in every normal run (boot, event or queue, manual), not in the early step; empty or unset: not changed, the same password: not written. More than 72 bytes refuses the run (`PERMANENT`, `password_too_long`). The password is written even if a network step failed earlier and is never rolled back. |
+| `PASSWORD` | up to 72 bytes | `admin` password (plain text only), applied in every normal run (boot, event or queue, manual), not in the early step; empty or unset: not changed, the same password: not written. More than 72 bytes refuses the run (`PERMANENT`, `password_too_long`). The password is written even if a network step failed earlier and is never rolled back. |
 | `PASSWORD_ROOT` | up to 72 bytes | Sets the `admin` password too (not the `root` user) and overrides `PASSWORD` when it is non-empty; an empty value falls back to `PASSWORD`, a value that is too long is not replaced by `PASSWORD`. |
-| `SSH_PUBLIC_KEY` | one OpenSSH key per line | Keys are only **added** to `config.xml` and `authorized_keys`; nothing is removed. A key deleted in the WebGUI returns while it stays here. One invalid or conflicting line refuses the whole key update (`PERMANENT`, `ssh_key_invalid`/`ssh_key_conflict`), and `SSH_ENABLE` and the first-boot block are skipped; network and password changes made earlier in the same run stay. Blank lines and `#` comments are ignored. Applied in every normal run, not in the early step. A key does not enable SSH. Unlike OpenNebula, removing a key from the context does not revoke it in pfSense, and `SSH_PUBLIC_KEY_EXCLUSIVE` and `USERNAME` are not used. |
+| `SSH_PUBLIC_KEY` | one OpenSSH key per line | Keys are only **added** to `config.xml` and `authorized_keys`; nothing is removed. A key deleted in the WebGUI returns while it stays here. One invalid or conflicting line refuses the whole key update (`PERMANENT`, `ssh_key_invalid`/`ssh_key_conflict`), and `SSH_ENABLE` and the first-boot block are skipped; network and password changes made earlier in the same run stay. Blank lines and `#` comments are ignored. Applied in every normal run, not in the early step. A key does not enable SSH. Removing a key from the context does not revoke it in pfSense. |
 
 ## 5. Firewall and services
 
@@ -103,7 +102,6 @@ Before pfSense checks interfaces at boot, an early script updates device names i
 | `BLOCK_BOGON_NETWORKS` | `YES`, `NO` (exactly, upper case) | `YES` | `YES` blocks bogon networks on WAN (an empty value is `YES` too). Any other value refuses the update (`PERMANENT`, `invalid_block_bogon_networks`). Also written in the early step. Without a `wan` role: warning, skipped. |
 | `RC_RELOAD_IFACE` | `YES`, `NO` | `NO` | Only the exact `YES` forces `restartallwan`; any other value is `NO` without a warning, and `NO` does not stop the automatic restart when interfaces change. Applied in every normal run, not in the early step. |
 | `RC_RELOAD_ALL` | `YES`, `NO` | `NO` | Only the exact `YES` runs `rc.reload_all` and then `restartallwan`; it replaces `RC_RELOAD_IFACE`. Applied in every normal run, not in the early step. |
-| `FIRST_BOOT` | `YES`, `NO` | `NO` | Reserved: forces the first-boot block, which currently performs no extra actions. Only the exact `YES` counts; the first-boot marker is written on the first normal run whatever the value. |
 
 ## 6. Behaviour without variables
 
@@ -117,26 +115,12 @@ on a fresh installation pfcontext once removes the installer defaults: the DHCP 
 
 ### 6.3 Disk
 
-the root GPT ZFS/UFS partition is expanded automatically; no variables are required and none is read (`GROW_ROOTFS="NO"` and `GROW_FS` do not switch it off). Each run checks the actual disk; for ZFS it also runs `zpool online -e`, which is safe to repeat. Unfinished or failed work is retried by the queue service.
+the root GPT ZFS/UFS partition is expanded automatically; no variables are required and none is read, so it cannot be switched off from the context. Each run checks the actual disk; for ZFS it also runs `zpool online -e`, which is safe to repeat. Unfinished or failed work is retried by the queue service.
+
+### 6.4 First-boot marker
+
+`/etc/context.d/firstboot` is written by pfcontext itself after the first run without errors; no variable controls it. `pfcontext-golden-image` removes it from a template and `--verify-clone` reports a clone where it is missing.
 
 ## 7. Trust
 
 `context.sh` is run (`.`) as root in the shell of `ContextOnly` with `set -a`, and the status of that command is not checked. A fixed list of the variables of pfcontext itself is saved before and restored after, so the context cannot override them by accident; this is not a sandbox, and functions, traps or other variables of the file are not isolated. Use only the ISO that OpenNebula generated and do not put unused secrets into the context. If a regular file `/mnt/context/context.sh` already exists, a normal run reads it even when the mount of the CD-ROM failed (by the code; not observed on a stand).
-
-## 8. Variables that are not supported
-
-`pfcontext` reads only the variables of the tables of this document. Every other name in `context.sh` is **ignored without a warning or an error** (this alone is not an error; the exit code of the run depends on the other steps), even when OpenNebula generates it from the template or the Sunstone wizard offers it. A name that is exported by `context.sh` stays in the environment of the child processes of that run.
-
-| Group | Ignored variables | What to use instead |
-| --- | --- | --- |
-| IPv4 method | `ETHx_METHOD` (`dhcp`, `skip`, `static`) | `ETHx_IP` and `ETHx_MASK` only. `dhcp` is not started; with a valid `IP` and `MASK` a static address is applied even if `ETHx_METHOD` says `skip`. |
-| IPv6 on a NIC | `ETHx_IP6`, `ETHx_IPV6`, `ETHx_IP6_PREFIX_LENGTH`, `ETHx_IP6_ULA`, `ETHx_IP6_METHOD`, `ETHx_IP6_METRIC`, `ETHx_GATEWAY6`, `ETHx_IP6_GATEWAY` | Nothing: IPv6 addresses, gateways, SLAAC and DHCPv6 are not applied. IPv6 is supported only in the `ETHx_DNS` list. |
-| Other NIC settings | `ETHx_NETWORK`, `ETHx_MTU`, `ETHx_METRIC`, `ETHx_ROUTES`, `ETHx_SEARCH_DOMAIN`, `ETHx_VLAN_ID`, `ETHx_EXTERNAL`, `ETHx_ALIASy_*`, `ETHx_VROUTER_*`, `VROUTER_*` | Nothing. The mask is not derived from `ETHx_NETWORK`; no MTU, metric, route, search domain, VLAN, alias or virtual router is created. |
-| DNS and host name | `DNS` (global), `SEARCH_DOMAIN`, `HOSTNAME`, `DNS_HOSTNAME` | `ETHx_DNS` and `SET_HOSTNAME` only. |
-| Users and passwords | `USERNAME`, `PASSWORD_BASE64`, `CRYPTED_PASSWORD`, `CRYPTED_PASSWORD_BASE64` | Plain `PASSWORD` (or `PASSWORD_ROOT`) for the existing `admin` user. A clone prepared with `pfcontext-golden-image --all` has a random password, so an encoded password in the context leaves only `SSH_PUBLIC_KEY` or the console. |
-| SSH | `SSH_PUBLIC_KEY_EXCLUSIVE`, `ENABLE_SSH`, `SECURETTY` | `SSH_ENABLE`. Keys are only added; a key removed from the context stays in pfSense. |
-| Scripts and files | `START_SCRIPT`, `START_SCRIPT_BASE64`, `INIT_SCRIPTS`, `USER_DATA`, `USERDATA`, `USER_DATA_ENCODING`, `FILES`, `FILES_DS` | Nothing. Files and scripts of the ISO are not copied or run. `context.sh` itself is run as a shell script (see the trust note below). |
-| OneGate | `TOKEN`, `ONEGATE_ENDPOINT`, `REPORT_READY`, `READY_SCRIPT`, `READY_SCRIPT_PATH`, `VMID` | Nothing. `token.txt` is not read and no ready signal is sent; `FIRST_BOOT` is a local marker only. |
-| Guest options | `GROW_ROOTFS`, `GROW_FS`, `TIMEZONE`, `NETCFG_TYPE`, `NETCFG_NETPLAN_RENDERER`, `IGNORE_SWAP`, `RECREATE_RUN`, `EJECT_CDROM`, `WINADMIN`, `DISKx_*`, `PCIx_*`, `TARGET`, `DEV_PREFIX` | Nothing. In particular `GROW_ROOTFS="NO"` does **not** stop the disk expansion (see [Disk](#63-disk)). The ISO must be on `/dev/cd0`. |
-
-`NETWORK` is a setting of the OpenNebula template (it makes OpenNebula generate the `ETHx_*` values); the guest never reads it, and `NETWORK="NO"` does not switch pfcontext off.
