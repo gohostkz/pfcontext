@@ -71,28 +71,27 @@ Short history of pfcontext. Versions 0.4.02–0.4.26 were experimental developme
 - A fresh installation once removes the installer default LAN DHCP server (pool `192.168.1.100`–`192.168.1.199`); upgrades and user-defined pools are not touched.
 - The package now contains 20 files.
 - On pfSense CE 2.9.2: DHCP cleanup and `SSH_ENABLE=YES` with SSH already on passed; switching SSH was not tested in this version (checked later: enabling with 0.4.39, `NO` then `YES` with 0.4.40, by the log).
-- pfSense CE 2.8.x is no longer supported; its package was removed from `packages/`.
 
 ## [0.4.37] - 2026-11-30
 - Fixed: runs triggered by `devd` or the queue no longer reconfigure the network while pfSense is booting; they are queued and applied once by the boot service. Reconfiguring during boot could move the LAN route to another interface and cut access.
 - A warning is logged when two interfaces in the context have overlapping subnets.
 - Install packages are published in the `packages/` directory of the repository.
-- 470 automated test cases passed in a full run. On pfSense CE 2.9.2: replacing a NIC with one in the LAN subnet while powered off kept LAN access. First boot of a new VM and CE 2.8.x are not tested.
+- 470 automated test cases passed in a full run. On pfSense CE 2.9.2: replacing a NIC with one in the LAN subnet while powered off kept LAN access. First boot of a new VM is not tested.
 
 ## [0.4.36] - 2026-11-30
 - Fixed: removing a NIC while the VM is off should no longer stop the boot at the interface assignment prompt: its `optN` assignment is removed early at boot. Other roles keep their numbers.
 - Behaviour change: this removal happens only for an assignment with the default `OPTn` description whose MAC is neither present nor listed in the context; references such as firewall rules are not cleaned up.
-- 468 automated test cases passed in a full run. On pfSense CE 2.9.2: boot after removing a NIC while the VM was off passed. Replacing a NIC within one power-off and CE 2.8.x are not tested.
+- 468 automated test cases passed in a full run. On pfSense CE 2.9.2: boot after removing a NIC while the VM was off passed. Replacing a NIC within one power-off is not tested.
 
 ## [0.4.35] - 2026-11-30
 - Fixed: after a NIC is removed, device names in `config.xml` are corrected by hardware MAC early at boot (via `/etc/rc.custom_boot_early`), so pfSense should not stop at the interface assignment prompt.
 - Limitation: nothing is changed when the match is ambiguous (stale assignment on a reused name, VLAN/QinQ/LAGG/PPP references).
-- 466 automated test cases passed in a full run. On pfSense CE 2.9.2: names were corrected at boot after a hot NIC removal and after a change of NIC model (Realtek to VirtIO). CE 2.8.x not tested.
+- 466 automated test cases passed in a full run. On pfSense CE 2.9.2: names were corrected at boot after a hot NIC removal and after a change of NIC model (Realtek to VirtIO).
 
 ## [0.4.34] - 2026-11-30
 - Fixed: an OPT role is now bound to the NIC MAC address. Removing a NIC no longer shifts the following ones (previously `opt2` became `opt1` and took over its interface settings).
 - Behaviour change: a new NIC gets the lowest free OPT number, including a gap left by a removed NIC. An explicit `TYPE=optN` still takes priority.
-- 463 automated test cases passed in a full run. On pfSense CE 2.9.2: NIC removal, addition and a reboot without hardware changes passed. CE 2.8.x not tested.
+- 463 automated test cases passed in a full run. On pfSense CE 2.9.2: NIC removal, addition and a reboot without hardware changes passed.
 
 ## [0.4.33] - 2026-11-30
 - Fixed: an existing OPT role with a leading zero (for example `opt08`) in `config.xml` no longer breaks OPT numbering.

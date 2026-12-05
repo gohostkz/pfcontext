@@ -4,7 +4,7 @@ Native FreeBSD `pkg(8)` package for OpenNebula contextualization on pfSense. Con
 
 ## 1. Target
 
-pfSense CE 2.9.x (`FreeBSD:16:amd64`); CE 2.8.x is not supported. Boot runs once via `/usr/local/etc/rc.d/pfcontext.sh`; `/etc/rc.initial` is not used.
+pfSense CE 2.9.x (`FreeBSD:16:amd64`). Boot runs once via `/usr/local/etc/rc.d/pfcontext.sh`; `/etc/rc.initial` is not used.
 
 ## 2. Install, upgrade, remove, rollback
 

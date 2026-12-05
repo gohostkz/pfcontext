@@ -1,6 +1,6 @@
 # pfcontext roadmap
 
-Status of the work on `pfcontext` for pfSense CE 2.9.x (FreeBSD 16 amd64). CE 2.8.x support ended on 2026-11-30. Work follows [AGENTS.md](AGENTS.md). Released changes: [CHANGELOG.md](CHANGELOG.md).
+Status of the work on `pfcontext` for pfSense CE 2.9.x (FreeBSD 16 amd64). Work follows [AGENTS.md](AGENTS.md). Released changes: [CHANGELOG.md](CHANGELOG.md).
 
 Statuses: **done** (released), **in progress**, **open** (known, not done), **planned**.
 
@@ -8,7 +8,7 @@ Statuses: **done** (released), **in progress**, **open** (known, not done), **pl
 
 | Item | State |
 | --- | --- |
-| Version | `0.5.05` (branch `builds`; `main` and the release `v0.5.04` are at 0.5.04) |
+| Version | `0.5.05` (branch `builds`); update this row when `main` and the release tag are moved (release step) |
 | Automated tests | 533 passed, 0 failed, 0 skipped (`FAIL_ON_SKIP=1 REQUIRE_REAL_XMLSTARLET=1 sh tests/run.sh`; Linux, mocked FreeBSD tools) |
 | Checked on pfSense CE 2.9.2 | 0.4.33–0.4.37 (upgrade, repeated runs, NIC hot add and removal, reboot, device renaming at boot, boot after removing a NIC while powered off); 0.4.39 (DHCP/DHCPv6 cleanup of a fresh installation, `SSH_ENABLE=YES`); 0.4.40 (certificate replacement, `SSH_ENABLE` off and on, NIC hot add as OPT); 0.4.45 (`WAN_IF`/`LAN_IF` equal to the existing roles, rejection of `ETH51` and of an `ETH4` without MAC); 0.5.02 (early network context, address-free image; one template, two clones); 0.5.03 (swap of roles by `ETHx_MAC`, ignored wrong `WAN_IF` format; one clone); 0.5.04 (`--all`, log and backup cleanup, clone network, certificate, `--verify-clone`; one template, one clone) |
 | Not checked on a real system | role conflicts of 0.5.03 (`ignored_<role>_if_conflict`, `role_nic_conflict`); ignored missing `ETHx_MAC` and invalid `LAN_IF`; `WAN_IF`/`LAN_IF`: moving one role, Realtek ↔ VirtIO, `ETH50`; the `hwaddr` path with an applied `spoofmac` (0.4.45); served SSH host key fingerprints and a comparison of two clones; disk expansion with the reworked `ResizeZfs` (0.4.42–0.4.44); access through a hot-added NIC; DNS change; `TYPE` validation; shared-MAC virtual interfaces; duplicated roles; recovery after an interrupted operation; 0.5.05 (automated tests only) |
@@ -51,8 +51,8 @@ Statuses: **done** (released), **in progress**, **open** (known, not done), **pl
 - [ ] **`pfcontext-golden-image`, native check:** open are the comparison of the certificate and SSH host keys of two clones and the fingerprints served by `sshd`; booting the template once and confirming that `--check` and `--all` then refuse it. Not implemented: the `hostid`/Netgate identifier.
 - [ ] **`eval` in context lookups:** `get_ctx_var`, the gateway block of `ContextOnly` and `pfctx_dns_collect` use `eval` with a numeric-only index.
 - [ ] **Virtual interface list:** `pfctx_net_is_virtual_iface` does not include `pppoe`, `ppp`, `l2tp`, `pptp`, `vxlan`, `epair` or `*_wlan`; to verify.
-- [ ] **CODE-9:** 27 ShellCheck findings as of 0.4.44 (`SC2317` 9, `SC2016` 8, `SC2329` 4, `SC2015` 3, `SC2012`, `SC2086`, `SC2129` 1 each; 14 files); every suppression needs a justification. Checking `ContextOnly` alone reports `SC2154` on `_cc_src_hash` (set by `sync-conf.sh`). The count depends on the files and options; record the command with the number.
-- [ ] **Remove the CE 2.8.x target** from `build-package.sh` and its tests.
+- [ ] **CODE-9:** 27 ShellCheck findings as of 0.4.44, not re-measured since (`SC2317` 9, `SC2016` 8, `SC2329` 4, `SC2015` 3, `SC2012`, `SC2086`, `SC2129` 1 each; 14 files); every suppression needs a justification. Checking `ContextOnly` alone reports `SC2154` on `_cc_src_hash` (set by `sync-conf.sh`). The count depends on the files and options; record the command with the number.
+- [ ] **Remove the legacy `ce28` (FreeBSD 15) target** from `build-package.sh` and its tests.
 
 ### Stage 2: optimization and test maintenance (in progress)
 

@@ -44,6 +44,8 @@ The template example is in the [README](../README.md#quick-start). With `NETWORK
 | `ETHx_MASK` / `ETHERNETx_MASK` | Dotted netmask, e.g. `255.255.255.0` | Set together with `IP`. Only a contiguous mask from `/1` to `/32`; a prefix such as `/24` is not accepted. |
 | `ETHx_GATEWAY` / `ETHERNETx_GATEWAY` | IPv4 address, e.g. `192.0.2.1` | Default gateway of the WAN role; ignored on a NIC with another role. If a gateway is set and there is not exactly one `wan` role, the update is refused. In the early step the gateway must be inside the WAN subnet, otherwise nothing is written. Fallback: `WAN_GATEWAY` (section 4). |
 | `ETHx_DNS` / `ETHERNETx_DNS` | Space-separated IPv4 or IPv6 addresses | **Replaces** the system DNS list (`//system/dnsserver`), whether or not the MAC matches a NIC; if the context has none, the list is not touched. The `WAN_IF` NIC goes first (or the `TYPE=wan` one when `WAN_IF` is unset or ignored), the other indexes follow in numeric order. Duplicates are removed; at most four servers (the limit cannot be set from `context.sh`). Loopback, `0.0.0.0/8`, multicast, `::`, `::1`, `fe80::/10`, `ff00::/8` and any invalid token refuse the update (`PERMANENT`, `invalid_dns_server`). |
+| `WAN_IF` | `ETH0`–`ETH50` (upper case) | Optional, no default. Gives the `wan` role to the NIC whose MAC is `ETHx_MAC` of that index, instead of `ETHx_TYPE=wan`. A wrong value is ignored. See [3.2](#32-wan_if-and-lan_if). |
+| `LAN_IF` | `ETH0`–`ETH50` (upper case) | Optional, no default. Gives the `lan` role to the NIC whose MAC is `ETHx_MAC` of that index, instead of `ETHx_TYPE=lan`. A wrong value is ignored. See [3.2](#32-wan_if-and-lan_if). |
 
 ### 3.2 `WAN_IF` and `LAN_IF`
 
