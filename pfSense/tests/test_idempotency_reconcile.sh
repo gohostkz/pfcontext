@@ -2,7 +2,7 @@
 # Stage 5.3 (0.4.12): ContextOnly idempotency, zero redundant rebuilds/restarts/writes,
 # ETHx/ETHERNETx deduplication, MAC-based multi-driver matching, runtime<->XML drift
 # detection without net.pid, SIGKILL recovery without net.pid, and third-party/DHCP/VIP
-# preservation (20 cases).
+# preservation (77 cases).
 set -u
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -3146,6 +3146,74 @@ LAN_IF="eth0"'
     done
 }
 
+# Unique sorted names of the context.sh control-variable list in ContextOnly. $1 - SAVE or RESTORE,
+# $2 - ContextOnly path. Output: one name per line. Comments, blanks and line continuations do not matter.
+_t76_names() {
+    sed -n "/^ *# --- BEGIN $1 CONTROL VARS ---/,/^ *# --- END $1 CONTROL VARS ---/p" "$2" \
+        | grep -v '^[[:space:]]*#' | sed 's/[[:space:]]#.*$//' | tr '\n' ' ' \
+        | sed -e 's/^.*for _pfctx_pv in[[:space:]]//' -e 's/[;[:space:]][;[:space:]]*do[[:space:]].*$//' \
+        | tr -s ' \t' '\n' | grep -v '^\\$' | grep . | sort -u
+}
+
+# Succeed when the lists saved before and restored after sourcing context.sh hold the same names
+# and both hold the key names. Args: $1 - ContextOnly path. Returns: 0 if so, 1 otherwise.
+_t76_lists_equal() {
+    _t76_s=$(_t76_names SAVE "$1") && _t76_r=$(_t76_names RESTORE "$1") || return 1
+    [ -n "$_t76_s" ] || return 1
+    for _t76_k in PATH XML_BASELINE_FILE XML_SYNC_FAILED CONTEXT_ERROR PFCTX_CONFIG_LOCK backup_xml_file; do
+        printf '%s\n' "$_t76_s" | grep -qx "$_t76_k" || return 1
+        printf '%s\n' "$_t76_r" | grep -qx "$_t76_k" || return 1
+    done
+    [ "$_t76_s" = "$_t76_r" ]
+}
+
+t76() {
+    # A name added to only one of the SAVE/RESTORE lists would let context.sh override it or leave it unset.
+    _t76_lists_equal "$CONTEXT_ONLY"
+}
+
+t77() {
+    # A rerun must drop every ETHx_*/ETHERNETx_* value of the previous context, and only those.
+    _t77_f="$TMPDIR_ROOT/t77.rerun.$$.sh"
+    awk '/^_ctx_exec_rerun\(\)/,/^}/' "$CONTEXT_ONLY" | sed 's/^[[:space:]]*exec[[:space:]].*$/    return 0/' > "$_t77_f"
+    [ "$(grep -c '^_ctx_exec_rerun()' "$_t77_f")" -eq 1 ] || return 1
+    ! grep -Eq '(^|[[:space:];])exec[[:space:]]' "$_t77_f" || return 1
+    grep -q '^    return 0$' "$_t77_f" || return 1
+    cat >> "$_t77_f" <<'T77EOF'
+PFCTX_RERUN_COUNT=0
+_t77_gone="ETH0_MAC ETH0_GATEWAY ETH12_DNS ETH50_IP ETHERNET0_MAC ETHERNET3_DNS ETHERNET7_TYPE WAN_IF LAN_IF WAN_GATEWAY"
+# Names outside the ETH<digits>_ / ETHERNET<digits>_ pattern belong to someone else.
+_t77_kept="ETH_NAME ETHFOO ETH1A_X ETHERNETX_1 NOTETH0_MAC ETH0 ETHERNET"
+# One ETH<digits>_ and one ETHERNET<digits>_ value stay shell-local (not exported): only `set` sees them.
+_t77_local="ETH12_DNS ETHERNET3_DNS"
+# A parent environment may export these names; an assignment would keep that flag, so drop it first.
+for _n in $_t77_local; do
+    unset "$_n"
+done
+for _n in $_t77_gone $_t77_kept; do
+    case " $_t77_local " in
+        *" $_n "*) eval "$_n=v_$_n" ;;
+        *) eval "$_n=v_$_n; export $_n" ;;
+    esac
+done
+_ctx_exec_rerun manual
+[ "$PFCTX_RERUN_COUNT" = 1 ] || exit 1
+for _n in $_t77_gone; do
+    eval "[ -z \"\${$_n+x}\" ]" || exit 2
+done
+for _n in $_t77_kept; do
+    eval "[ \"\${$_n-UNSET}\" = \"v_$_n\" ]" || exit 3
+done
+set | grep -E '^(ETH|ETHERNET)[0-9]+_' && exit 4
+[ -z "$(env | grep -E '^(ETH|ETHERNET)[0-9]+_')" ] || exit 5
+exit 0
+T77EOF
+    sh "$_t77_f" > /dev/null 2>&1
+    _t77_rc=$?
+    rm -f "$_t77_f"
+    return "$_t77_rc"
+}
+
 run_case 1  "Полная идемпотентность повторного неизменённого контекста" t01
 run_case 2  "Идемпотентность с WebGUI-форматированием и дополнительными тегами XML" t02
 run_case 3  "Неизменный контекст при наличии net.pid без пересборки и рестарта" t03
@@ -3221,6 +3289,8 @@ run_case 72 "0.5.02: унаследованный выключенный или 
 run_case 73 "0.5.03: ранний режим игнорирует неверный WAN_IF и записывает верный LAN_IF" t73
 run_case 74 "0.5.03: верная переменная не вытесняет роль с игнорируемой переменной: конфликт отклоняется, без конфликта применяется" t74
 run_case 75 "0.5.03: две роли на одной NIC (в том числе через TYPE без адреса) отклоняются до живых шагов" t75
+run_case 76 "Список служебных переменных ContextOnly: сохраняемые до context.sh и восстанавливаемые после совпадают" t76
+run_case 77 "Повторный запуск сбрасывает ETHx_*/ETHERNETx_* и WAN_IF/LAN_IF/WAN_GATEWAY, чужие имена не трогает" t77
 
 run_cases_wait
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"

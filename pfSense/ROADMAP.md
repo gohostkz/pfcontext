@@ -60,8 +60,8 @@ Goal: fewer processes, reads and `xml` calls with equivalent behaviour. Acceptan
 - [ ] Whether every XML-only interface change needs `restartallwan` (`pfctl.sh` requests it whenever the interfaces section differs; `AGENTS.md` §17.3).
 - [ ] Test maintenance: assertions that pass by accident or skip silently.
 - [ ] Move the stateful network mocks, the XML fixture builder and the sandbox setup shared by `tests/measure_baseline.sh` and `tests/test_idempotency_reconcile.sh` into one test helper (the review accepted the copies for the baseline task only).
-- [ ] `test_config_concurrency.sh` case 17 failed once in 7 runs of the reviewer (reproduced without the baseline script); find the cause.
-- [ ] Add tests before O3: save list equals restore list (`test_config_concurrency.sh` case 24), and the cleanup of `ETH*` variables on a rerun (`ContextOnly:344`).
+- [ ] `test_config_concurrency.sh` case 17 fails in the reviewer's sandbox (0 of 132 runs on the development host): `/proc/locks` shows no entry for the `flock` that a process really holds (the visibility of locks there is limited, probably by a PID namespace; not confirmed), so the wait loop at lines 500-506 times out. Three rewrites (`/proc/locks`, `wchan` with a fallback, `wchan` without one) were rejected in review and reverted. Open: a reliable wait probe that does not depend on `/proc/locks` (compare PID and device:inode, check the writes of A and B before a SKIP).
+- [x] Tests before O1/O3 added in `test_idempotency_reconcile.sh`: t76 (the saved and restored control-variable lists of `ContextOnly` are equal) and t77 (a rerun drops every `ETH<n>_`/`ETHERNET<n>_` value and keeps other variables). Case 24 of `test_config_concurrency.sh` checks only protection against override, not the lists.
 - [ ] **`ResizeZfs` native check (0.4.42–0.4.44):** `zpool online -e` on a full pool, growing the disk online and at boot, `autoexpand`.
 - [ ] **`growfs` messages:** after a failed `growfs -y` without partition growth "is equal to the current" is reported as `growfs_failed`; after a successful run "we are not growing" is not treated as "already full"; the FreeBSD 16 messages are not confirmed.
 
