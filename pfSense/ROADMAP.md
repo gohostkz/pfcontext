@@ -52,13 +52,16 @@ Statuses: **done** (released), **in progress**, **open** (known, not done), **pl
 
 Goal: fewer processes, reads and `xml` calls with equivalent behaviour. Acceptance: `ContextOnly` remains one file, no safety check weakened, tests without weaker assertions, a before/after table.
 
-- [ ] Measure the baseline (first run, unchanged run, one changed interface): context and XML reads, processes, `xml` calls, `config.xml` writes, service restarts.
+- [x] Measure the baseline (first run, unchanged run, one changed interface): `sh tests/measure_baseline.sh` (mocked FreeBSD tools, 3 scenarios A/B/C). Baseline on 0.5.06 for A / B / C: external command calls via wrappers (without lock wait/release) 569 / 408 / 498; `xml sel` 59 / 47 / 59; `xml ed` 7 / 0 / 1; live `config.xml` reads 28 / 12 / 18; `config.xml` writes 1 / 0 / 1; reload mock calls 2 / 0 / 1. Compare O1–O3 against these numbers; the count of external calls is not the count of all processes (shell subshells are not counted).
 - [ ] **O1:** one helper for `ETHx_*`/`ETHERNETx_*` parsing (gateway, DNS, rerun cleanup).
 - [ ] **O2:** batch `xml ed`/`xml sel` calls per interface.
 - [ ] **O3:** one list of protected control variables instead of the duplicated save/restore blocks.
 - [ ] Remove repeated reads, excess nesting and temporary states.
 - [ ] Whether every XML-only interface change needs `restartallwan` (`pfctl.sh` requests it whenever the interfaces section differs; `AGENTS.md` §17.3).
 - [ ] Test maintenance: assertions that pass by accident or skip silently.
+- [ ] Move the stateful network mocks, the XML fixture builder and the sandbox setup shared by `tests/measure_baseline.sh` and `tests/test_idempotency_reconcile.sh` into one test helper (the review accepted the copies for the baseline task only).
+- [ ] `test_config_concurrency.sh` case 17 failed once in 7 runs of the reviewer (reproduced without the baseline script); find the cause.
+- [ ] Add tests before O3: save list equals restore list (`test_config_concurrency.sh` case 24), and the cleanup of `ETH*` variables on a rerun (`ContextOnly:344`).
 - [ ] **`ResizeZfs` native check (0.4.42–0.4.44):** `zpool online -e` on a full pool, growing the disk online and at boot, `autoexpand`.
 - [ ] **`growfs` messages:** after a failed `growfs -y` without partition growth "is equal to the current" is reported as `growfs_failed`; after a successful run "we are not growing" is not treated as "already full"; the FreeBSD 16 messages are not confirmed.
 

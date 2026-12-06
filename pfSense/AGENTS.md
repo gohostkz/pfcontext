@@ -284,3 +284,20 @@ After every stage additionally provide:
 Do not claim the absence of duplication without actually performing the analysis.
 
 Apply these requirements to all subsequent pfcontext development stages.
+
+## 21. Roles of the agents and the working cycle
+Work is done in the visible Herdr terminals (`hc ls`); no hidden or duplicate agent instances.
+
+| Role | Agent | Duties |
+| --- | --- | --- |
+| Orchestrator | Claude Code | Analysis, decomposition, assignment of tasks and file areas, acceptance, versions and commits. Writes no feature code; edits project instructions. |
+| Developer 1 | AntiGravity (Gemini) | Code, fixes, tests, remarks of the reviewer. |
+| Developer 2 | Claude Code (second session) | The same as Developer 1, on independent tasks. |
+| Reviewer | Codex | Read-only audit of the changes of both developers: logic, security, compatibility, regressions, excess complexity, sufficiency of tests; a repeat review after fixes. Changes no files. |
+
+Rules:
+- The orchestrator names the files each developer may change; two developers never edit the same file. Use separate Git worktrees when the areas overlap.
+- Tasks are passed to the existing sessions with `hc send`; results are read with `hc read` / `hc wait`.
+- A change is accepted only after the reviewer's approval and the checks of sections 7, 14, 15, 19 and 20.
+- No `commit` or `push` without the user's approval.
+- A stage is marked done in `ROADMAP.md` only when all its acceptance criteria are met.
