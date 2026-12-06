@@ -468,6 +468,7 @@ fi
 
 # Release held resize/run locks (fd 6 / fd 9) and exit cleanly on SIGINT/SIGTERM.
 # Args: $1 - signal name. Side effects: releases fd 6 and fd 9, clears traps, logs WARN, exits 130/143.
+# shellcheck disable=SC2329 # Called by the INT/TERM traps.
 _qr_on_signal() {
     _qos_sig="${1:-TERM}"
     _qos_rc=143

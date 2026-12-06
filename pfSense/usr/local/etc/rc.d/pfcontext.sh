@@ -111,6 +111,7 @@ export PFCTX_VERSION PFCTX_EVENT_TYPE PFCTX_RUN_ID
 
 # Signal handler for INT/TERM while holding PFCTX_BOOT_LOCK (fd 7) and/or worker lock (fd 5).
 # Args: $1 - signal name. Side effects: releases fd 7 and fd 5, clears traps, exits 130/143.
+# shellcheck disable=SC2329 # Called by the INT/TERM traps.
 _svc_on_signal() {
     _sos_sig="${1:-TERM}"
     _sos_rc=143
@@ -169,6 +170,7 @@ _svc_sync_newsyslog() {
         return 0
     fi
     if [ ! -d "$_ssn_dir" ]; then
+        # shellcheck disable=SC2015 # Either directory creation or chmod can fail.
         mkdir -p "$_ssn_dir" 2>/dev/null && chmod 0755 "$_ssn_dir" 2>/dev/null || {
             pfctx_log "WARN" "rc.d/pfcontext.sh" "ERROR" 1 "Failed creating $_ssn_dir for newsyslog sync"
             return 0

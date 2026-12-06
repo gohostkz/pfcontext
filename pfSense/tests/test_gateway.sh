@@ -678,5 +678,32 @@ NEOF
         && grep -q '^add default 10.0.0.1$' "$ROUTE_LOG"
 ) && report_case "16" "D-13: блок ContextOnly не удаляет IPv6 default вместо IPv4" "PASS" "ipv6_ignored" || report_case "16" "D-13: блок ContextOnly не удаляет IPv6 default вместо IPv4" "FAIL" "ipv6_misidentified"
 
+# Virtual and cloned interfaces are never taken for physical NICs; real NIC names stay physical.
+(
+    . "$REPO_DIR/etc/context.d/modules/lock.sh"
+    . "$REPO_DIR/etc/context.d/modules/net-state.sh"
+    for n in lo0 pflog0 pfsync0 enc0 bridge0 vlan0 vlan0.100 gif0 gre0 lagg0 tap0 tun0 ovpns1 wg0 ipsec1 \
+             ng0 ppp0 pppoe0 l2tp0 pptp0 vxlan0 epair0a epair12b stf0 wlan0 ath0_wlan0; do
+        pfctx_net_is_virtual_iface "$n" || { echo "not virtual: $n" >&2; exit 1; }
+    done
+    for n in em0 igb1 vtnet0 re0 ix0 bge0 vmx0 ixl0 mlxen0 hn0 xn0 nge0 stge0 ste0 ep0 vx0 ""; do
+        ! pfctx_net_is_virtual_iface "$n" || { echo "virtual: $n" >&2; exit 1; }
+    done
+) && report_case "17" "Виртуальные и клонируемые интерфейсы (ng, ppp, pppoe, l2tp, pptp, vxlan, epair, stf, *_wlan) не считаются физическими NIC" "PASS" "virtual_iface_list" || report_case "17" "Виртуальные и клонируемые интерфейсы (ng, ppp, pppoe, l2tp, pptp, vxlan, epair, stf, *_wlan) не считаются физическими NIC" "FAIL" "virtual_iface_missed"
+
+# A non-numeric interface index is ignored and never reaches eval.
+(
+    d="$TMPDIR_ROOT/g18"; mkdir -p "$d"
+    . "$REPO_DIR/etc/context.d/modules/lock.sh"
+    . "$REPO_DIR/etc/context.d/modules/net-state.sh"
+    LOG="$d/ctx.log"; : > "$LOG"
+    ETH0_DNS="9.9.9.9"; export ETH0_DNS
+    # A valid index still works, and a bad token next to it is skipped, not executed.
+    pfctx_dns_collect "0" >/dev/null 2>&1 && [ "$PFCTX_DNS_LIST" = "9.9.9.9" ] || exit 1
+    pfctx_dns_collect "0 1;touch $d/pwned;" >/dev/null 2>&1 && [ "$PFCTX_DNS_LIST" = "9.9.9.9" ] || exit 1
+    pfctx_dns_collect 'x$(touch '"$d"'/pwned2)' >/dev/null 2>&1 || true
+    [ ! -e "$d/pwned" ] && [ ! -e "$d/pwned2" ]
+) && report_case "18" "Нечисловой индекс интерфейса не доходит до eval в pfctx_dns_collect" "PASS" "dns_index_numeric_only" || report_case "18" "Нечисловой индекс интерфейса не доходит до eval в pfctx_dns_collect" "FAIL" "dns_index_injection"
+
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]

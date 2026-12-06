@@ -1,8 +1,8 @@
 #!/bin/sh
 set -eu
 
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-REPO_DIR=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+REPO_DIR=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)
 PFCTX_MODULES_DIR="$REPO_DIR/etc/context.d/modules"
 
 # Worker mode (internal): run one suite in its own isolated environment.
@@ -120,8 +120,13 @@ fi
 jobs="${PFCTX_TEST_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || getconf NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 1)}"
 case "$jobs" in ''|*[!0-9]*) jobs=1 ;; *[1-9]*) ;; *) jobs=1 ;; esac
 if [ "${#jobs}" -gt 3 ]; then jobs=999; fi
-ls -dS "$SCRIPT_DIR"/test_*.sh | tr '\n' '\0' \
-    | xargs -0 -n 1 -P "$jobs" sh "$0" --one "$PFCTX_RUN_ROOT" &
+# Keep paths intact even when they contain newlines or shell metacharacters.
+# shellcheck disable=SC2016 # The worker shell expands its own positional arguments.
+for suite in "$SCRIPT_DIR"/test_*.sh; do
+    size=$(wc -c 2>/dev/null < "$suite") || size=0
+    printf '%s:%s\0' "$size" "$suite"
+done | LC_ALL=C sort -z -nr \
+    | xargs -0 -n 1 -P "$jobs" sh -c 'exec sh "$1" --one "$2" "${3#*:}"' sh "$0" "$PFCTX_RUN_ROOT" &
 XARGS_PID=$!
 wait "$XARGS_PID" || true
 XARGS_PID=""

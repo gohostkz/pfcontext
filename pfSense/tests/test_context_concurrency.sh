@@ -703,6 +703,14 @@ EOF
     kill -TERM "$pa"
     : > "$d/a_go"
     rc=0; wait "$pa" || rc=$?
+    # The held child command can outlive ContextOnly by a moment; give the lock and the
+    # temporary files a bounded time to go (a real leak is still there after it).
+    _w=0
+    while [ "$_w" -lt 100 ]; do
+        run_lock_free \
+            && [ "$(find "$d/tmp" -maxdepth 1 -name 'pfctx_*' | wc -l | awk '{print $1}')" -eq 0 ] && break
+        sleep 0.05; _w=$((_w + 1))
+    done
     [ "$rc" -ne 0 ] && run_lock_free \
         && [ "$(find "$d/tmp" -maxdepth 1 -name 'pfctx_*' | wc -l | awk '{print $1}')" -eq 0 ] \
         && [ "$before" = "$(file_md5 "$xml_file")" ] && "$REAL_XMLSTARLET" val -q "$xml_file" && [ -f "$PID" ]

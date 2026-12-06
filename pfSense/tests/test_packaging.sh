@@ -1,9 +1,9 @@
 #!/bin/sh
-# Stage 6.1.1 (0.4.16): FreeBSD pkg(8) packaging (`build-package.sh`), dual
-# target builds (pfSense CE 2.8.x FreeBSD:15:amd64 & CE 2.9.x FreeBSD:16:amd64),
+# Stage 6.1.1 (0.4.16): FreeBSD pkg(8) packaging (`build-package.sh`)
+# for pfSense CE 2.9.x (FreeBSD:16:amd64),
 # devd/cron restart & health verification (never SIGHUP devd), pkg vs runtime
 # race protection, lock/config/log/backup preservation, safe PFCTL=NO removal,
-# and AGENTS.md compliance (20 cases).
+# and AGENTS.md compliance (30 cases).
 set -u
 
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
@@ -55,10 +55,8 @@ done
 TMPDIR_ROOT=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/pfctx_pkgtest.XXXXXX")
 trap 'rm -rf "$TMPDIR_ROOT"' EXIT
 
-PKG_ABI="FreeBSD:15:amd64"
-PKG_OSVERSION="1500029"
-PKG_ABI_29="FreeBSD:16:amd64"
-PKG_OSVERSION_29="1600031"
+PKG_ABI="FreeBSD:16:amd64"
+PKG_OSVERSION="1600031"
 
 # Compute SHA256 hex digest portably using sha256sum or FreeBSD sha256.
 # Args: $1 - file path. Output: 64-char hex digest on stdout. Returns: 0/1.
@@ -120,7 +118,7 @@ build_versioned_pkg() {
 }
 
 # Build a real stub xmlstarlet .pkg inside test repo $1 with version $2 and optional ABI $3 / OSV $4.
-# Args: $1 - repo dir, $2 - version (default 1.6.1), $3 - ABI (default FreeBSD:15:amd64), $4 - OSVERSION.
+# Args: $1 - repo dir, $2 - version (default 1.6.1), $3 - ABI (default FreeBSD:16:amd64), $4 - OSVERSION.
 build_stub_xmlstarlet_pkg() {
     _repo="$1"
     _xver="${2:-1.6.1}"
@@ -190,7 +188,7 @@ pkg_r() {
     shift 2
     PFCTX_PKG_NO_SERVICE_RELOAD="${PFCTX_PKG_NO_SERVICE_RELOAD:-1}" "$PKG_REAL" -r "$_root" \
         -o "ABI=${TEST_PKG_ABI:-$PKG_ABI}" \
-        -o "OSVERSION=${TEST_PKG_OSV:-$PKG_OSVERSION}" \
+        -o "OSVERSION=$PKG_OSVERSION" \
         -o "PKG_DBDIR=${_root}/var/db/pkg" \
         -o "PKG_CACHEDIR=${_root}/var/cache/pkg" \
         -o "REPOS_DIR=${_repos_dir}" \
@@ -209,12 +207,11 @@ file_mode() {
 # Args: $1 - path. Returns: 0 if exists, 1 on timeout.
 wait_for_file() { _wait_for_file_n "$1" 100; }
 
-# Pre-build both CE 2.8 and CE 2.9 targets once in a shared sandbox for tests 4-15, 18-19.
+# Pre-build the CE 2.9 target once for scenarios that use the shared package.
 SHARED_DIST="$TMPDIR_ROOT/shared_dist"
 PFCTX_PKG_BIN="$PKG_REAL" sh "$BUILD_SCRIPT" --src-dir "$SRC_DIR" --out-dir "$SHARED_DIST" > "$TMPDIR_ROOT/shared_build.log" 2>&1 || true
 CUR_VER=$(tr -d '[:space:]' < "$SRC_DIR/etc/context.d/VERSION")
-SHARED_PKG="$SHARED_DIST/pfsense-2.8-freebsd15/pfcontext-${CUR_VER}.pkg"
-SHARED_PKG_29="$SHARED_DIST/pfsense-2.9-freebsd16/pfcontext-${CUR_VER}.pkg"
+SHARED_PKG="$SHARED_DIST/pfsense-2.9-freebsd16/pfcontext-${CUR_VER}.pkg"
 
 # ---------------------------------------------------------------- 1
 # Structural contract: build-package.sh, pkg/* scripts, no rc.initial, complete INSTALL
@@ -240,12 +237,12 @@ t02() {
     _rc1=0
     PATH="$_d/empty_bin:/bin:/usr/bin" PFCTX_PKG_BIN="$_d/empty_bin/pkg" \
         sh "$BUILD_SCRIPT" --src-dir "$SRC_DIR" --out-dir "$_d/out" > "$_d/out1.log" 2>&1 || _rc1=$?
-    [ "$_rc1" -ne 0 ] && [ ! -e "$_d/out/pfsense-2.8-freebsd15/pfcontext-${CUR_VER}.pkg" ] || return 1
+    [ "$_rc1" -ne 0 ] && [ ! -e "$_d/out/pfsense-2.9-freebsd16/pfcontext-${CUR_VER}.pkg" ] || return 1
 
     _rc2=0
     PFCTX_PKG_BIN="/nonexistent/pkg" \
         sh "$BUILD_SCRIPT" --src-dir "$SRC_DIR" --out-dir "$_d/out" > "$_d/out2.log" 2>&1 || _rc2=$?
-    [ "$_rc2" -ne 0 ] && [ ! -e "$_d/out/pfsense-2.8-freebsd15/pfcontext-${CUR_VER}.pkg" ] \
+    [ "$_rc2" -ne 0 ] && [ ! -e "$_d/out/pfsense-2.9-freebsd16/pfcontext-${CUR_VER}.pkg" ] \
         && grep -qi 'refusing to imitate' "$_d/out2.log"
 }
 
@@ -257,29 +254,32 @@ t03() {
     printf '0.4-broken\n' > "$_d/src_bad_ver/etc/context.d/VERSION"
     _rc1=0
     PFCTX_PKG_BIN="$PKG_REAL" sh "$_d/src_bad_ver/build-package.sh" --out-dir "$_d/out1" > "$_d/v.log" 2>&1 || _rc1=$?
-    [ "$_rc1" -ne 0 ] && [ ! -d "$_d/out1/pfsense-2.8-freebsd15/repo" ] || return 1
+    [ "$_rc1" -ne 0 ] && [ ! -d "$_d/out1/pfsense-2.9-freebsd16/repo" ] || return 1
 
     clone_src "$_d/src_rcinit"
     printf '#!/bin/sh\n' > "$_d/src_rcinit/etc/rc.initial"
     _rc2=0
     PFCTX_PKG_BIN="$PKG_REAL" sh "$_d/src_rcinit/build-package.sh" --out-dir "$_d/out2" > "$_d/r.log" 2>&1 || _rc2=$?
-    [ "$_rc2" -ne 0 ] && [ ! -e "$_d/out2/pfsense-2.8-freebsd15/pfcontext-${CUR_VER}.pkg" ] \
+    [ "$_rc2" -ne 0 ] && [ ! -e "$_d/out2/pfsense-2.9-freebsd16/pfcontext-${CUR_VER}.pkg" ] \
         && grep -q 'rc.initial' "$_d/r.log" || return 1
 
     _rc3=0
-    PFCTX_PKG_BIN="$PKG_REAL" PFCTX_PKG_ABI='FreeBSD:15:amd64","evil":1' \
+    PFCTX_PKG_BIN="$PKG_REAL" PFCTX_PKG_ABI='FreeBSD:16:amd64","evil":1' \
         sh "$BUILD_SCRIPT" --src-dir "$SRC_DIR" --out-dir "$_d/out3" > "$_d/abi.log" 2>&1 || _rc3=$?
-    [ "$_rc3" -ne 0 ] && [ ! -e "$_d/out3/pfcontext-${CUR_VER}.pkg" ]
+    [ "$_rc3" -ne 0 ] && [ ! -e "$_d/out3/pfcontext-${CUR_VER}.pkg" ] || return 1
+
+    # The removed CE 2.8 target (ce28) is refused, not silently built.
+    _rc4=0
+    PFCTX_PKG_BIN="$PKG_REAL" sh "$BUILD_SCRIPT" --src-dir "$SRC_DIR" --target ce28 --out-dir "$_d/out4" > "$_d/ce28.log" 2>&1 || _rc4=$?
+    [ "$_rc4" -ne 0 ] && [ ! -d "$_d/out4/pfsense-2.8-freebsd15" ]
 }
 
 # ---------------------------------------------------------------- 4
 # Real pkg create output + --no-repo option: manifest, ABI, xmlstarlet, 22 files, valid SHA256SUMS
 t04() {
     [ -s "$SHARED_PKG" ] && [ -s "${SHARED_PKG}.sha256" ] \
-        && [ -s "$SHARED_PKG_29" ] && [ -s "${SHARED_PKG_29}.sha256" ] \
         && [ -s "$SHARED_DIST/SHA256SUMS" ] || return 1
     sha256_check_file "$SHARED_DIST" "SHA256SUMS" || return 1
-    sha256_check_file "$SHARED_DIST/pfsense-2.8-freebsd15" "pfcontext-${CUR_VER}.pkg.sha256" || return 1
     sha256_check_file "$SHARED_DIST/pfsense-2.9-freebsd16" "pfcontext-${CUR_VER}.pkg.sha256" || return 1
 
     _info=$("$PKG_REAL" info -F "$SHARED_PKG") || return 1
@@ -294,7 +294,9 @@ t04() {
     # Also verify --target custom --no-repo builds flat .pkg + .sha256 without creating repo/
     _nr="$TMPDIR_ROOT/t04_norepo"
     PFCTX_PKG_BIN="$PKG_REAL" sh "$BUILD_SCRIPT" --src-dir "$SRC_DIR" --out-dir "$_nr" --target custom --no-repo >/dev/null 2>&1 || return 1
-    [ -s "$_nr/pfcontext-${CUR_VER}.pkg" ] && [ -s "$_nr/pfcontext-${CUR_VER}.pkg.sha256" ] && [ ! -e "$_nr/repo" ]
+    [ -s "$_nr/pfcontext-${CUR_VER}.pkg" ] && [ -s "$_nr/pfcontext-${CUR_VER}.pkg.sha256" ] && [ ! -e "$_nr/repo" ] || return 1
+    _info=$("$PKG_REAL" info -F "$_nr/pfcontext-${CUR_VER}.pkg") || return 1
+    printf '%s\n' "$_info" | grep -qE "^Architecture[[:space:]]*:[[:space:]]*${PKG_ABI}$"
 }
 
 # ---------------------------------------------------------------- 5
@@ -344,18 +346,16 @@ t05() {
 }
 
 # ---------------------------------------------------------------- 6
-# Real pkg repo catalogue for both CE 2.8 and CE 2.9: meta.conf, data.pkg, packagesite.pkg
+# Real CE 2.9 pkg repo catalogue: meta.conf, data.pkg, packagesite.pkg
 t06() {
-    for _rsub in pfsense-2.8-freebsd15 pfsense-2.9-freebsd16; do
-        _repo="${SHARED_DIST}/${_rsub}/repo"
-        [ -s "$_repo/meta.conf" ] \
-            && [ -s "$_repo/data.pkg" ] \
-            && [ -s "$_repo/packagesite.pkg" ] \
-            && [ -s "$_repo/pfcontext-${CUR_VER}.pkg" ] \
-            && [ -s "$_repo/pfcontext-local.conf" ] || return 1
-        "$BSDTAR_BIN" -xOf "$_repo/packagesite.pkg" packagesite.yaml | grep -q '"name":"pfcontext"' \
-            && "$BSDTAR_BIN" -xOf "$_repo/packagesite.pkg" packagesite.yaml | grep -q '"xmlstarlet"' || return 1
-    done
+    _repo="${SHARED_DIST}/pfsense-2.9-freebsd16/repo"
+    [ -s "$_repo/meta.conf" ] \
+        && [ -s "$_repo/data.pkg" ] \
+        && [ -s "$_repo/packagesite.pkg" ] \
+        && [ -s "$_repo/pfcontext-${CUR_VER}.pkg" ] \
+        && [ -s "$_repo/pfcontext-local.conf" ] || return 1
+    "$BSDTAR_BIN" -xOf "$_repo/packagesite.pkg" packagesite.yaml | grep -q '"name":"pfcontext"' \
+        && "$BSDTAR_BIN" -xOf "$_repo/packagesite.pkg" packagesite.yaml | grep -q '"xmlstarlet"'
 }
 
 # ---------------------------------------------------------------- 7
@@ -406,7 +406,15 @@ t08() {
         && [ "$(sha256_file "$_d/root/cf/conf/config.xml")" = "$_cfg_before" ] \
         && [ "$(sha256_file "$_d/root/root/.ssh/authorized_keys")" = "$_ssh_before" ] \
         && [ "$(sha256_file "$_d/root/etc/rc.initial")" = "$_rci_before" ] \
-        && [ ! -e "$_d/root/etc/context.d/firstboot" ]
+        && [ ! -e "$_d/root/etc/context.d/firstboot" ] || return 1
+
+    # The same CE 2.9 package must be refused by a root with a different ABI.
+    init_target_root "$_d/root_wrong_abi" "$_d/repo" "$_d/repos_wrong_abi"
+    _rc_wrong_abi=0
+    TEST_PKG_ABI=FreeBSD:16:aarch64 pkg_r "$_d/root_wrong_abi" "$_d/repos_wrong_abi" add "$SHARED_PKG" \
+        > "$_d/wrong_abi.log" 2>&1 || _rc_wrong_abi=$?
+    [ "$_rc_wrong_abi" -ne 0 ] && [ ! -e "$_d/root_wrong_abi/etc/context.d/ContextOnly" ] \
+        && grep -qiE 'wrong architecture|architecture.*mismatch' "$_d/wrong_abi.log"
 }
 
 # ---------------------------------------------------------------- 9
@@ -464,11 +472,11 @@ t10() {
 # Upgrade (0.4.15 -> 0.4.16): updates VERSION cleanly and preserves config.xml, firstboot, SSH
 t11() {
     _d="$TMPDIR_ROOT/t11"
-    build_versioned_pkg "$_d" "0.4.15" "dist_old" --target ce28 || return 1
-    build_versioned_pkg "$_d" "0.4.16" "dist_new" --target ce28 || return 1
+    build_versioned_pkg "$_d" "0.4.15" "dist_old" --target ce29 || return 1
+    build_versioned_pkg "$_d" "0.4.16" "dist_new" --target ce29 || return 1
 
     mkdir -p "$_d/repo"
-    cp "$_d/dist_old/pfsense-2.8-freebsd15/pfcontext-0.4.15.pkg" "$_d/repo/"
+    cp "$_d/dist_old/pfsense-2.9-freebsd16/pfcontext-0.4.15.pkg" "$_d/repo/"
     build_stub_xmlstarlet_pkg "$_d/repo"
     init_target_root "$_d/root" "$_d/repo" "$_d/repos"
     printf 'state=INITIALIZED\n' > "$_d/root/etc/context.d/firstboot"
@@ -481,7 +489,7 @@ t11() {
     _ssh_before=$(sha256_file "$_d/root/root/.ssh/authorized_keys")
     _fb_before=$(sha256_file "$_d/root/etc/context.d/firstboot")
 
-    cp "$_d/dist_new/pfsense-2.8-freebsd15/pfcontext-0.4.16.pkg" "$_d/repo/"
+    cp "$_d/dist_new/pfsense-2.9-freebsd16/pfcontext-0.4.16.pkg" "$_d/repo/"
     "$PKG_REAL" -o "ABI=${PKG_ABI}" -o "OSVERSION=${PKG_OSVERSION}" repo "$_d/repo" >/dev/null
     pkg_r "$_d/root" "$_d/repos" update -f >/dev/null 2>&1 || return 1
     pkg_r "$_d/root" "$_d/repos" upgrade -y pfcontext > "$_d/upg.log" 2>&1 || return 1
@@ -498,11 +506,11 @@ t11() {
 # Rollback (0.4.16 -> 0.4.15 via `pkg add -f` AND via `PFCTX_REPO_KEEP_OLD=1` repo)
 t12() {
     _d="$TMPDIR_ROOT/t12"
-    build_versioned_pkg "$_d" "0.4.15" "dist_old" --target ce28 || return 1
-    build_versioned_pkg "$_d" "0.4.16" "dist_new" --target ce28 || return 1
+    build_versioned_pkg "$_d" "0.4.15" "dist_old" --target ce29 || return 1
+    build_versioned_pkg "$_d" "0.4.16" "dist_new" --target ce29 || return 1
 
     mkdir -p "$_d/repo"
-    cp "$_d/dist_new/pfsense-2.8-freebsd15/pfcontext-0.4.16.pkg" "$_d/repo/"
+    cp "$_d/dist_new/pfsense-2.9-freebsd16/pfcontext-0.4.16.pkg" "$_d/repo/"
     build_stub_xmlstarlet_pkg "$_d/repo"
     init_target_root "$_d/root" "$_d/repo" "$_d/repos"
     printf 'state=INITIALIZED\n' > "$_d/root/etc/context.d/firstboot"
@@ -514,21 +522,21 @@ t12() {
     _cfg_before=$(sha256_file "$_d/root/cf/conf/config.xml")
     _fb_before=$(sha256_file "$_d/root/etc/context.d/firstboot")
 
-    pkg_r "$_d/root" "$_d/repos" add -f "$_d/dist_old/pfsense-2.8-freebsd15/pfcontext-0.4.15.pkg" >/dev/null 2>&1 || return 1
+    pkg_r "$_d/root" "$_d/repos" add -f "$_d/dist_old/pfsense-2.9-freebsd16/pfcontext-0.4.15.pkg" >/dev/null 2>&1 || return 1
     [ "$(tr -d '[:space:]' < "$_d/root/etc/context.d/VERSION")" = "0.4.15" ] \
         && pkg_r "$_d/root" "$_d/repos" info pfcontext | grep -qE '^Version[[:space:]]*:[[:space:]]*0\.4\.15$' || return 1
 
     pkg_r "$_d/root" "$_d/repos" upgrade -y pfcontext >/dev/null 2>&1 || return 1
     [ "$(tr -d '[:space:]' < "$_d/root/etc/context.d/VERSION")" = "0.4.16" ] || return 1
 
-    mkdir -p "$_d/multi_out/pfsense-2.8-freebsd15/repo"
-    cp "$_d/dist_old/pfsense-2.8-freebsd15/pfcontext-0.4.15.pkg" "$_d/multi_out/pfsense-2.8-freebsd15/repo/"
-    PFCTX_PKG_BIN="$PKG_REAL" PFCTX_REPO_KEEP_OLD=1 sh "$BUILD_SCRIPT" --src-dir "$SRC_DIR" --out-dir "$_d/multi_out" --target ce28 >/dev/null 2>&1 || return 1
-    [ -f "$_d/multi_out/pfsense-2.8-freebsd15/repo/pfcontext-0.4.15.pkg" ] \
-        && [ -f "$_d/multi_out/pfsense-2.8-freebsd15/repo/pfcontext-${CUR_VER}.pkg" ] || return 1
+    mkdir -p "$_d/multi_out/pfsense-2.9-freebsd16/repo"
+    cp "$_d/dist_old/pfsense-2.9-freebsd16/pfcontext-0.4.15.pkg" "$_d/multi_out/pfsense-2.9-freebsd16/repo/"
+    PFCTX_PKG_BIN="$PKG_REAL" PFCTX_REPO_KEEP_OLD=1 sh "$BUILD_SCRIPT" --src-dir "$SRC_DIR" --out-dir "$_d/multi_out" --target ce29 >/dev/null 2>&1 || return 1
+    [ -f "$_d/multi_out/pfsense-2.9-freebsd16/repo/pfcontext-0.4.15.pkg" ] \
+        && [ -f "$_d/multi_out/pfsense-2.9-freebsd16/repo/pfcontext-${CUR_VER}.pkg" ] || return 1
 
     mkdir -p "$_d/rb_repo"
-    cp "$_d/dist_old/pfsense-2.8-freebsd15/pfcontext-0.4.15.pkg" "$_d/rb_repo/"
+    cp "$_d/dist_old/pfsense-2.9-freebsd16/pfcontext-0.4.15.pkg" "$_d/rb_repo/"
     "$PKG_REAL" -o "ABI=${PKG_ABI}" -o "OSVERSION=${PKG_OSVERSION}" repo "$_d/rb_repo" >/dev/null
     cat > "$_d/repos/pfcontext-rollback.conf" <<EOF
 pfcontext-rollback: {
@@ -623,39 +631,6 @@ t14() {
         && [ -L "$_d/root/var/run/pfcontext.pkg.busy" ] \
         && [ -L "$_d/root/var/etc/newsyslog.conf.d/pfcontext.conf" ] \
         && [ "$(cat "$_d/victim")" = "KEEP_ME" ]
-}
-
-# ---------------------------------------------------------------- 15
-# Multi-ABI build & isolation: FreeBSD:15:amd64 (CE 2.8) vs FreeBSD:16:amd64 (CE 2.9)
-t15() {
-    _d="$TMPDIR_ROOT/t15"
-    _i15=$("$PKG_REAL" info -F "$SHARED_PKG") || return 1
-    _i16=$("$PKG_REAL" info -F "$SHARED_PKG_29") || return 1
-    printf '%s\n' "$_i15" | grep -qE '^Architecture[[:space:]]*:[[:space:]]*FreeBSD:15:amd64$' || return 1
-    printf '%s\n' "$_i16" | grep -qE '^Architecture[[:space:]]*:[[:space:]]*FreeBSD:16:amd64$' || return 1
-
-    # CE 2.9 (FreeBSD:16:amd64) installs cleanly on FreeBSD 16 root, fails on FreeBSD 15 root
-    mkdir -p "$_d/repo16" "$_d/repo15"
-    cp "$SHARED_PKG_29" "$_d/repo16/"
-    build_stub_xmlstarlet_pkg "$_d/repo16" "1.6.1" "$PKG_ABI_29" "$PKG_OSVERSION_29"
-    init_target_root "$_d/root16" "$_d/repo16" "$_d/repos16"
-
-    TEST_PKG_ABI="$PKG_ABI_29" TEST_PKG_OSV="$PKG_OSVERSION_29" pkg_r "$_d/root16" "$_d/repos16" update -f >/dev/null 2>&1 || return 1
-    TEST_PKG_ABI="$PKG_ABI_29" TEST_PKG_OSV="$PKG_OSVERSION_29" pkg_r "$_d/root16" "$_d/repos16" install -y pfcontext >/dev/null 2>&1 || return 1
-    [ -x "$_d/root16/usr/local/etc/rc.d/pfcontext.sh" ] \
-        && [ "$(file_mode "$_d/root16/var/etc/newsyslog.conf.d/pfcontext.conf")" = "644" ] \
-        && grep -q 'JBCN' "$_d/root16/var/etc/newsyslog.conf.d/pfcontext.conf" || return 1
-
-    # Cross-ABI rejection: FreeBSD 15 target rejects FreeBSD 16 package, and vice versa
-    init_target_root "$_d/root_mismatch15" "$_d/repo16" "$_d/repos_m15"
-    _rc_m15=0
-    TEST_PKG_ABI="$PKG_ABI" TEST_PKG_OSV="$PKG_OSVERSION" pkg_r "$_d/root_mismatch15" "$_d/repos_m15" add "$SHARED_PKG_29" >/dev/null 2>&1 || _rc_m15=$?
-    [ "$_rc_m15" -ne 0 ] && [ ! -e "$_d/root_mismatch15/etc/context.d/ContextOnly" ] || return 1
-
-    init_target_root "$_d/root_mismatch16" "$_d/repo15" "$_d/repos_m16"
-    _rc_m16=0
-    TEST_PKG_ABI="$PKG_ABI_29" TEST_PKG_OSV="$PKG_OSVERSION_29" pkg_r "$_d/root_mismatch16" "$_d/repos_m16" add "$SHARED_PKG" >/dev/null 2>&1 || _rc_m16=$?
-    [ "$_rc_m16" -ne 0 ] && [ ! -e "$_d/root_mismatch16/etc/context.d/ContextOnly" ]
 }
 
 # ---------------------------------------------------------------- 16
@@ -1028,11 +1003,11 @@ EOF
 # Lock files, config.xml, logs, and backups are NEVER deleted during install/upgrade/delete
 t18() {
     _d="$TMPDIR_ROOT/t18"
-    build_versioned_pkg "$_d" "0.4.15" "dist_old" --target ce28 || return 1
-    build_versioned_pkg "$_d" "0.4.16" "dist_new" --target ce28 || return 1
+    build_versioned_pkg "$_d" "0.4.15" "dist_old" --target ce29 || return 1
+    build_versioned_pkg "$_d" "0.4.16" "dist_new" --target ce29 || return 1
 
     mkdir -p "$_d/repo"
-    cp "$_d/dist_old/pfsense-2.8-freebsd15/pfcontext-0.4.15.pkg" "$_d/repo/"
+    cp "$_d/dist_old/pfsense-2.9-freebsd16/pfcontext-0.4.15.pkg" "$_d/repo/"
     build_stub_xmlstarlet_pkg "$_d/repo"
     init_target_root "$_d/root" "$_d/repo" "$_d/repos"
 
@@ -1054,7 +1029,7 @@ t18() {
     pkg_r "$_d/root" "$_d/repos" update -f >/dev/null 2>&1 || return 1
     pkg_r "$_d/root" "$_d/repos" install -y pfcontext >/dev/null 2>&1 || return 1
 
-    cp "$_d/dist_new/pfsense-2.8-freebsd15/pfcontext-0.4.16.pkg" "$_d/repo/"
+    cp "$_d/dist_new/pfsense-2.9-freebsd16/pfcontext-0.4.16.pkg" "$_d/repo/"
     "$PKG_REAL" -o "ABI=${PKG_ABI}" -o "OSVERSION=${PKG_OSVERSION}" repo "$_d/repo" >/dev/null
     pkg_r "$_d/root" "$_d/repos" update -f >/dev/null 2>&1 || return 1
     pkg_r "$_d/root" "$_d/repos" upgrade -y pfcontext >/dev/null 2>&1 || return 1
@@ -1075,11 +1050,11 @@ t18() {
 # Safe upgrade & removal with PFCTL=NO: never runs pfctl, warns loudly on delete, cleans regular pid
 t19() {
     _d="$TMPDIR_ROOT/t19"
-    build_versioned_pkg "$_d" "0.4.15" "dist_old" --target ce28 || return 1
-    build_versioned_pkg "$_d" "0.4.16" "dist_new" --target ce28 || return 1
+    build_versioned_pkg "$_d" "0.4.15" "dist_old" --target ce29 || return 1
+    build_versioned_pkg "$_d" "0.4.16" "dist_new" --target ce29 || return 1
 
     mkdir -p "$_d/repo" "$_d/mockbin"
-    cp "$_d/dist_old/pfsense-2.8-freebsd15/pfcontext-0.4.15.pkg" "$_d/repo/"
+    cp "$_d/dist_old/pfsense-2.9-freebsd16/pfcontext-0.4.15.pkg" "$_d/repo/"
     build_stub_xmlstarlet_pkg "$_d/repo"
     init_target_root "$_d/root" "$_d/repo" "$_d/repos"
 
@@ -1097,7 +1072,7 @@ EOF
     [ -f "$_d/root/var/run/pfctlcontext.pid" ] || return 1
 
     # Upgrade must preserve pfctlcontext.pid and not touch pfctl
-    cp "$_d/dist_new/pfsense-2.8-freebsd15/pfcontext-0.4.16.pkg" "$_d/repo/"
+    cp "$_d/dist_new/pfsense-2.9-freebsd16/pfcontext-0.4.16.pkg" "$_d/repo/"
     "$PKG_REAL" -o "ABI=${PKG_ABI}" -o "OSVERSION=${PKG_OSVERSION}" repo "$_d/repo" >/dev/null
     PATH="$_d/mockbin:$PATH" pkg_r "$_d/root" "$_d/repos" update -f >/dev/null 2>&1 || return 1
     PATH="$_d/mockbin:$PATH" pkg_r "$_d/root" "$_d/repos" upgrade -y pfcontext >/dev/null 2>&1 || return 1
@@ -1411,8 +1386,8 @@ EOF
 # D-22 RED/GREEN: atomic staging preserves existing repo on build failure; CE 2.9 uses OSVERSION 1600018.
 t24() {
     _d="$TMPDIR_ROOT/t24"
-    mkdir -p "$_d/out/pfsense-2.8-freebsd15/repo"
-    printf 'KEEP_EXISTING_REPO\n' > "$_d/out/pfsense-2.8-freebsd15/repo/sentinel.pkg"
+    mkdir -p "$_d/out/pfsense-2.9-freebsd16/repo"
+    printf 'KEEP_EXISTING_REPO\n' > "$_d/out/pfsense-2.9-freebsd16/repo/sentinel.pkg"
 
     # Wrapper pkg that passes --version/help/create/info but fails on `repo`
     cat > "$_d/fake_pkg" <<EOF
@@ -1427,10 +1402,10 @@ exec "$PKG_REAL" "\$@"
 EOF
     chmod 0755 "$_d/fake_pkg"
     _rc_fail=0
-    PFCTX_PKG_BIN="$_d/fake_pkg" sh "$BUILD_SCRIPT" --src-dir "$SRC_DIR" --out-dir "$_d/out" --target ce28 >/dev/null 2>&1 || _rc_fail=$?
+    PFCTX_PKG_BIN="$_d/fake_pkg" sh "$BUILD_SCRIPT" --src-dir "$SRC_DIR" --out-dir "$_d/out" --target ce29 >/dev/null 2>&1 || _rc_fail=$?
     [ "$_rc_fail" -ne 0 ] \
-        && [ -f "$_d/out/pfsense-2.8-freebsd15/repo/sentinel.pkg" ] \
-        && [ "$(cat "$_d/out/pfsense-2.8-freebsd15/repo/sentinel.pkg")" = "KEEP_EXISTING_REPO" ] || return 1
+        && [ -f "$_d/out/pfsense-2.9-freebsd16/repo/sentinel.pkg" ] \
+        && [ "$(cat "$_d/out/pfsense-2.9-freebsd16/repo/sentinel.pkg")" = "KEEP_EXISTING_REPO" ] || return 1
 
     # Verify CE 2.9 default OSVERSION=1600018 in build-package.sh
     grep -q 'PFCTX_CE29_OSVERSION:-1600018' "$BUILD_SCRIPT"
@@ -1618,7 +1593,7 @@ run_case 2  "Отказ сборки при отсутствии совмест�
 run_case 3  "Отказ сборки при невалидной VERSION, наличии etc/rc.initial и инъекции ABI" t03
 run_case 4  "Реальная сборка pkg create (--target all и custom --no-repo): ABI, xmlstarlet, 22 файла, SHA256SUMS" t04
 run_case 5  "Проверка архива и +MANIFEST: root:wheel, права 0755/0644 на все 22 файла, без захвата системных каталогов" t05
-run_case 6  "Создание локальных репозиториев pkg repo для CE 2.8 (FreeBSD 15) и CE 2.9 (FreeBSD 16)" t06
+run_case 6  "Создание локального репозитория pkg repo для CE 2.9 (FreeBSD 16)" t06
 run_case 7  "RED: pkg install без зависимости xmlstarlet в репозитории завершается отказом" t07
 run_case 8  "GREEN: установка из локального репозитория (xmlstarlet 1.6.1_1) сохраняет config.xml, SSH и rc.initial" t08
 run_case 9  "Миграция старой установки: предупреждение по rc.initial без правки, очистка legacy-маркера" t09
@@ -1627,7 +1602,6 @@ run_case 11 "Обновление пакета (0.4.15 -> 0.4.16) сохраня
 run_case 12 "Откат версии (0.4.16 -> 0.4.15 через pkg add -f и репозиторий) сохраняет config.xml и firstboot" t12
 run_case 13 "Удаление пакета (pkg delete) удаляет файлы пакета, сохраняя config.xml, firstboot и SSH" t13
 run_case 14 "Устойчивость lifecycle-скриптов pkg/* к символическим ссылкам в /var/run" t14
-run_case 15 "Мульти-ABI сборка и изоляция: CE 2.8.x (FreeBSD:15:amd64) и CE 2.9.x (FreeBSD:16:amd64)" t15
 run_case 16 "Перезапуск и проверка devd/cron в pkg-post-*: отказ от SIGHUP для devd, RED/GREEN верификация" t16
 run_case 17 "Защита от гонок: pkg* <-> ContextOnly, ResizeZfs, queue-runner.sh, pfctl_off (и stale busy)" t17
 run_case 18 "Сохранность lock-файлов (inode), config.xml, журналов и резервных копий при install/upgrade/delete" t18

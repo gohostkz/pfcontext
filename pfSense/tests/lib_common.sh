@@ -135,6 +135,7 @@ run_case() {
         echo "run_case: duplicate case number $_rc_num" >&2
         return 1
     fi
+    # shellcheck disable=SC2015 # Either write can fail and reject the case.
     printf '%s' "$_rc_title" > "$TMPDIR_ROOT/case_$_rc_num.title" \
         && printf '%s\n' "$_rc_num" >> "$TMPDIR_ROOT/case_order" || {
         echo "run_case: cannot record case $_rc_num" >&2

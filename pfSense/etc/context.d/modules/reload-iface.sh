@@ -51,6 +51,7 @@ if ! command -v pfctx_pf_status >/dev/null 2>&1 || ! command -v pfctx_log >/dev/
         printf 'pfcontext: ERROR: unable to load modules/lock.sh for reload-iface.sh\n' >&2
         CONTEXT_ERROR="YES"
         export CONTEXT_ERROR
+        # shellcheck disable=SC2317 # Return when sourced, otherwise exit on a missing lock helper.
         return 1 2>/dev/null || exit 1
     fi
 fi
@@ -267,6 +268,7 @@ if [ "${CONTEXT_ERROR:-NO}" != "YES" ] && [ "${RC_RELOAD_DNS:-NO}" = "YES" ] && 
                 fi
                 if [ -n "$_rl_php" ]; then
                     _rl_dns_executed=1
+                    # shellcheck disable=SC2016 # PHP expands its own variables.
                     _rl_dns_out=$("$_rl_php" -r '
                         $inc = rtrim($argv[1], "/");
                         set_include_path($inc . PATH_SEPARATOR . get_include_path());

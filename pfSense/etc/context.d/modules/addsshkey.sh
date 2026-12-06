@@ -42,6 +42,7 @@ if ! command -v pfctx_log >/dev/null 2>&1 || ! command -v pfctx_file_hash >/dev/
     done
     if ! command -v pfctx_log >/dev/null 2>&1 || ! command -v pfctx_file_hash >/dev/null 2>&1 || ! command -v pfctx_file_ug >/dev/null 2>&1; then
         printf 'pfcontext: ERROR: unable to load modules/lock.sh for pfctx_log/pfctx_file_hash/pfctx_file_ug\n' >&2
+        # shellcheck disable=SC2317 # Return when sourced, otherwise exit on a missing lock helper.
         return 1 2>/dev/null || exit 1
     fi
 fi
@@ -57,6 +58,7 @@ elif [ -n "${SSH_PUBLIC_KEY:-}" ]; then
     _ssh_b64_decode() {
         if command -v php >/dev/null 2>&1; then
             # Only the marked payload is data; PHP diagnostics before it are dropped.
+            # shellcheck disable=SC2016 # PHP expands its own variables.
             _sbd_out=$(printf '%s' "$1" | php -d display_errors=0 -d display_startup_errors=0 -r '
                 $raw = preg_replace("/\s+/", "", stream_get_contents(STDIN));
                 if ($raw === "") { exit(0); }
@@ -96,6 +98,7 @@ elif [ -n "${SSH_PUBLIC_KEY:-}" ]; then
             # NUL separates the two inputs (a shell variable cannot contain it); only
             # marked output lines are keys, so PHP diagnostics are never appended.
             _sik_rc=0
+            # shellcheck disable=SC2016 # PHP expands its own variables.
             _sik_out=$(printf '%s\000%s' "$_sik_target" "$_sik_existing" | php -d display_errors=0 -d display_startup_errors=0 -r '
                 $in = stream_get_contents(STDIN);
                 $parts = explode("\0", $in, 2);

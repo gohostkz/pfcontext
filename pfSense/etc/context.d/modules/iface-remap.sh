@@ -71,6 +71,11 @@ _ir_roles=$(xml sel -t -m '/pfsense/interfaces/*' -v 'local-name()' -n "$xml_fil
 _ir_refs=$(xml sel -t -m '/pfsense/vlans/vlan/if|/pfsense/qinqs/qinqentry/if|/pfsense/laggs/lagg/members|/pfsense/ppps/ppp/ports' \
     -v . -n "$xml_file" 2>/dev/null | tr ',' '\n') || true
 
+# Bridge members are role names (lan, opt2), not devices; a removed role would stay behind as a
+# dangling member of the bridge.
+_ir_bridge_members=$(xml sel -t -m '/pfsense/bridges/bridged/members' -v . -n "$xml_file" 2>/dev/null \
+    | tr -d ' \t' | tr ',' '\n') || true
+
 # Succeed when the context disk proves that MAC $1 is no longer assigned to this VM: it is
 # readable, describes at least one present NIC and does not mention $1. Read once, never
 # executed. Args: $1 - lowercased MAC. Returns: 0 if proven absent, 1 otherwise.
@@ -125,6 +130,9 @@ for _ir_role in $_ir_roles; do
         && _ir_gone_from_context "$_ir_mac"; then
         if printf '%s\n' "$_ir_refs" | grep -qx "$_ir_old"; then
             _ir_skip "$_ir_old of $_ir_role is also used by a VLAN, QinQ, LAGG or PPP entry"
+        fi
+        if printf '%s\n' "$_ir_bridge_members" | grep -qx "$_ir_role"; then
+            _ir_skip "$_ir_role is a member of a bridge"
         fi
         set -- "$@" -d "/pfsense/interfaces/${_ir_role}"
         _ir_msg="${_ir_msg} removed ${_ir_role} (${_ir_old}, ${_ir_mac});"

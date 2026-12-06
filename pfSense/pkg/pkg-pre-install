@@ -61,6 +61,7 @@ _ppi_wait_lock() {
         flock -x -E 75 -w "$_pwl_to" "$_pwl_file" true >/dev/null 2>&1
         return $?
     elif command -v php >/dev/null 2>&1; then
+        # shellcheck disable=SC2016 # PHP expands its own variables.
         php -r '
             $f = $argv[1]; $to = (int)$argv[2];
             if (!file_exists($f)) { exit(0); }

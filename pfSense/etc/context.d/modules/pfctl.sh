@@ -38,6 +38,7 @@ if ! command -v pfctx_xml_count >/dev/null 2>&1 || ! command -v pfctx_log >/dev/
     done
     if ! command -v pfctx_log >/dev/null 2>&1 || ! command -v pfctx_xml_count >/dev/null 2>&1; then
         printf 'pfcontext: ERROR: unable to load modules/lock.sh for pfctl.sh\n' >&2
+        # shellcheck disable=SC2317 # Return when sourced, otherwise exit on a missing lock helper.
         return 1 2>/dev/null || exit 1
     fi
 fi

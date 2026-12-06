@@ -48,6 +48,7 @@ if ! command -v pfctx_flock_acquire >/dev/null 2>&1 || ! command -v pfctx_log >/
         XML_SYNC_FAILED="YES"
         CONTEXT_ERROR="YES"
         export XML_SYNC_FAILED CONTEXT_ERROR
+        # shellcheck disable=SC2317 # Return when sourced, otherwise exit on a missing lock helper.
         return 1 2>/dev/null || exit 1
     fi
 fi

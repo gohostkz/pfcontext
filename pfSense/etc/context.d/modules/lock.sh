@@ -156,6 +156,7 @@ pfctx_flock_acquire() {
     else
         (
             eval "exec ${_pfa_fd}>&- 5>&- 6>&- 7>&- 8>&- 9>&-"
+            # shellcheck disable=SC2016 # PHP expands its own variables.
             php -r '
                 $lockfile = $argv[1]; $dir = $argv[2]; $to = (int)$argv[3];
                 $fp = @fopen($lockfile, "c+");
@@ -697,15 +698,11 @@ pfctx_event_transition_permanent() {
         rm -f "$_ptp_cf" 2>/dev/null || true
     done
 
-    # Bound diagnostic <ns>failed.* retention to the 5 newest files without word-splitting dir paths or mtime ties.
-    _ptp_keep=5
-    _ptp_idx=0
-    ls -1 "$_ptp_dir" 2>/dev/null | awk -v pfx="${_ptp_ns}failed." 'index($0, pfx) == 1' | sort -r | while IFS= read -r _ptp_base; do
-        [ -n "$_ptp_base" ] || continue
-        _ptp_idx=$((_ptp_idx + 1))
-        if [ "$_ptp_idx" -gt "$_ptp_keep" ]; then
-            rm -f "$_ptp_dir/$_ptp_base" 2>/dev/null || true
-        fi
+    # The glob orders the timestamped names oldest first and preserves each path.
+    set -- "$_ptp_dir/${_ptp_ns}failed."*
+    while [ "$#" -gt 5 ]; do
+        rm -f "$1" 2>/dev/null || true
+        shift
     done
 
     _pfctx_tr_state="PERMANENT_FAILED"
@@ -921,6 +918,7 @@ pfctx_read_version() {
 pfctx_log_sanitize() {
     _pls_in=$(printf '%s' "${1:-}" | tr '\r\n' '  ')
     [ -n "$_pls_in" ] || return 0
+    # shellcheck disable=SC2016 # sed needs literal dollar signs in the bcrypt pattern.
     printf '%s\n' "$_pls_in" | sed -E \
         -e 's/\$2[abyx]\$[0-9][0-9]\$[A-Za-z0-9.\/]{10,}/[REDACTED_HASH]/g' \
         -e 's/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*-----END [A-Z0-9 ]*PRIVATE KEY-----/[REDACTED_PRIVATE_KEY]/g' \

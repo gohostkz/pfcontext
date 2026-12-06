@@ -8,10 +8,10 @@ Statuses: **done** (released), **in progress**, **open** (known, not done), **pl
 
 | Item | State |
 | --- | --- |
-| Version | `0.5.05` (branch `builds`); update this row when `main` and the release tag are moved (release step) |
-| Automated tests | 533 passed, 0 failed, 0 skipped (`FAIL_ON_SKIP=1 REQUIRE_REAL_XMLSTARLET=1 sh tests/run.sh`; Linux, mocked FreeBSD tools) |
+| Version | `0.5.06` (branch `builds`); update this row when `main` and the release tag are moved (release step) |
+| Automated tests | 534 passed, 0 failed, 0 skipped (`FAIL_ON_SKIP=1 REQUIRE_REAL_XMLSTARLET=1 sh tests/run.sh`; Linux, mocked FreeBSD tools) |
 | Checked on pfSense CE 2.9.2 | 0.4.33–0.4.37 (upgrade, repeated runs, NIC hot add and removal, reboot, device renaming at boot, boot after removing a NIC while powered off); 0.4.39 (DHCP/DHCPv6 cleanup of a fresh installation, `SSH_ENABLE=YES`); 0.4.40 (certificate replacement, `SSH_ENABLE` off and on, NIC hot add as OPT); 0.4.45 (`WAN_IF`/`LAN_IF` equal to the existing roles, rejection of `ETH51` and of an `ETH4` without MAC); 0.5.02 (early network context, address-free image; one template, two clones); 0.5.03 (swap of roles by `ETHx_MAC`, ignored wrong `WAN_IF` format; one clone); 0.5.04 (`--all`, log and backup cleanup, clone network, certificate, `--verify-clone`; one template, one clone) |
-| Not checked on a real system | role conflicts of 0.5.03 (`ignored_<role>_if_conflict`, `role_nic_conflict`); ignored missing `ETHx_MAC` and invalid `LAN_IF`; `WAN_IF`/`LAN_IF`: moving one role, Realtek ↔ VirtIO, `ETH50`; the `hwaddr` path with an applied `spoofmac` (0.4.45); served SSH host key fingerprints and a comparison of two clones; disk expansion with the reworked `ResizeZfs` (0.4.42–0.4.44); access through a hot-added NIC; DNS change; `TYPE` validation; shared-MAC virtual interfaces; duplicated roles; recovery after an interrupted operation; 0.5.05 (automated tests only) |
+| Not checked on a real system | role conflicts of 0.5.03 (`ignored_<role>_if_conflict`, `role_nic_conflict`); ignored missing `ETHx_MAC` and invalid `LAN_IF`; `WAN_IF`/`LAN_IF`: moving one role, Realtek ↔ VirtIO, `ETH50`; the `hwaddr` path with an applied `spoofmac` (0.4.45); served SSH host key fingerprints and a comparison of two clones; disk expansion with the reworked `ResizeZfs` (0.4.42–0.4.44); access through a hot-added NIC; DNS change; `TYPE` validation; shared-MAC virtual interfaces; duplicated roles; recovery after an interrupted operation; 0.5.05 and 0.5.06 (automated tests only) |
 
 ## 2. Done
 
@@ -32,13 +32,13 @@ Statuses: **done** (released), **in progress**, **open** (known, not done), **pl
 | 0.5.03 | Strict `WAN_IF`/`LAN_IF`; a wrong one is ignored, conflicts are refused | partly |
 | 0.5.04 | `--all` empties the logs; `--clean-backups` | yes (one clone) |
 | 0.5.05 | `FIRST_BOOT` removed | no (automated tests) |
+| 0.5.06 | Stage 1, code part: a bridge member role is not removed by the early script; more virtual interface names; digit check before `eval`; `ce28` target removed; ShellCheck 0 findings | no (automated tests) |
 
 ## 3. In progress and open
 
-### Stage 1: defects and interface stability (in progress)
+### Stage 1: defects and interface stability (code part done in 0.5.06; native checks open)
 
 - [ ] **Native check on the current version of the checks added in 0.4.31–0.4.33:** `TYPE` validation, virtual interfaces and `spoofmac`, a duplicated role, a third-party `opt08`.
-- [ ] **Bridge references of the early script (before stage 6):** removal of an `optN` does not check `bridges/bridged/members`; a removed role leaves a dangling member.
 - [ ] **Early script after a pfSense upgrade:** persistence of the lines in `/etc/rc.custom_boot_early` is not tested.
 - [ ] **Console assignment prompt:** it can still appear if WAN or LAN lost its NIC, the context is unreadable, a removed NIC's role was renamed, or a VLAN, QinQ, LAGG or PPP entry uses an affected device. Firewall rules and other references to a removed `optN` stay and apply to the NIC that takes the number later. Replacing a WAN or LAN NIC while the VM is off together with a `WAN_IF`/`LAN_IF` change can stop the boot at the prompt (`iface-remap.sh` does not read these variables).
 - [ ] **MAC matching on clones (reproduced on CE 2.9.2 with 0.4.40):** `ContextOnly` matched the current `ether` address while pfSense applies the saved `spoofmac` at boot; a clone with new MACs kept the image MACs, the context was not applied and the run ended with exit code 0 without a warning. 0.4.45 matches by `hwaddr` first (automated tests only). Open: replace an inherited `spoofmac` early at boot; warn when nothing matches; check on a clone.
@@ -47,10 +47,6 @@ Statuses: **done** (released), **in progress**, **open** (known, not done), **pl
 - [ ] **Early network context, open items:** the config cache can survive a kill between rename and invalidation (the early step writes no apply intent); the image script prepares physical roles only (an address on a VLAN/bridge role, `system/dnsNgw` and provider alias fields stay); a `config.xml` save between the image preflight and the commit is not re-checked; on a configured VM the early step rewrites the network from the context again after a manual XML change; a password over 72 bytes is rejected later by the boot service; with an empty `defaultgw4` and several inherited gateways the early step does not check the default; no test delivers a signal while the context disc is mounted.
 - [ ] **Early network context, native check:** open are a clone without the CD-ROM, a second boot, a DHCP segment, an image configured before 0.5.02. The timing of the early step and whether `cd0` is readable at that point are not measured. The first console menu is correct only if the CD-ROM is readable when the hook runs.
 - [ ] **`pfcontext-golden-image`, native check:** open are the comparison of the certificate and SSH host keys of two clones and the fingerprints served by `sshd`; booting the template once and confirming that `--check` and `--all` then refuse it. Not implemented: the `hostid`/Netgate identifier.
-- [ ] **`eval` in context lookups:** `get_ctx_var`, the gateway block of `ContextOnly` and `pfctx_dns_collect` use `eval` with a numeric-only index.
-- [ ] **Virtual interface list:** `pfctx_net_is_virtual_iface` does not include `pppoe`, `ppp`, `l2tp`, `pptp`, `vxlan`, `epair` or `*_wlan`; to verify.
-- [ ] **CODE-9:** 27 ShellCheck findings as of 0.4.44, not re-measured since (`SC2317` 9, `SC2016` 8, `SC2329` 4, `SC2015` 3, `SC2012`, `SC2086`, `SC2129` 1 each; 14 files); every suppression needs a justification. Checking `ContextOnly` alone reports `SC2154` on `_cc_src_hash` (set by `sync-conf.sh`). The count depends on the files and options; record the command with the number.
-- [ ] **Remove the legacy `ce28` (FreeBSD 15) target** from `build-package.sh` and its tests.
 
 ### Stage 2: optimization and test maintenance (in progress)
 
