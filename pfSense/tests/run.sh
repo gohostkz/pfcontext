@@ -29,11 +29,18 @@ if [ "${1:-}" = "--one" ]; then
     PFCTX_VAR_ETC_DIR="$PFCTX_TEST_TMPDIR/var_etc"
     PFCTX_DNS_PENDING_FILE="$PFCTX_TEST_TMPDIR/pfcontext.dns.pending"
     PFCTX_DEVD_RELOAD_FILE="$PFCTX_TEST_TMPDIR/pfcontext.devd.reload"
+    PFCTX_DHCP_PENDING="$PFCTX_TEST_TMPDIR/dhcp.cleanup.pending"
+    PFCTX_CERT_STATE="$PFCTX_TEST_TMPDIR/webgui.cert.installed"
+    PFCTX_SSHKEY_STATE="$PFCTX_TEST_TMPDIR/sshkeys.installed"
+    PFCTX_CERT_HOLD="$PFCTX_TEST_TMPDIR/pfcontext.cert.hold"
+    # Suites create their scratch directories with mktemp; keeping them under the
+    # run root means an interrupted run still removes them.
+    TMPDIR="$PFCTX_TEST_TMPDIR"
     # ContextOnly derives its apply marker from each case's isolated run lock.
     # Do not leak a caller's marker path or share one marker across test cases.
     unset PFCTX_APPLY_PENDING_FILE
     mkdir -p "$PFCTX_EVENT_DIR" "$PFCTX_VAR_ETC_DIR"
-    export PFCTX_TEST_TMPDIR PFCTX_CONFIG_LOCK PFCTX_CONFIG_CACHE PFCTX_RUN_LOCK PFCTX_EVENT_DIR PFCTX_BOOT_LOCK PFCTX_BOOT_STATE PFCTX_FIRSTBOOT_FLAG PFCTX_PKG_BUSY_FILE PFCTX_RESIZE_LOCK PFCTX_VAR_ETC_DIR PFCTX_DNS_PENDING_FILE PFCTX_DEVD_RELOAD_FILE PFCTX_MODULES_DIR
+    export PFCTX_TEST_TMPDIR PFCTX_CONFIG_LOCK PFCTX_CONFIG_CACHE PFCTX_RUN_LOCK PFCTX_EVENT_DIR PFCTX_BOOT_LOCK PFCTX_BOOT_STATE PFCTX_FIRSTBOOT_FLAG PFCTX_PKG_BUSY_FILE PFCTX_RESIZE_LOCK PFCTX_VAR_ETC_DIR PFCTX_DNS_PENDING_FILE PFCTX_DEVD_RELOAD_FILE PFCTX_DHCP_PENDING PFCTX_CERT_STATE PFCTX_SSHKEY_STATE PFCTX_CERT_HOLD TMPDIR PFCTX_MODULES_DIR
     suite_rc=0
     sh "$suite" > "$run_root/$suite_name.out" 2>&1 || suite_rc=$?
     printf '%s\n' "$suite_rc" > "$run_root/$suite_name.rc.tmp"
@@ -51,7 +58,20 @@ echo "Root: $REPO_DIR"
 
 PFCTX_RUN_ROOT=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/pfctx_test_env.XXXXXX")
 chmod 700 "$PFCTX_RUN_ROOT"
-trap 'rm -rf "$PFCTX_RUN_ROOT"' EXIT
+XARGS_PID=""
+# Stop a process and everything below it (suites, cases, mock daemons).
+kill_tree() {
+    for _kt_c in $(pgrep -P "$1" 2>/dev/null || true); do kill_tree "$_kt_c"; done
+    kill -TERM "$1" 2>/dev/null || true
+}
+cleanup() {
+    if [ -n "$XARGS_PID" ]; then
+        kill_tree "$XARGS_PID"
+        wait "$XARGS_PID" 2>/dev/null || true
+    fi
+    rm -rf "$PFCTX_RUN_ROOT"
+}
+trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
@@ -101,7 +121,10 @@ jobs="${PFCTX_TEST_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || getconf NPRO
 case "$jobs" in ''|*[!0-9]*) jobs=1 ;; *[1-9]*) ;; *) jobs=1 ;; esac
 if [ "${#jobs}" -gt 3 ]; then jobs=999; fi
 ls -dS "$SCRIPT_DIR"/test_*.sh | tr '\n' '\0' \
-    | xargs -0 -n 1 -P "$jobs" sh "$0" --one "$PFCTX_RUN_ROOT" || true
+    | xargs -0 -n 1 -P "$jobs" sh "$0" --one "$PFCTX_RUN_ROOT" &
+XARGS_PID=$!
+wait "$XARGS_PID" || true
+XARGS_PID=""
 
 # Report in a fixed order. A suite that left no result (killed worker) fails.
 for suite in "$SCRIPT_DIR"/test_*.sh; do

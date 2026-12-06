@@ -1180,7 +1180,7 @@ t22() {
     cat > "$_d/bin/devd" <<'EOF'
 #!/bin/sh
 _pidf="${PFCTX_DEVD_PID}"
-sh -c '
+sh -c ': mock_devd # identity first: ps truncates long args to COLUMNS
     _p="$1"; _sp=""
     trap "[ -n \"\$_sp\" ] && kill -TERM \"\$_sp\" 2>/dev/null || true; rm -f \"\$_p\"; exit 0" TERM
     printf "%s\n" "$$" > "${_p}.tmp.$$" && mv -f "${_p}.tmp.$$" "$_p"
@@ -1197,7 +1197,7 @@ EOF
     cat > "$_d/bin/cron" <<'EOF'
 #!/bin/sh
 _pidf="${PFCTX_CRON_PID}"
-sh -c '
+sh -c ': mock_cron # identity first: ps truncates long args to COLUMNS
     _p="$1"; _sp=""
     trap ":" HUP
     trap "[ -n \"\$_sp\" ] && kill -TERM \"\$_sp\" 2>/dev/null || true; rm -f \"\$_p\"; exit 0" TERM
@@ -1479,7 +1479,7 @@ t26() {
     cat > "$_d/bin/devd" <<EOF
 #!/bin/sh
 env | grep '^PFCTX_' > "$_d/devd.env"
-sh -c 'trap "exit 0" TERM; printf "%s\\n" "\$\$" > "\$1"; while :; do sleep 1; done' mock_devd "$_d/var/run/devd.pid" </dev/null >/dev/null 2>&1 &
+sh -c ': mock_devd; trap "exit 0" TERM; printf "%s\\n" "\$\$" > "\$1"; while :; do sleep 1; done' mock_devd "$_d/var/run/devd.pid" </dev/null >/dev/null 2>&1 &
 _n=0; while [ ! -s "$_d/var/run/devd.pid" ] && [ "\$_n" -lt 100 ]; do sleep 0.05; _n=\$((_n + 1)); done
 EOF
     chmod 0755 "$_d/bin/devd"

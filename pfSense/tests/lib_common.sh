@@ -107,6 +107,14 @@ resolve_php_binary_from() {
 # Only for suites whose cases use separate sandboxes and share no state.
 # Without PFCTX_CASE_JOBS the case runs and is reported at once.
 _RC_PIDS=""
+# True when process $1 no longer runs. An unreaped child shows up as a zombie
+# (state Z) and still answers kill -0, so ask ps.
+_rc_gone() {
+    _rc_state=$(ps -o stat= -p "$1" 2>/dev/null | tr -d '[:space:]')
+    case "$_rc_state" in ''|Z*) return 0 ;; esac
+    return 1
+}
+
 run_case() {
     _rc_num="$1"; _rc_title="$2"; _rc_fn="$3"
     _rc_jobs="${PFCTX_CASE_JOBS:-1}"
@@ -133,13 +141,16 @@ run_case() {
         return 1
     }
     # Wait for a free slot. Entries of _RC_PIDS are "pid:case"; a case is done
-    # when its .rc exists. A killed case never writes one, so after about two
-    # minutes with every slot busy the oldest case is waited for (and reaped).
+    # when its .rc exists. A worker that died without one (killed) frees its slot
+    # too and is reported as a failure by run_cases_wait.
     _rc_polls=0
     while :; do
         _rc_live=""; _rc_n=0
+        _rc_polls=$((_rc_polls + 1))
         for _rc_e in $_RC_PIDS; do
-            if [ -e "$TMPDIR_ROOT/case_${_rc_e#*:}.rc" ]; then
+            # Look for a dead worker only about once a second (ps costs a fork).
+            if [ -e "$TMPDIR_ROOT/case_${_rc_e#*:}.rc" ] \
+                || { [ $((_rc_polls % 20)) -eq 0 ] && _rc_gone "${_rc_e%%:*}"; }; then
                 wait "${_rc_e%%:*}" 2>/dev/null || true
                 continue
             fi
@@ -147,14 +158,6 @@ run_case() {
         done
         _RC_PIDS="$_rc_live"
         [ "$_rc_n" -lt "$_rc_jobs" ] && break
-        _rc_polls=$((_rc_polls + 1))
-        if [ "$_rc_polls" -ge 2400 ]; then
-            set -- $_RC_PIDS
-            wait "${1%%:*}" 2>/dev/null || true
-            shift
-            _RC_PIDS="$*"
-            _rc_polls=0
-        fi
         sleep 0.05
     done
     (
