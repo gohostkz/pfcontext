@@ -18,9 +18,7 @@ Statuses: **done** (released), **in progress**, **open** (known, not done), **pl
 | Version | Result | Checked on pfSense |
 | --- | --- | --- |
 | 0.4.30 | Writing an interface no longer rewrites other `<enable>`/`<descr>` values | yes |
-| 0.4.31 | Only `wan`, `lan`, `opt1`–`opt9999` accepted as `TYPE`; an explicit `optN` is reserved | no |
-| 0.4.32 | Virtual interfaces are not claimed by `spoofmac`; a duplicated role rejects the run before changes | no |
-| 0.4.33 | Hardcoded version removed; third-party `opt08` handled | no |
+| 0.4.31–0.4.33 | Only `wan`, `lan`, `opt1`–`opt9999` accepted as `TYPE`, an explicit `optN` is reserved; virtual interfaces are not claimed by `spoofmac`; a duplicated role rejects the run before changes; hardcoded version removed; third-party `opt08` handled | no (automated tests; native check open on the current version, see section 3) |
 | 0.4.34 | `optN` bound to the NIC MAC; a new NIC takes the lowest free number | yes |
 | 0.4.35–0.4.36 | Early boot script `iface-remap.sh`: device names by hardware MAC, removal of assignments of NICs removed while powered off | yes |
 | 0.4.37 | Event runs are queued while pfSense boots | yes |
@@ -39,7 +37,7 @@ Statuses: **done** (released), **in progress**, **open** (known, not done), **pl
 
 ### Stage 1: defects and interface stability (in progress)
 
-- [ ] **Native checks of 0.4.31, 0.4.32 and 0.4.33.**
+- [ ] **Native check on the current version of the checks added in 0.4.31–0.4.33:** `TYPE` validation, virtual interfaces and `spoofmac`, a duplicated role, a third-party `opt08`.
 - [ ] **Bridge references of the early script (before stage 6):** removal of an `optN` does not check `bridges/bridged/members`; a removed role leaves a dangling member.
 - [ ] **Early script after a pfSense upgrade:** persistence of the lines in `/etc/rc.custom_boot_early` is not tested.
 - [ ] **Console assignment prompt:** it can still appear if WAN or LAN lost its NIC, the context is unreadable, a removed NIC's role was renamed, or a VLAN, QinQ, LAGG or PPP entry uses an affected device. Firewall rules and other references to a removed `optN` stay and apply to the NIC that takes the number later. Replacing a WAN or LAN NIC while the VM is off together with a `WAN_IF`/`LAN_IF` change can stop the boot at the prompt (`iface-remap.sh` does not read these variables).
