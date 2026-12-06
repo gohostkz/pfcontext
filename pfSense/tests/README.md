@@ -53,6 +53,8 @@ To run with the real `xmlstarlet` binary (for example on FreeBSD/pfSense) set `X
 REQUIRE_REAL_XMLSTARLET=1 XMLSTARLET_BINARY=/usr/local/bin/xml sh tests/run.sh
 ```
 
+`run.sh` runs the suites in parallel, one per CPU, each with its own isolated `PFCTX_*` directory; the report keeps a fixed order. `PFCTX_TEST_JOBS=1` runs them one by one. `test_golden_image.sh`, `test_idempotency_reconcile.sh` and `test_resize_zfs.sh` also run up to 4 cases at once (`PFCTX_CASE_JOBS`, `1` = one by one); this is only for suites whose cases use separate sandboxes (`run_case` / `run_cases_wait` in `lib_common.sh`).
+
 Run a single suite:
 
 ```sh

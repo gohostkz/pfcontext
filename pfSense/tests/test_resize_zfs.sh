@@ -35,6 +35,8 @@ if [ -z "$PHP_REAL" ] || [ -z "$REAL_XMLSTARLET" ] || [ -z "$REAL_FLOCK" ] || [ 
     exit 0
 fi
 
+# Cases use separate sandboxes: run up to 4 of them at once (PFCTX_CASE_JOBS=1: one by one).
+PFCTX_CASE_JOBS="${PFCTX_CASE_JOBS:-4}"
 TMPDIR_ROOT=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/pfctx_rz72.XXXXXX")
 trap 'rm -rf "$TMPDIR_ROOT"' EXIT
 
@@ -1995,16 +1997,6 @@ t39() {
     grep -q '\[ResizeZfs\] \[RES:UNCHANGED\] \[RC:0\]' "$LOG" && [ "$(ev_count -name 'resize.*')" -eq 0 ]
 }
 
-run_case() {
-    num="$1"; title="$2"; fn="$3"
-    if ( "$fn" ) > "$TMPDIR_ROOT/case_$num.out" 2>&1; then
-        report_case "$num" "$title" "PASS" "ok"
-    else
-        report_case "$num" "$title" "FAIL" "assertion_failed"
-        [ -n "${PFCTX_DEBUG:-}" ] && sed 's/^/    | /' "$TMPDIR_ROOT/case_$num.out"
-    fi
-}
-
 run_case 1  "Многодисковый ZFS: расширение только корневого диска vtbd1p4 и пула pfSense" t01
 run_case 2  "Многодисковый UFS с GEOM-метками (/dev/gpt, /dev/ufsid, /dev/diskid)" t02
 run_case 3  "Отказ при неоднозначности и неподдерживаемых топологиях (mirror/stripe/DEGRADED/GELI/glabel/MBR)" t03
@@ -2045,5 +2037,6 @@ run_case 37 "SIGTERM до записи отметки ставит работу 
 run_case 38 "Нерасширяемый корень: SKIPPED без команд, прежняя отметка закрывается" t38
 run_case 39 "Возобновлённый прогон: отставание пула -> повтор из очереди, полный пул -> UNCHANGED" t39
 
+run_cases_wait
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]

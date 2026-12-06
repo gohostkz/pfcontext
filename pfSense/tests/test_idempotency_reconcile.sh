@@ -51,6 +51,8 @@ for req in "$CONTEXT_ONLY" "$QUEUE_RUNNER" "$CHANGEPASS" "$SYNC_CONF" "$RELOAD_I
     fi
 done
 
+# Cases use separate sandboxes: run up to 4 of them at once (PFCTX_CASE_JOBS=1: one by one).
+PFCTX_CASE_JOBS="${PFCTX_CASE_JOBS:-4}"
 TMPDIR_ROOT=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/pfctx_idemp.XXXXXX")
 trap 'rm -rf "$TMPDIR_ROOT"' EXIT
 
@@ -1785,16 +1787,6 @@ EOF
         && grep -q "Duplicate interface role 'lan'" "$LOG"
 }
 
-run_case() {
-    num="$1"; title="$2"; fn="$3"
-    if ( "$fn" ) > "$TMPDIR_ROOT/case_$num.out" 2>&1; then
-        report_case "$num" "$title" "PASS" "ok"
-    else
-        report_case "$num" "$title" "FAIL" "assertion_failed"
-        [ -n "${PFCTX_DEBUG:-}" ] && sed 's/^/    | /' "$TMPDIR_ROOT/case_$num.out"
-    fi
-}
-
 # ---------------------------------------------------------------- 34
 # A third-party role with a leading zero (<opt08>) must not break OPT numbering.
 t34() {
@@ -3221,5 +3213,6 @@ run_case 73 "0.5.03: ранний режим игнорирует неверны
 run_case 74 "0.5.03: верная переменная не вытесняет роль с игнорируемой переменной: конфликт отклоняется, без конфликта применяется" t74
 run_case 75 "0.5.03: две роли на одной NIC (в том числе через TYPE без адреса) отклоняются до живых шагов" t75
 
+run_cases_wait
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]

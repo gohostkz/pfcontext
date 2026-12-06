@@ -687,7 +687,7 @@ if [ "${MOCK_DEVD_FAIL_START:-0}" = "1" ]; then
     exit 1
 fi
 [ "${1:-}" = "-q" ] && [ "${2:-}" = "-f" ] && [ -r "${3:-}" ] || exit 1
-sh -c '
+sh -c ': mock_devd # identity first: ps truncates long args to COLUMNS
     _p="$1"; _l="$2"; _sp=""
     _cleanup() {
         [ -n "$_sp" ] && kill -TERM "$_sp" 2>/dev/null || true
@@ -725,7 +725,7 @@ echo "cron_start:$*" >> "$_logf"
 if [ "${MOCK_CRON_FAIL_START:-0}" = "1" ]; then
     exit 1
 fi
-sh -c '
+sh -c ': mock_cron # identity first: ps truncates long args to COLUMNS
     _p="$1"; _l="$2"; _sp=""
     _cleanup() {
         [ -n "$_sp" ] && kill -TERM "$_sp" 2>/dev/null || true

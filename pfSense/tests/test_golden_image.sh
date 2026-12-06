@@ -21,6 +21,8 @@ if [ -z "$PHP_REAL" ] || [ -z "$XML_REAL" ] || [ ! -f "$GI" ]; then
     exit 1
 fi
 
+# Cases use separate sandboxes: run up to 4 of them at once (PFCTX_CASE_JOBS=1: one by one).
+PFCTX_CASE_JOBS="${PFCTX_CASE_JOBS:-4}"
 TMPDIR_ROOT=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/pfctx_gi.XXXXXX") || exit 1
 trap 'rm -rf "${TMPDIR_ROOT:?}"' EXIT
 BIN="$TMPDIR_ROOT/bin"
@@ -573,16 +575,6 @@ t21() {
     [ -x "$GI" ] && [ ! -L "$GI" ] && head -n 1 "$GI" | grep -q '^#!/bin/sh$'
 }
 
-run_case() {
-    num="$1"; title="$2"; fn="$3"
-    if ( "$fn" ) > "$TMPDIR_ROOT/case_$num.out" 2>&1; then
-        report_case "$num" "$title" "PASS" "ok"
-    else
-        report_case "$num" "$title" "FAIL" "assertion_failed"
-        [ -n "${PFCTX_DEBUG:-}" ] && sed 's/^/    | /' "$TMPDIR_ROOT/case_$num.out"
-    fi
-}
-
 # ---------------------------------------------------------------- 22
 # 0.5.02: --all removes addresses, MAC spoofing, gateways, static routes and DNS servers of
 # physical roles in the same commit; the roles themselves and virtual devices stay.
@@ -847,5 +839,6 @@ run_case 24 "0.5.04: --all опустошает журналы /var/log и nginx
 run_case 25 "0.5.04: --clean-backups удаляет копии конфигурации, по умолчанию они остаются с пометкой; только с --all" t25
 run_case 26 "0.5.04: сбой очистки не выключает ВМ; жёсткие ссылки, ссылка вместо каталога и похожие имена не трогаются; состояние на входе в shutdown" t26
 
+run_cases_wait
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]

@@ -100,3 +100,86 @@ resolve_php_binary_from() {
     fi
     first_executable "$@"
 }
+
+# Run one test case: `run_case <num> <title> <function>`; needs TMPDIR_ROOT.
+# With PFCTX_CASE_JOBS > 1 the case runs in the background (at most that many
+# at once) and its result is printed by run_cases_wait, in submission order.
+# Only for suites whose cases use separate sandboxes and share no state.
+# Without PFCTX_CASE_JOBS the case runs and is reported at once.
+_RC_PIDS=""
+run_case() {
+    _rc_num="$1"; _rc_title="$2"; _rc_fn="$3"
+    PFCTX_CASE_JOBS="${PFCTX_CASE_JOBS:-1}"
+    case "$PFCTX_CASE_JOBS" in ''|*[!0-9]*|0) PFCTX_CASE_JOBS=1 ;; esac
+    if [ "$PFCTX_CASE_JOBS" -le 1 ]; then
+        if ( "$_rc_fn" ) > "$TMPDIR_ROOT/case_$_rc_num.out" 2>&1; then
+            report_case "$_rc_num" "$_rc_title" "PASS" "ok"
+        else
+            report_case "$_rc_num" "$_rc_title" "FAIL" "assertion_failed"
+            if [ -n "${PFCTX_DEBUG:-}" ]; then sed 's/^/    | /' "$TMPDIR_ROOT/case_$_rc_num.out"; fi
+        fi
+        return 0
+    fi
+    # A repeated number would share its result files with the first case.
+    if [ -e "$TMPDIR_ROOT/case_$_rc_num.title" ]; then
+        echo "run_case: duplicate case number $_rc_num" >&2
+        return 1
+    fi
+    printf '%s' "$_rc_title" > "$TMPDIR_ROOT/case_$_rc_num.title" \
+        && printf '%s\n' "$_rc_num" >> "$TMPDIR_ROOT/case_order" || {
+        echo "run_case: cannot record case $_rc_num" >&2
+        return 1
+    }
+    # Wait for a free slot. Entries of _RC_PIDS are "pid:case"; a case is done
+    # when its .rc exists. A killed case never writes one, so after about two
+    # minutes with every slot busy the oldest case is waited for (and reaped).
+    _rc_polls=0
+    while :; do
+        _rc_live=""; _rc_n=0
+        for _rc_e in $_RC_PIDS; do
+            if [ -e "$TMPDIR_ROOT/case_${_rc_e#*:}.rc" ]; then
+                wait "${_rc_e%%:*}" 2>/dev/null || true
+                continue
+            fi
+            _rc_live="$_rc_live $_rc_e"; _rc_n=$((_rc_n + 1))
+        done
+        _RC_PIDS="$_rc_live"
+        [ "$_rc_n" -lt "$PFCTX_CASE_JOBS" ] && break
+        _rc_polls=$((_rc_polls + 1))
+        if [ "$_rc_polls" -ge 2400 ]; then
+            set -- $_RC_PIDS
+            wait "${1%%:*}" 2>/dev/null || true
+            shift
+            _RC_PIDS="$*"
+            _rc_polls=0
+        fi
+        sleep 0.05
+    done
+    (
+        _rc_st=1
+        if ( "$_rc_fn" ) > "$TMPDIR_ROOT/case_$_rc_num.out" 2>&1; then _rc_st=0; fi
+        printf '%s\n' "$_rc_st" > "$TMPDIR_ROOT/case_$_rc_num.tmp"
+        mv "$TMPDIR_ROOT/case_$_rc_num.tmp" "$TMPDIR_ROOT/case_$_rc_num.rc"
+    ) &
+    _RC_PIDS="$_RC_PIDS $!:$_rc_num"
+}
+
+# Wait for the background cases and report them in submission order.
+# A case that left no result (killed) is a failure.
+run_cases_wait() {
+    wait
+    [ -f "$TMPDIR_ROOT/case_order" ] || return 0
+    while IFS= read -r _rc_num; do
+        _rc_title=$(cat "$TMPDIR_ROOT/case_$_rc_num.title")
+        if [ "$(cat "$TMPDIR_ROOT/case_$_rc_num.rc" 2>/dev/null)" = "0" ]; then
+            report_case "$_rc_num" "$_rc_title" "PASS" "ok"
+        else
+            report_case "$_rc_num" "$_rc_title" "FAIL" "assertion_failed"
+            if [ -n "${PFCTX_DEBUG:-}" ] && [ -f "$TMPDIR_ROOT/case_$_rc_num.out" ]; then
+                sed 's/^/    | /' "$TMPDIR_ROOT/case_$_rc_num.out"
+            fi
+        fi
+    done < "$TMPDIR_ROOT/case_order"
+    rm -f "$TMPDIR_ROOT/case_order"
+    _RC_PIDS=""
+}
