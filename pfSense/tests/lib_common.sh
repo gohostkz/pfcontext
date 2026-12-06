@@ -109,14 +109,16 @@ resolve_php_binary_from() {
 _RC_PIDS=""
 run_case() {
     _rc_num="$1"; _rc_title="$2"; _rc_fn="$3"
-    PFCTX_CASE_JOBS="${PFCTX_CASE_JOBS:-1}"
-    case "$PFCTX_CASE_JOBS" in ''|*[!0-9]*|0) PFCTX_CASE_JOBS=1 ;; esac
-    if [ "$PFCTX_CASE_JOBS" -le 1 ]; then
+    _rc_jobs="${PFCTX_CASE_JOBS:-1}"
+    case "$_rc_jobs" in ''|*[!0-9]*|0) _rc_jobs=1 ;; esac
+    if [ "$_rc_jobs" -le 1 ]; then
         if ( "$_rc_fn" ) > "$TMPDIR_ROOT/case_$_rc_num.out" 2>&1; then
             report_case "$_rc_num" "$_rc_title" "PASS" "ok"
         else
             report_case "$_rc_num" "$_rc_title" "FAIL" "assertion_failed"
-            if [ -n "${PFCTX_DEBUG:-}" ]; then sed 's/^/    | /' "$TMPDIR_ROOT/case_$_rc_num.out"; fi
+            if [ -n "${PFCTX_DEBUG:-}" ] && [ -f "$TMPDIR_ROOT/case_$_rc_num.out" ]; then
+                sed 's/^/    | /' "$TMPDIR_ROOT/case_$_rc_num.out"
+            fi
         fi
         return 0
     fi
@@ -144,7 +146,7 @@ run_case() {
             _rc_live="$_rc_live $_rc_e"; _rc_n=$((_rc_n + 1))
         done
         _RC_PIDS="$_rc_live"
-        [ "$_rc_n" -lt "$PFCTX_CASE_JOBS" ] && break
+        [ "$_rc_n" -lt "$_rc_jobs" ] && break
         _rc_polls=$((_rc_polls + 1))
         if [ "$_rc_polls" -ge 2400 ]; then
             set -- $_RC_PIDS
@@ -168,6 +170,7 @@ run_case() {
 # A case that left no result (killed) is a failure.
 run_cases_wait() {
     wait
+    _RC_PIDS=""
     [ -f "$TMPDIR_ROOT/case_order" ] || return 0
     while IFS= read -r _rc_num; do
         _rc_title=$(cat "$TMPDIR_ROOT/case_$_rc_num.title")
@@ -181,5 +184,4 @@ run_cases_wait() {
         fi
     done < "$TMPDIR_ROOT/case_order"
     rm -f "$TMPDIR_ROOT/case_order"
-    _RC_PIDS=""
 }

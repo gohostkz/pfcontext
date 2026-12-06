@@ -80,7 +80,7 @@ done
 # The mock cron/devd cases signal their daemons with SIGHUP. A runner started
 # with SIGHUP ignored (nohup, some CI wrappers) passes that to every child and
 # makes those cases fail, so say so up front.
-if [ "$(sh -c 'kill -HUP $$; echo ignored' 2>/dev/null || true)" = "ignored" ]; then
+if [ "$(sh -c 'kill -HUP $$ && echo ignored' 2>/dev/null || true)" = "ignored" ]; then
     echo "WARNING: SIGHUP is ignored (started under nohup?); the devd/cron reload cases in test_packaging.sh will fail. Run without nohup." >&2
 fi
 
@@ -99,6 +99,7 @@ fi
 # PFCTX_TEST_JOBS=1 runs them one after another (the default is one per CPU).
 jobs="${PFCTX_TEST_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || getconf NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 1)}"
 case "$jobs" in ''|*[!0-9]*) jobs=1 ;; *[1-9]*) ;; *) jobs=1 ;; esac
+if [ "${#jobs}" -gt 3 ]; then jobs=999; fi
 ls -dS "$SCRIPT_DIR"/test_*.sh | tr '\n' '\0' \
     | xargs -0 -n 1 -P "$jobs" sh "$0" --one "$PFCTX_RUN_ROOT" || true
 
