@@ -61,6 +61,3 @@ Build for CE 2.9.x with `--target ce29`. The default `--target all` also builds 
 (cd pfSense && FAIL_ON_SKIP=1 REQUIRE_REAL_XMLSTARLET=1 sh tests/run.sh)
 ```
 
-## Contributors
-
-- [OpenAI Codex](https://github.com/codex) — reviewed interface role selection and updated the network interface documentation.
