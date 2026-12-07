@@ -8,15 +8,20 @@
 #   PFCTX_PF_PID_FILE (default /var/run/pfctlcontext.pid),
 #   PFCTX_RUN_LOCK (default /var/run/pfcontext.lock),
 #   PFCTX_LOG (default /var/log/context.log), PFCTX_MODULES_DIR,
-#   PFCTX_PKG_BUSY_FILE.
+#   PFCTX_PKG_BUSY_FILE, PFCTX_CONTEXT_DEV (default /dev/cd0; PF_CONTEXT of its context.sh),
+#   PFCTX_CONTEXT_LABEL (default /dev/iso9660/CONTEXT: tells an unreadable context disk from an empty drive).
 # Outputs / Exit codes:
 #   0 - PID absent, lock busy (ContextOnly active), PF already disabled,
-#       or PF disabled and verified successfully
+#       PF disabled and verified successfully, or pf left as it is because the context
+#       disk has PF_CONTEXT=NO, an invalid PF_CONTEXT or cannot be read (not logged)
 #   1 - symlink/invalid PID file, missing lock.sh, lock error, pfctl -s info
 #       error, or pfctl -d failure/post-check mismatch
 # Dependencies:
 #   etc/context.d/modules/lock.sh (pfctx_flock_acquire, pfctx_flock_release,
-#   pfctx_pf_status, pfctx_pf_set_state), pfctl.
+#   pfctx_pf_status, pfctx_pf_set_state, pfctx_ctx_policy), pfctl, tar (reads context.sh
+#   from the context ISO without mounting it, only while the marker or an intent exists), env and
+#   /bin/sh, timeout (run context.sh in an empty environment for PF_CONTEXT, at most
+#   PFCTX_CTX_TIMEOUT seconds, so it runs every minute then).
 # Modified system files:
 #   $LOG (only on PF disable or error), $PFCTX_RUN_LOCK (created if absent).
 # Side effects:
@@ -128,6 +133,18 @@ if { [ -e "$PFPID_FILE" ] || [ -L "$PFPID_FILE" ]; } && { [ -L "$PFPID_FILE" ] |
     pfctx_flock_release 9 _po_rl
     trap - EXIT INT TERM
     exit 1
+fi
+
+# PF_CONTEXT: unless the context disk allows it (or there is no context disk, an empty drive included), pf, the marker and an
+# unfinished intent are left as they are. Nothing is logged: this runs every minute, and ContextOnly
+# reports NO, an invalid value or an unreadable disk when it runs.
+_po_ctx_ok=0
+pfctx_ctx_policy iso "${PFCTX_CONTEXT_DEV:-/dev/cd0}" || [ "$PFCTX_CTX_POLICY" = "absent" ] || _po_ctx_ok=1
+unset PFCTX_CTX_TEXT
+if [ "$_po_ctx_ok" -ne 0 ]; then
+    pfctx_flock_release 9 _po_rl
+    trap - EXIT INT TERM
+    exit 0
 fi
 
 _po_cur=""

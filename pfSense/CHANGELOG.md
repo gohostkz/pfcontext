@@ -2,6 +2,12 @@
 
 Short history of pfcontext. Versions 0.4.02–0.4.26 were experimental development builds without customer installations; upgrade compatibility is guaranteed only starting from the first published stable release. "Not tested" means no run on a real pfSense system.
 
+## [0.5.09] - 2026-12-07
+- New context variable `PF_CONTEXT` (`YES`, `NO`; unset or empty means `YES`). `NO`: the context is ignored by the normal run, the early step, the early boot script and the `PFCTL=NO` watchdog; disk expansion, the one-time certificate and SSH host key replacement and the DHCP cleanup still run. Any other value rejects the whole run (`invalid_pf_context`, no retry). Details: `CONTEXT.md`.
+- To read the value, `context.sh` is run in a separate shell with an empty environment and a time limit, before it is sourced. This also applies without `PF_CONTEXT`: a `context.sh` that does not run to its end or ends with an error status is now refused, and commands in it run more often.
+- Four more external command calls per run than in 0.5.08 (mocked baseline 384 / 262 / 330); `xml` calls unchanged.
+- 571 automated test cases passed in a full run. On pfSense CE 2.9.2 with builds of the 0.5.09 code, not with the released package (one clone): `NO` ignored a changed context and survived a reboot without changes, `YES` applied it without a reboot.
+
 ## [0.5.08] - 2026-12-07
 - Fixes 0.5.07, where runs on pfSense CE 2.9.2 failed (`Failed reading interface roles`, nothing written to `config.xml`, retry queued): its xmlstarlet uses libxml2 2.15.3, which prints `&#xFFFD;` instead of a control character used as a separator. The separators of the batched reads are now printable tokens with a random part per run; without it the scripts change nothing.
 - The early boot script `iface-remap.sh` leaves `config.xml` unchanged if a module fails to load.

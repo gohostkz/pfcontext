@@ -9,13 +9,17 @@
 #   2. removes an optN role of a NIC removed while the VM was off. Required: a physical
 #      device, descr "OPTN" (as written by pfcontext), and a <spoofmac> found neither on
 #      a NIC nor in the context disk, which must describe at least one present NIC.
-#   WAN, LAN and all other settings are not changed.
+#   WAN, LAN and all other settings are not changed. Nothing is changed when the context
+#   disk says PF_CONTEXT=NO (logged as INFO), has an invalid PF_CONTEXT or cannot be read (WARN); without a
+#   context disk (also an empty drive: no /dev/iso9660/CONTEXT) the repair by MAC (1.) still runs.
 # Inputs: /etc/rc.custom_boot_early (no arguments); env overrides PFCTX_CONFIG_XML,
-#   PFCTX_BACKUP_DIR, PFCTX_CONTEXT_DEV, PFCTX_CONFIG_LOCK, PFCTX_CONFIG_CACHE,
+#   PFCTX_BACKUP_DIR, PFCTX_CONTEXT_DEV, PFCTX_CONTEXT_LABEL, PFCTX_CONFIG_LOCK, PFCTX_CONFIG_CACHE,
 #   PFCTX_LOG.
 # Outputs / Exit codes: always 0 - a failure or an ambiguous case leaves config.xml
 #   unchanged (logged) and must never interrupt the boot.
-# Dependencies: lock.sh, net-state.sh, sync-conf.sh, xml (xmlstarlet), ifconfig, tar.
+# Dependencies: lock.sh (also pfctx_ctx_policy: context.sh via tar, PF_CONTEXT from a run of it in
+#   an empty environment, env -i /bin/sh under timeout), net-state.sh,
+#   sync-conf.sh, xml (xmlstarlet), ifconfig.
 # Modified system files: /cf/conf/config.xml (atomic, under /tmp/config.lock),
 #   /cf/conf/backup/config.xml.*, /tmp/config.cache (removed), /var/log/context.log.
 # Side effects: no network or service changes.
@@ -48,13 +52,24 @@ done
 PFCTX_VERSION=$(pfctx_read_version "$(dirname -- "$0")/..")
 
 # Log why config.xml is left as it is and finish successfully.
-# Args: $1 - reason. Never returns.
+# Args: $1 - reason, $2 - log level (default WARN). Never returns.
 _ir_skip() {
-    pfctx_log "WARN" "iface-remap" "SKIPPED" 0 "config.xml left unchanged: $1"
+    pfctx_log "${2:-WARN}" "iface-remap" "SKIPPED" 0 "config.xml left unchanged: $1"
     exit 0
 }
 
 [ -f "$xml_file" ] || exit 0
+# PF_CONTEXT: read context.sh once; the same text serves the check of removed NICs below. Only a
+# missing context disk (no device, or an empty drive) keeps the repair by MAC as before; NO (a deliberate setting: INFO), an
+# invalid value or a disk that cannot be read (WARN) leave config.xml as it is.
+if ! pfctx_ctx_policy iso "$_ir_ctx_dev"; then
+    case "$PFCTX_CTX_POLICY" in
+        absent) ;;
+        disabled) _ir_skip "PF_CONTEXT=NO" INFO ;;
+        invalid) _ir_skip "PF_CONTEXT has an invalid value" ;;
+        *) _ir_skip "cannot read context.sh on $_ir_ctx_dev, so PF_CONTEXT is unknown" ;;
+    esac
+fi
 command -v xml >/dev/null 2>&1 || _ir_skip "xmlstarlet is not available"
 _ir_hash=$(pfctx_file_hash "$xml_file") || _ir_skip "cannot read $xml_file"
 pfctx_validate_xml "$xml_file" || _ir_skip "$xml_file is not a valid pfSense configuration"
@@ -83,14 +98,14 @@ _ir_bridge_members=$(xml sel -t -m '/pfsense/bridges/bridged/members' -v . -n "$
     | tr -d ' \t' | tr ',' '\n') || true
 
 # Succeed when the context disk proves that MAC $1 is no longer assigned to this VM: it is
-# readable, describes at least one present NIC and does not mention $1. Read once, never
-# executed. Args: $1 - lowercased MAC. Returns: 0 if proven absent, 1 otherwise.
+# readable, describes at least one present NIC and does not mention $1. Uses the text read for
+# PF_CONTEXT above, never executed. Args: $1 - lowercased MAC. Returns: 0 if proven absent, 1 otherwise.
 _ir_ctx_loaded=0
 _ir_ctx_macs=""
 _ir_gone_from_context() {
     if [ "$_ir_ctx_loaded" -eq 0 ]; then
         _ir_ctx_loaded=1
-        _ir_found=$(tar -xOf "$_ir_ctx_dev" context.sh 2>/dev/null | tr '[:upper:]' '[:lower:]' \
+        _ir_found=$(printf '%s\n' "$PFCTX_CTX_TEXT" | tr '[:upper:]' '[:lower:]' \
             | grep -Eo '([0-9a-f]{2}:){5}[0-9a-f]{2}') || _ir_found=""
         for _ir_m in $_ir_found; do
             if printf '%s' "$_ir_nics" | grep -q "^${_ir_m} "; then

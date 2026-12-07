@@ -14,7 +14,9 @@
 #     with secret redaction (pfctx_log_sanitize, pfctx_log), NTP-skew-immune OS
 #     boot identifier (pfctx_boot_id), and pkg(8) transaction busy guard
 #     (pfctx_pkg_is_busy) used by rc.d/pfcontext.sh, ContextOnly, ResizeZfs,
-#     queue-runner.sh, and pfctl_off.
+#     queue-runner.sh, and pfctl_off;
+#   - the execution policy PF_CONTEXT from an isolated run of context.sh (pfctx_ctx_policy),
+#     shared by ContextOnly, iface-remap.sh, pfctl_off and queue-runner.sh.
 # Inputs:
 #   TMPDIR - directory for short-lived FIFO/ready/fail handshake directories.
 #   LOG / PFCTX_LOG, PFCTX_LOG_DEBUG, PFCTX_EVENT_TYPE, PFCTX_RUN_ID,
@@ -26,7 +28,8 @@
 # Dependencies:
 #   sh, mkdir, mkfifo, mktemp, rm, chmod, cat, kill, wait, ps, id, mv, awk, sort,
 #   lockf (FreeBSD) or flock (Linux) or php (fallback), md5 or md5sum,
-#   xml (xmlstarlet), stat, ifconfig, sed, head, tr, date, dirname, grep, pfctl, sysctl.
+#   xml (xmlstarlet), stat, ifconfig, sed, head, tr, date, dirname, grep, pfctl, sysctl,
+#   tar (bsdtar, reads context.sh from the context ISO).
 # Modified system files:
 #   Creates missing lock files without truncation; never removes lock files.
 #   Creates/removes temporary handshake dirs under ${TMPDIR:-/tmp}/pfctx_lock.*.
@@ -424,6 +427,143 @@ pfctx_ifaces_fingerprint() {
         _pfi_mac=$(ifconfig "$_pfi_if" 2>/dev/null | awk '/ether/{print $2; exit}')
         printf '%s=%s\n' "$_pfi_if" "${_pfi_mac:-}"
     done | sort | tr '\n' ';'
+}
+
+# The isolated run of context.sh for pfctx_ctx_policy. It is the program of `sh -c`: the text of
+# context.sh comes on stdin and is read before anything of it runs; context.sh itself then runs in a
+# subshell, inside a function (so "return" ends it, as in a sourced file) with stdin from
+# /dev/null and fd 3 closed (a command it leaves in the background cannot hold the result open). Its stdout and stderr are discarded by the caller; only fd 3 carries the result:
+#   pfctx-policy:start            the shell started and read the text;
+#   pfctx-policy:end:<result>     context.sh ran to its last line; result enabled, disabled, invalid.
+# The marker _pfctx_end is set by a line appended after the text, so a syntax error, exit, return,
+# exec, set -n or an open quote or here-document at the end leave it unset. The caller also needs
+# exit status 0 of the whole run (an EXIT trap or a signal after the answer refuses it).
+# Limit of the guarantee: context.sh runs in the same shell as the check, so a file that sets
+# _pfctx_end itself, writes a forged answer to fd 3 before it is closed for it, or redefines the
+# check on purpose is not caught; it is the root-run code of the same ISO that ContextOnly sources. The subshell is parsed as
+# a whole before context.sh runs (its aliases cannot change it); its own functions are dropped
+# before printf is used; case, unset, exit and ":" are keywords or special builtins that a function
+# cannot replace (sh(1)); no external command, PATH, IFS or globbing is used after the run.
+# Classification of one PF_CONTEXT value in _pfctx_v, replaced by enabled (empty or YES),
+# disabled (NO) or invalid (anything else, also Enable and Disable); blanks around it are ignored,
+# case does not matter. Shared by the
+# isolated run and pfctx_ctx_value_policy; only keywords and parameter expansion, no commands.
+# shellcheck disable=SC2016 # Expanded where it is evaluated, not here.
+_PFCTX_CTX_CLASSIFY='    while :; do
+        case $_pfctx_v in
+            [[:space:]]*) _pfctx_v=${_pfctx_v#?} ;;
+            *[[:space:]]) _pfctx_v=${_pfctx_v%?} ;;
+            *) break ;;
+        esac
+    done
+    case $_pfctx_v in
+        ""|[Yy][Ee][Ss]) _pfctx_v=enabled ;;
+        [Nn][Oo]) _pfctx_v=disabled ;;
+        *) _pfctx_v=invalid ;;
+    esac'
+
+# Classify a PF_CONTEXT value held by this shell (ContextOnly after sourcing context.sh).
+# Args: $1 - the value. Output: _pfctx_cvp = enabled, disabled or invalid. Returns: 0 if enabled.
+pfctx_ctx_value_policy() {
+    _pfctx_v="$1"
+    eval "$_PFCTX_CTX_CLASSIFY"
+    _pfctx_cvp="$_pfctx_v"
+    unset _pfctx_v
+    [ "$_pfctx_cvp" = "enabled" ]
+}
+
+# shellcheck disable=SC2016 # Expanded by the isolated shell, not here.
+_PFCTX_CTX_RUNNER='_pfctx_t=$(cat) || exit 1
+printf "%s\n" "pfctx-policy:start" >&3 || exit 1
+(
+    _pfctx_run() {
+        eval "$_pfctx_t
+_pfctx_end=1"
+    }
+    _pfctx_run 3>&-
+    \unset -f printf
+    case ${_pfctx_end-} in 1) ;; *) \exit 1 ;; esac
+    _pfctx_v=${PF_CONTEXT-}
+'"$_PFCTX_CTX_CLASSIFY"'
+    \printf "%s\n" "pfctx-policy:end:$_pfctx_v" >&3
+) </dev/null'
+
+# Read the execution policy PF_CONTEXT of the context, so every entry point (ContextOnly,
+# iface-remap.sh, pfctl_off, queue-runner.sh) decides the same way on the same disk. PF_CONTEXT is
+# the value the shell gets when it runs context.sh: env -i starts /bin/sh with an empty environment
+# (only PATH), the text goes in through a pipe (never a file or an argument), only the result comes
+# back (see _PFCTX_CTX_RUNNER). Blanks around the value are ignored, case does not matter: empty or
+# YES is enabled, NO is disabled, any other value (Enable and Disable too) is invalid. Enabled and disabled count only
+# with the full answer and exit status 0. A run that does not reach the end of the file, fails at the
+# end or is stopped after PFCTX_CTX_TIMEOUT seconds (a positive whole number, otherwise 10) is
+# invalid; a shell or timeout(1) that does not start is unreadable. Reading context.sh (tar, cat)
+# has the same limit, separately (so at most twice the limit plus 2 x 2 s for SIGKILL); a read that
+# fails or runs out of time is unreadable, or absent for a disk without the CONTEXT label (see
+# below). A read blocked inside the kernel (a CD drive that does not answer) cannot be stopped by a
+# signal until the driver gives up: timeout(1) then waits as long as the driver does. FreeBSD timeout(1) is the reaper of the run: it waits for
+# commands context.sh leaves in the background and stops them at the limit (-k 2: SIGKILL 2 s later). context.sh runs every time
+# the policy is read, so it must not depend on the environment and should only assign variables.
+# Args: $1 - "file" (a context.sh path: the mounted CD-ROM) or "iso" (the context device or image,
+#   read with tar(1), never mounted); $2 - the path.
+# Outputs: PFCTX_CTX_POLICY = enabled, disabled, invalid, absent ("iso" only: no context disk) or
+#   unreadable (no context.sh could be read or run); PFCTX_CTX_TEXT = the text of context.sh, empty
+#   if none was read. It may hold secrets: never log or export it, unset it when done.
+#   Returns: 0 if enabled, 1 otherwise. Side effects: whatever context.sh does when it runs.
+# Inputs: PFCTX_CONTEXT_LABEL (default /dev/iso9660/CONTEXT), only in "iso" mode; PFCTX_CTX_TIMEOUT.
+# FreeBSD specifics: bsdtar reads context.sh straight from the ISO 9660 device (-x -O -f). An empty
+#   drive still has its device node, so a failed read alone does not prove a context disk: GEOM
+#   LABEL (glabel(8)) creates /dev/iso9660/<volume id> for a CD9660 volume it can read, the same
+#   node the devd rule of pfcontext waits for. Only with that node a failed read is "unreadable";
+#   without it there is no context disk ("absent"), which also covers a damaged disk whose label
+#   cannot be read. A readable context.sh needs no label, since kern.geom.label.iso9660.enable=0
+#   switches the labels off. env -i and sh -c are POSIX (env(1), sh(1)).
+pfctx_ctx_policy() {
+    PFCTX_CTX_POLICY="unreadable"
+    # unset first: an export flag inherited from the caller's environment would pass the text on.
+    unset PFCTX_CTX_TEXT _pcp_out
+    PFCTX_CTX_TEXT=""
+    # Only a positive whole number: 0 means no limit to timeout(1).
+    _pcp_to="${PFCTX_CTX_TIMEOUT:-}"
+    case "$_pcp_to" in
+        ''|*[!0-9]*) _pcp_to=10 ;;
+        *) [ "$_pcp_to" -gt 0 ] 2>/dev/null || _pcp_to=10 ;;
+    esac
+    # Reading is limited as well (a disk that does not answer); no service descriptors either.
+    if [ "$1" = "iso" ]; then
+        if [ ! -e "$2" ]; then
+            PFCTX_CTX_POLICY="absent"
+            return 1
+        fi
+        if ! PFCTX_CTX_TEXT=$(timeout -k 2 "$_pcp_to" tar -xOf "$2" context.sh \
+            2>/dev/null 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-); then
+            PFCTX_CTX_TEXT=""
+            [ -e "${PFCTX_CONTEXT_LABEL:-/dev/iso9660/CONTEXT}" ] || PFCTX_CTX_POLICY="absent"
+            return 1
+        fi
+    else
+        [ -f "$2" ] && [ ! -L "$2" ] || return 1
+        PFCTX_CTX_TEXT=$(timeout -k 2 "$_pcp_to" cat -- "$2" 2>/dev/null 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-) \
+            || { PFCTX_CTX_TEXT=""; return 1; }
+    fi
+    # printf is a builtin: the text never becomes an argument of a process. The run gets none of
+    # the service descriptors (4-9: run lock, config lock; as for mount), and timeout(1) stops it.
+    _pcp_out=$(printf '%s\n' "$PFCTX_CTX_TEXT" \
+        | timeout -k 2 "$_pcp_to" \
+            env -i PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin \
+            /bin/sh -c "$_PFCTX_CTX_RUNNER" pfctx-policy 3>&1 >/dev/null 2>&1 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-
+        printf 'pfctx-policy:rc:%s\n' "$?")
+    case "$_pcp_out" in
+        "pfctx-policy:start
+pfctx-policy:end:enabled
+pfctx-policy:rc:0") PFCTX_CTX_POLICY="enabled" ;;
+        "pfctx-policy:start
+pfctx-policy:end:disabled
+pfctx-policy:rc:0") PFCTX_CTX_POLICY="disabled" ;;
+        "pfctx-policy:start"*) PFCTX_CTX_POLICY="invalid" ;;
+        *) PFCTX_CTX_POLICY="unreadable" ;;
+    esac
+    unset _pcp_out
+    [ "$PFCTX_CTX_POLICY" = "enabled" ]
 }
 
 # Return current UNIX epoch seconds, honoring numeric PFCTX_NOW_EPOCH override for deterministic tests.

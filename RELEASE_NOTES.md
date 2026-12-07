@@ -1,7 +1,9 @@
-# pfcontext 0.5.08
+# pfcontext 0.5.09
 
 ## Behaviour changes since 0.4.29
-- **0.5.07 does not work on pfSense CE 2.9.2 (fixed in 0.5.08).** Reading the interface roles from `config.xml` failed, so the run ended with an error, wrote nothing to `config.xml` and queued a retry. Upgrade to 0.5.08.
+- **`PF_CONTEXT=NO` switches contextualization off (0.5.09).** `YES`, empty or unset: as before. `NO`: nothing from the context is applied (`config.xml`, network, password, SSH, `pf`) and the current state stays; disk expansion, the one-time certificate and SSH host key replacement and the DHCP cleanup still run. Any other value (also `1`, `0`) is an error and nothing is applied. Details: [pfSense/CONTEXT.md](pfSense/CONTEXT.md).
+- **`context.sh` is run before it is sourced, also without `PF_CONTEXT` (0.5.09).** It should only assign variables. A `context.sh` that does not run to its end (syntax error, `exit`, `return`), ends with an error status or exceeds the time limit is refused: nothing is applied. Reading it from the disc and running it have separate limits, 10 seconds each by default (up to 2 more before `SIGKILL`); uninterruptible kernel I/O cannot be stopped (ROADMAP).
+- **0.5.07 does not work on pfSense CE 2.9.2 (fixed in 0.5.08).** Reading the interface roles from `config.xml` failed, so the run ended with an error, wrote nothing to `config.xml` and queued a retry. Upgrade to 0.5.09.
 - **Upgrade with `env PKG_UPGRADE=true pkg add -f`.** Without the variable the package treats the command as a new installation: the next boot replaces the SSH host keys and a `GUI default` web GUI certificate; a VM without `dhcp.cleanup.done` can also get the first-installation DHCP cleanup.
 - **Fewer processes and `config.xml` reads (0.5.07).** `xml` calls are batched and one-line log messages without control characters and redaction triggers are written without `tr`/`sed`. The network behaviour is intended to be the same. A `context.sh` that assigns or unsets the internal list of protected variables now stops the run with exit code 2.
 - **An `optN` role in a bridge is not removed at boot (0.5.06).** If the NIC of an `optN` role is gone but the role is listed in `bridges/bridged/members`, the early script changes nothing (like for a VLAN, QinQ, LAGG or PPP entry), so the bridge keeps no dangling member. Netgraph (`ng`), `ppp`, `pppoe`, `l2tp`, `pptp`, `vxlan`, `epair`, `stf` and `wlan` interfaces are never taken for physical NICs.
@@ -31,6 +33,8 @@
 - After a NIC is removed or renamed by the OS, the boot no longer stops at the interface assignment prompt in the verified cases (0.4.35–0.4.36).
 
 ## Verification
+- Automated tests on 0.5.09: 571 passed, 0 failed, 0 skipped.
+- pfSense CE 2.9.2 with builds of the 0.5.09 code (one clone from a 0.5.08 template): with `PF_CONTEXT=NO` a changed context, a manual run and a reboot changed nothing (`config.xml`, host name, SSH host keys, default route, `pf`), the disk expansion step ran (the pool was already at full size); after the change to `YES` the new host name was applied without a reboot. The installed code classified 11 values as expected. Not checked on pfSense: `NO` on a first boot from a template, disk growth under `NO`, an empty drive or a damaged context disc.
 - Automated tests on 0.5.08: 552 passed, 0 failed, 0 skipped.
 - pfSense CE 2.9.2 with 0.5.08 (one clone, upgraded from 0.5.04): repeated runs changed nothing; a DNS server and the LAN description changed by hand in `config.xml` were restored from the context (the latter with an interface restart); after a reboot there were no errors, the configuration and the SSH host keys stayed.
 - pfSense CE 2.9.2 with 0.5.08, template and one clone: after `pfcontext-golden-image --all --clean-backups` the first start wrote the interfaces, gateway and DNS from the context and applied the password and SSH key, without errors or warnings; the web GUI certificate and SSH host keys were replaced (`sshd` served the new keys), `--verify-clone` passed; a repeated run and a second boot changed nothing. The clone got the same LAN address and WAN MAC as the template VM. Not checked: an address or gateway change, a NIC added.
@@ -47,6 +51,9 @@
 - Covered by automated tests only: `TYPE` validation, shared-MAC virtual interfaces, duplicated roles.
 
 ## Known limitations
+- A normal run that refuses the `PF_CONTEXT` value leaves a failed event in `/var/run/pfcontext.events/`. It can stay until a later run applies the context or until a reboot; `pfcontext-golden-image --verify-clone` reports it meanwhile.
+- The boot state can say `DEFERRED` although the boot run was done: seen once on CE 2.9.2, when the queue service started a run in the same second as the boot service; that run then processed the boot event.
+- Removing an OPT NIC from a running VM removes its `optN` assignment without the description and bridge guards of the boot script, and a custom OPT description can be reset to `OPTn` when the context addresses that NIC (read from the code, not reproduced).
 - `pkg add -f` over an installed package without `PKG_UPGRADE=true` is treated as a new installation: the next boot replaces the SSH host keys and a `GUI default` web GUI certificate; a VM without `dhcp.cleanup.done` can also get the first-installation DHCP cleanup. This also applies to a rollback to an older package.
 - A different `PASSWORD` from the context can be written by the boot service even when a network step was refused (for example by `ignored_<role>_if_conflict` or `role_nic_conflict`); the password is never rolled back.
 - A wrong `WAN_IF`/`LAN_IF` is ignored and the role follows `TYPE` or `config.xml`; on an image the roles keep their `<if>`, so a NIC still gets its address from `ETHx_IP`.
@@ -59,4 +66,4 @@
 - It is not tested whether `/etc/rc.custom_boot_early` survives a pfSense upgrade.
 
 ## Files
-In [`packages/`](packages/): `pfcontext-0.5.08-freebsd16.pkg` (CE 2.9.x), `SHA256SUMS`. Full history: `pfSense/CHANGELOG.md`.
+In [`packages/`](packages/): `pfcontext-0.5.09-freebsd16.pkg` (CE 2.9.x), `SHA256SUMS`. Full history: `pfSense/CHANGELOG.md`.

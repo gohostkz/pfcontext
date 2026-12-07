@@ -16,7 +16,9 @@
 #   PFCTX_MODULES_DIR, PFCTX_LOG, PFCTX_NOW_EPOCH, PFCTX_VERSION,
 #   PFCTX_PKG_BUSY_FILE, PFCTX_DEVD_RELOAD_FILE (default /var/run/pfcontext.devd.reload),
 #   PFCTX_DHCP_PENDING, PFCTX_DHCP_DONE, PFCTX_CERT_STATE, PFCTX_CERT_HOLD, PFCTX_BOOTING_FILE,
-#   PFCTX_SSHKEY_STATE, PFCTX_SSH_DIR, PFCTX_BOOT_EPOCH.
+#   PFCTX_SSHKEY_STATE, PFCTX_SSH_DIR, PFCTX_BOOT_EPOCH,
+#   PFCTX_CONTEXT_DEV (default /dev/cd0) and PFCTX_CONTEXT_LABEL (default /dev/iso9660/CONTEXT),
+#   read only for a leftover apply intent, see below.
 # Outputs / Exit codes:
 #   0   - queues empty / only permanent failures or future retries / locks busy /
 #         or handlers completed (including rc=75 on concurrent race)
@@ -25,8 +27,9 @@
 #   >0  - ResizeZfs/ContextOnly failed or critical lock/security error
 # Dependencies:
 #   etc/context.d/modules/lock.sh (pfctx_flock_acquire, pfctx_flock_release,
-#   pfctx_queue_scan_actionable, pfctx_now_epoch, pfctx_read_version),
-#   ResizeZfs, ContextOnly.
+#   pfctx_queue_scan_actionable, pfctx_now_epoch, pfctx_read_version, pfctx_ctx_policy),
+#   ResizeZfs, ContextOnly, tar, timeout, env, /bin/sh (PF_CONTEXT of the context ISO, at most once
+#   per tick, see _qr_apply_pending_reason).
 # Modified system files:
 #   $LOG (only when actionable queue work triggers execution or on error).
 # Side effects:
@@ -427,8 +430,15 @@ fi
 
 # An apply intent left by SIGKILL can be the only recovery evidence. Do not
 # bypass an existing retry/backoff or a permanent failure on every cron tick.
-# Args: none. Output: apply_pending if a wakeup is needed; return 0/1.
+# With PF_CONTEXT=NO on the context disk ContextOnly keeps the intent and applies
+# nothing, so a wakeup every minute would only repeat its log lines; the next enabled
+# run (new CD-ROM, manual run) takes the intent over.
+# PF_CONTEXT is read (context.sh is run) at most once per tick: the result is kept in _qr_ctx_pol,
+# so the function must run in this shell, not in a command substitution.
+# Args: none. Output: _qr_apr = apply_pending if a wakeup is needed, else empty; return 0/1.
+_qr_ctx_pol=""
 _qr_apply_pending_reason() {
+    _qr_apr=""
     [ -f "$PFCTX_APPLY_PENDING_FILE" ] && [ ! -L "$PFCTX_APPLY_PENDING_FILE" ] || return 1
     _qap_run=$(pfctx_event_read_field "$PFCTX_APPLY_PENDING_FILE" run_id)
     for _qap_f in "$PFCTX_EVENT_DIR"/retry.* "$PFCTX_EVENT_DIR"/failed.*; do
@@ -439,12 +449,18 @@ _qr_apply_pending_reason() {
             return 1
         fi
     done
-    printf 'apply_pending'
+    if [ -z "$_qr_ctx_pol" ]; then
+        pfctx_ctx_policy iso "${PFCTX_CONTEXT_DEV:-/dev/cd0}" || true
+        unset PFCTX_CTX_TEXT
+        _qr_ctx_pol="$PFCTX_CTX_POLICY"
+    fi
+    [ "$_qr_ctx_pol" != "disabled" ] || return 1
+    _qr_apr="apply_pending"
 }
 
 # Fast path: do not create a queue directory unless an apply intent needs recovery.
 if [ ! -e "$PFCTX_EVENT_DIR" ]; then
-    if _qr_apply_pending_reason >/dev/null; then
+    if _qr_apply_pending_reason; then
         pfctx_event_dir_prepare "$PFCTX_EVENT_DIR" || exit 1
     else
         exit "$_qr_devd_rc"
@@ -458,7 +474,7 @@ fi
 _qr_now=$(pfctx_now_epoch)
 _qr_rz_reason=$(pfctx_queue_scan_actionable "$PFCTX_EVENT_DIR" "$_qr_now" "" "resize." || true)
 _qr_ctx_reason=$(pfctx_queue_scan_actionable "$PFCTX_EVENT_DIR" "$_qr_now" || true)
-[ -n "$_qr_ctx_reason" ] || _qr_ctx_reason=$(_qr_apply_pending_reason || true)
+[ -n "$_qr_ctx_reason" ] || { _qr_apply_pending_reason || true; _qr_ctx_reason="$_qr_apr"; }
 if pfctx_apply_pending_delayed "$PFCTX_APPLY_PENDING_FILE" "$PFCTX_EVENT_DIR" "$_qr_now"; then
     _qr_ctx_reason=""
 fi
@@ -538,7 +554,7 @@ fi
 # Step 2: Re-scan and process ContextOnly queue after ResizeZfs.
 _qr_now=$(pfctx_now_epoch)
 _qr_ctx_reason=$(pfctx_queue_scan_actionable "$PFCTX_EVENT_DIR" "$_qr_now" || true)
-[ -n "$_qr_ctx_reason" ] || _qr_ctx_reason=$(_qr_apply_pending_reason || true)
+[ -n "$_qr_ctx_reason" ] || { _qr_apply_pending_reason || true; _qr_ctx_reason="$_qr_apr"; }
 if pfctx_apply_pending_delayed "$PFCTX_APPLY_PENDING_FILE" "$PFCTX_EVENT_DIR" "$_qr_now"; then
     _qr_ctx_reason=""
 fi
@@ -571,7 +587,7 @@ if pfctx_pkg_is_busy "$PFCTX_PKG_BUSY_FILE"; then
 fi
 _qr_now=$(pfctx_now_epoch)
 _qr_reason2=$(pfctx_queue_scan_actionable "$PFCTX_EVENT_DIR" "$_qr_now" || true)
-[ -n "$_qr_reason2" ] || _qr_reason2=$(_qr_apply_pending_reason || true)
+[ -n "$_qr_reason2" ] || { _qr_apply_pending_reason || true; _qr_reason2="$_qr_apr"; }
 if [ -z "$_qr_reason2" ]; then
     pfctx_flock_release 9 _qr_rl
     trap - EXIT INT TERM

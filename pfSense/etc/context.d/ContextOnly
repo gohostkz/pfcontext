@@ -11,7 +11,9 @@
 #   after reload, and re-runs up to PFCTX_MAX_RERUNS times (default 5) for
 #   deferred/inflight events.
 # Inputs:
-#   CD-ROM context (/mnt/context/context.sh), /cf/conf/config.xml,
+#   CD-ROM context (/mnt/context/context.sh; its PF_CONTEXT is read by a separate run before it
+#   is sourced: NO ignores the context, any value other than YES or empty refuses the run),
+#   /cf/conf/config.xml,
 #   /etc/context.d/net.pid (interface attach/detach trigger written by devd),
 #   env overrides PFCTX_RUN_LOCK, PFCTX_EVENT_DIR, PFCTX_EVENT_TYPE,
 #   PFCTX_MAX_RERUNS, PFCTX_MAX_RETRIES, PFCTX_RETRY_BASE_DELAY,
@@ -23,8 +25,8 @@
 #   PFCTX_PFSENSE_INC_DIR, PFCTX_DNS_RELOAD_CMD, PFCTX_DNS_PHP_BIN,
 #   PFCTX_DNS_PENDING_FILE, PFCTX_REQUIRE_DNS_RELOAD, PFCTX_SSHD_PID, PFCTX_LOG, PFCTX_LOG_DEBUG.
 # Outputs / Exit codes:
-#   0  - contextualization finished cleanly
-#   1  - snapshot/validation/lock/CD-ROM/missing context.sh/XML/sync/reload/recovery error
+#   0  - contextualization finished cleanly, or PF_CONTEXT=NO (nothing applied)
+#   1  - snapshot/validation/lock/CD-ROM/missing context.sh/invalid PF_CONTEXT/XML/sync/reload/recovery error
 #   75 - EX_TEMPFAIL: another ContextOnly holds the run lock, a package transaction runs, or
 #        pfSense is booting (event runs); the event was queued (unless PFCTX_NO_ENQUEUE_ON_BUSY=1)
 # Dependencies:
@@ -335,7 +337,7 @@ _ctx_exec_rerun() {
     export PFCTX_RERUN_COUNT PFCTX_EVENT_TYPE PFCTX_LOCK_INHERITED _pfctx_rl_dir _pfctx_rl_pid PFCTX_RUN_ID PFCTX_CLAIMED_EVENTS PFCTX_CLAIM_GEN
     for _cer_v in WAN_GATEWAY WAN_IF LAN_IF PASSWORD PASSWORD_ROOT _pfctx_pw _pfctx_pw_root _ctx_target_pw \
                    BLOCK_PRIVATE_NETWORKS BLOCK_BOGON_NETWORKS \
-                   RC_RELOAD_ALL RC_RELOAD_IFACE RC_RELOAD_DNS SSH_PUBLIC_KEY SSH_ENABLE PFCTL SET_HOSTNAME \
+                   RC_RELOAD_ALL RC_RELOAD_IFACE RC_RELOAD_DNS SSH_PUBLIC_KEY SSH_ENABLE PFCTL PF_CONTEXT SET_HOSTNAME \
                    PASSWORD_SYNC_FAILED XML_SYNC_FAILED CONTEXT_ERROR XML_COMMIT_STATE \
                    XML_BASELINE_FILE XML_BASELINE_HASH XML_BASELINE_TRACKED \
                    PFCTX_DNS_LIST PFCTX_DNS_COUNT PFCTX_DNS_INVALID_TOKEN \
@@ -805,6 +807,16 @@ if [ "${_ctx_early:-0}" -eq 1 ] && [ "$_ctx_did_mount" -ne 1 ]; then
     exit 0
 fi
 
+# PF_CONTEXT comes from a run of context.sh in a separate shell with an empty environment (lock.sh,
+# pfctx_ctx_policy): with NO, an invalid value or a run that did not finish the file is not
+# sourced here. After sourcing the value the shell holds is checked again. The decision is taken before the control variables are saved, so the restore
+# after sourcing keeps it (PFCTX_CTX_POLICY is protected), and acted on after the unmount below.
+PFCTX_CTX_POLICY="unreadable"
+if [ -f "$CONTEXT_FILE" ] && [ ! -L "$CONTEXT_FILE" ]; then
+    pfctx_ctx_policy file "$CONTEXT_FILE" || true
+    unset PFCTX_CTX_TEXT
+fi
+
 # Mount the CD-ROM if it is not mounted yet
 # OpenNebula trusted-ISO contract: context.sh is sourced as root; control vars are saved/restored around sourcing.
 # --- BEGIN SAVE CONTROL VARS ---
@@ -830,7 +842,7 @@ readonly _pfctx_ctl_vars="
   PFCTX_NO_ENQUEUE_ON_BUSY PFCTX_ERROR_CLASS PFCTX_ERROR_REASON PFCTX_VERSION PFCTX_LOCK_INHERITED
   PFCTX_MODULES_DIR PFCTX_CLAIMED_EVENTS PFCTX_CLAIM_GEN PFCTX_NET_SNAPSHOT_DIR PFCTX_NET_JOURNAL
   PFCTX_RECOVERY_STATE PFCTX_FS PFCTX_RS _ctx_network_committed _ctx_primary_sync _ctx_keep_snapshot _ctx_direct_apply_retry
-  _pfctx_rl_dir _pfctx_rl_pid _ctx_did_mount _ctx_early _ctx_pid_fp_start _ctx_if_fp_start
+  PFCTX_CTX_POLICY _pfctx_rl_dir _pfctx_rl_pid _ctx_did_mount _ctx_early _ctx_pid_fp_start _ctx_if_fp_start
   _PFCTX_PARENT_EXIT_TRAP _PFCTX_PARENT_INT_TRAP _PFCTX_PARENT_TERM_TRAP
 "
 _pfctx_ifs_set=${IFS+set}; _pfctx_ifs_val=${IFS-}
@@ -842,11 +854,15 @@ if [ "$_pfctx_ifs_set" = set ]; then IFS=$_pfctx_ifs_val; else unset IFS; fi
 unset _pfctx_ifs_set _pfctx_ifs_val
 # --- END SAVE CONTROL VARS ---
 if [ -f "$CONTEXT_FILE" ] && [ ! -L "$CONTEXT_FILE" ]; then
-    pfctx_log "INFO" "ContextOnly" "OK" 0 "Found $CONTEXT_FILE — sourcing"
-     set -a
-    # shellcheck source=/dev/null
-    . "$CONTEXT_FILE"
-    set +a
+    if [ "$PFCTX_CTX_POLICY" = "enabled" ]; then
+        pfctx_log "INFO" "ContextOnly" "OK" 0 "Found $CONTEXT_FILE — sourcing"
+        # Only context.sh may set it: the value checked after the restore below is its own.
+        unset PF_CONTEXT
+        set -a
+        # shellcheck source=/dev/null
+        . "$CONTEXT_FILE"
+        set +a
+    fi
     # --- BEGIN RESTORE CONTROL VARS ---
     # Same readonly list as the save loop. IFS is whatever context.sh left: the loop uses the default and
     # then puts that value back, so the rest of the run sees the same IFS as before this change.
@@ -860,9 +876,18 @@ if [ -f "$CONTEXT_FILE" ] && [ ! -L "$CONTEXT_FILE" ]; then
     export XML_BASELINE_FILE XML_BASELINE_HASH XML_BASELINE_TRACKED
     # --- END RESTORE CONTROL VARS ---
     # D-11: Move credentials out of exported environment immediately so no child process inherits PASSWORD/PASSWORD_ROOT.
+    # Nothing between the source above and this point starts an external command (builtins only).
     _pfctx_pw="${PASSWORD:-}"
     _pfctx_pw_root="${PASSWORD_ROOT:-}"
     unset PASSWORD PASSWORD_ROOT
+    # The value this shell got by sourcing must agree with the isolated run (it differs when
+    # context.sh depends on the environment): otherwise the run stops like NO or invalid.
+    # Logged only now: pfctx_log runs date(1), which must not inherit the passwords.
+    if [ "$PFCTX_CTX_POLICY" = "enabled" ] && ! pfctx_ctx_value_policy "${PF_CONTEXT:-}"; then
+        pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "PF_CONTEXT after sourcing differs from the separate run of $CONTEXT_FILE; it depends on the environment"
+        # shellcheck disable=SC2154 # pfctx_ctx_value_policy (lock.sh, sourced at run time) sets it.
+        PFCTX_CTX_POLICY="$_pfctx_cvp"
+    fi
     # Resolve a per-interface context variable by index and suffix, preferring ETHx_ over ETHERNETx_.
     # Args: $1 - interface index (0, 1, ...), $2 - variable suffix (MAC, IP, MASK, GATEWAY, TYPE).
     # Output: variable value on stdout (empty if unset). Returns: 0.
@@ -934,6 +959,36 @@ elif [ -n "$_ctx_mnt_line" ]; then
 else
     pfctx_log "INFO" "ContextOnly" "UNCHANGED" 0 "$CONTEXT_MOUNT already unmounted"
 fi
+
+# PF_CONTEXT=NO: nothing of the context is applied, in early mode too. Pending markers
+# (apply/DNS intent, net.pid, pf marker) stay for a later enabled run, no first-boot marker
+# is written and no retry is queued; claimed events are consumed, so the queue service has
+# nothing to start again. Disk growth and the one-time jobs of queue-runner.sh run elsewhere.
+# An invalid value refuses the run once (PERMANENT, no retry); an unreadable file is retried.
+case "$PFCTX_CTX_POLICY" in
+    enabled) ;;
+    disabled)
+        rm -f "$backup_xml_file" 2>/dev/null || true
+        pfctx_log "INFO" "ContextOnly" "SKIPPED" 0 "PF_CONTEXT=NO: the context is ignored; config.xml, network, password, SSH and pf are left as they are"
+        if [ "${_ctx_early:-0}" -eq 0 ]; then
+            _ctx_ack_claimed_events
+            _ctx_release_and_check_late
+        fi
+        exit 0
+        ;;
+    *)
+        rm -f "$backup_xml_file" 2>/dev/null || true
+        if [ "$PFCTX_CTX_POLICY" = "invalid" ]; then
+            pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "PF_CONTEXT has an invalid value (allowed: YES, NO) or $CONTEXT_FILE did not run to its end; nothing from the context is applied"
+            pfctx_set_error_class "PERMANENT" "invalid_pf_context"
+        else
+            pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Cannot read or run $CONTEXT_FILE; nothing from the context is applied"
+            pfctx_set_error_class "TRANSIENT" "context_unreadable"
+        fi
+        [ "${_ctx_early:-0}" -eq 1 ] || _ctx_handle_failure "$PFCTX_ERROR_CLASS" "$PFCTX_ERROR_REASON"
+        exit 1
+        ;;
+esac
 
 _ctx_ssh_ready_hash=""
 _ctx_ssh_input_hash=""
