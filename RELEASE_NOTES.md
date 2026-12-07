@@ -1,6 +1,7 @@
-# pfcontext 0.5.06
+# pfcontext 0.5.07
 
 ## Behaviour changes since 0.4.29
+- **Fewer processes and `config.xml` reads (0.5.07).** `xml` calls are batched and one-line log messages without control characters and redaction triggers are written without `tr`/`sed`. The network behaviour is intended to be the same. A `context.sh` that assigns or unsets the internal list of protected variables now stops the run with exit code 2.
 - **An `optN` role in a bridge is not removed at boot (0.5.06).** If the NIC of an `optN` role is gone but the role is listed in `bridges/bridged/members`, the early script changes nothing (like for a VLAN, QinQ, LAGG or PPP entry), so the bridge keeps no dangling member. Netgraph (`ng`), `ppp`, `pppoe`, `l2tp`, `pptp`, `vxlan`, `epair`, `stf` and `wlan` interfaces are never taken for physical NICs.
 - **The context variable `FIRST_BOOT` is removed (0.5.05).** It did nothing but write a log line; a value in `context.sh` is ignored. The first-boot marker `/etc/context.d/firstboot` is unchanged.
 - **`pfcontext-golden-image --all` empties the logs and can delete the configuration backups (0.5.04).** Before the shutdown it empties `context.log`, `/var/log/*.log`, `/var/log/nginx/*.log`, `userlog` and the login records, and deletes rotated copies; the new `--clean-backups` also deletes the `config-*.xml`, `backup.cache` and `config.xml.*` copies of `/cf/conf/backup/` (they keep the old admin hash and addresses; without the option they stay). A symlink instead of a log directory or of the backup directory (or a symlink or hard-linked file inside it), a hard-linked `context.log` and a failed emptying or removal stop the run (symlinks and hard links before the first change) and the VM is not powered off. A repeat with `--keep-admin-password` keeps `admin_password_reset=yes` of an earlier manifest. The manifest, the installation records and `dhcp.cleanup.done` stay; entries written by the shutdown itself stay too.
@@ -28,6 +29,7 @@
 - After a NIC is removed or renamed by the OS, the boot no longer stops at the interface assignment prompt in the verified cases (0.4.35–0.4.36).
 
 ## Verification
+- Automated tests on 0.5.07: 550 passed, 0 failed, 0 skipped. 0.5.07 is not checked on pfSense.
 - Automated tests on 0.5.06: 534 passed, 0 failed, 0 skipped. 0.5.06 is not checked on pfSense; it differs from 0.5.05 by the bridge-member guard of the early script, the list of virtual interfaces, a digit check of interface indices, the removal of the `ce28` build target and ShellCheck fixes.
 - Automated tests on 0.5.05: 533 passed, 0 failed, 0 skipped.
 - Automated tests on 0.5.04: 533 passed, 0 failed, 0 skipped. The role conflicts (0.5.03) are verified only by automated tests.
@@ -51,4 +53,4 @@
 - It is not tested whether `/etc/rc.custom_boot_early` survives a pfSense upgrade.
 
 ## Files
-In [`packages/`](packages/): `pfcontext-0.5.06-freebsd16.pkg` (CE 2.9.x), `SHA256SUMS`. Full history: `pfSense/CHANGELOG.md`.
+In [`packages/`](packages/): `pfcontext-0.5.07-freebsd16.pkg` (CE 2.9.x), `SHA256SUMS`. Full history: `pfSense/CHANGELOG.md`.

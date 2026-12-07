@@ -2,12 +2,14 @@
 # Stage 5.3 (0.4.12): ContextOnly idempotency, zero redundant rebuilds/restarts/writes,
 # ETHx/ETHERNETx deduplication, MAC-based multi-driver matching, runtime<->XML drift
 # detection without net.pid, SIGKILL recovery without net.pid, and third-party/DHCP/VIP
-# preservation (77 cases).
+# preservation (78 cases).
 set -u
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 # shellcheck source=tests/lib_common.sh
 . "$SCRIPT_DIR/lib_common.sh"
+# shellcheck source=tests/lib_netmock.sh
+. "$SCRIPT_DIR/lib_netmock.sh"
 REPO_DIR=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 SRC_DIR="${PFCTX_SRC_DIR:-$REPO_DIR}"
 
@@ -63,7 +65,6 @@ mkdir -p "$MOCK_BIN" "$INC_DIR"
 REAL_MV=$(command -v mv)
 REAL_MKTEMP=$(command -v mktemp)
 REAL_SED=$(command -v sed)
-REAL_UNAME=$(command -v uname)
 
 # ---- pfSense include mocks for ChangePassTool ----
 cat > "$INC_DIR/config.inc" <<'EOF'
@@ -148,6 +149,16 @@ EOF
 
 cat > "$MOCK_BIN/xml" <<EOF
 #!/bin/sh
+if [ "\${1:-}" = "sel" ] && [ -n "\${MOCK_XML_SEL_TRUNC_MATCH:-}" ]; then
+    for _xa in "\$@"; do
+        case "\$_xa" in
+            *"\$MOCK_XML_SEL_TRUNC_MATCH"*)
+                printf '%s' "\${MOCK_XML_SEL_TRUNC_OUT:-}"
+                exit 0
+                ;;
+        esac
+    done
+fi
 if [ "\${1:-}" = "ed" ] && [ -n "\${XML_ED_LOG:-}" ]; then
     echo "xml \$*" >> "\$XML_ED_LOG"
 fi
@@ -199,207 +210,8 @@ esac
 exec "$REAL_MV" "\$@"
 EOF
 
-cat > "$MOCK_BIN/mount" <<'EOF'
-#!/bin/sh
-if [ "$#" -eq 0 ]; then
-    [ -z "${MOCK_MOUNTED_LINE:-}" ] || echo "$MOCK_MOUNTED_LINE"
-    exit 0
-fi
-[ "${MOCK_MOUNT_FAIL:-0}" != "1" ] || exit 1
-exit 0
-EOF
-
-cat > "$MOCK_BIN/umount" <<'EOF'
-#!/bin/sh
-exit 0
-EOF
-
-cat > "$MOCK_BIN/uname" <<EOF
-#!/bin/sh
-if [ "\${1:-}" = "-n" ] && [ -n "\${MOCK_HOSTNAME_FILE:-}" ] && [ -f "\$MOCK_HOSTNAME_FILE" ]; then
-    cat "\$MOCK_HOSTNAME_FILE"
-    exit 0
-fi
-exec "$REAL_UNAME" "\$@"
-EOF
-
-cat > "$MOCK_BIN/hostname" <<'EOF'
-#!/bin/sh
-if [ "$#" -eq 0 ]; then
-    cat "${MOCK_HOSTNAME_FILE:-/etc/hostname}"
-    exit 0
-fi
-if [ -n "${MOCK_HOSTNAME_HOOK:-}" ]; then
-    sh -c "$MOCK_HOSTNAME_HOOK" sh "$1"
-fi
-printf '%s\n' "$1" > "$MOCK_HOSTNAME_FILE"
-echo "$1" >> "${HOSTNAME_LOG:-/dev/null}"
-exit 0
-EOF
-
-cat > "$MOCK_BIN/ifconfig" <<'EOF'
-#!/bin/sh
-_if_dir="${MOCK_NET_DIR:?}/ifaces"
-_if_ord="${MOCK_NET_DIR}/if_order"
-
-if [ "${1:-}" = "-l" ]; then
-    if [ -f "$_if_ord" ]; then
-        _out=""
-        while IFS= read -r _n; do
-            [ -f "$_if_dir/$_n" ] && _out="${_out}${_out:+ }${_n}"
-        done < "$_if_ord"
-        printf '%s\n' "$_out"
-    else
-        ls "$_if_dir" 2>/dev/null | tr '\n' ' ' | sed 's/ $/\n/'
-    fi
-    exit 0
-fi
-
-_dev="${1:-}"
-[ -n "$_dev" ] || exit 1
-_f="$_if_dir/$_dev"
-
-if [ "$#" -eq 1 ]; then
-    [ -f "$_f" ] || { echo "ifconfig: interface $_dev does not exist" >&2; exit 1; }
-    _flags=$(sed -n 's/^FLAGS=//p' "$_f" | head -n 1)
-    _mac=$(sed -n 's/^MAC=//p' "$_f" | head -n 1)
-    _descr=$(sed -n 's/^DESCR=//p' "$_f" | head -n 1)
-    if [ "$_flags" = "DOWN" ]; then
-        printf '%s: flags=8802<BROADCAST,SIMPLEX,MULTICAST> metric 0 mtu 1500\n' "$_dev"
-    else
-        printf '%s: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> metric 0 mtu 1500\n' "$_dev"
-    fi
-    [ -n "$_descr" ] && printf '\tdescription: %s\n' "$_descr"
-    [ -n "$_mac" ] && printf '\tether %s\n' "$_mac"
-    sed -n 's/^HW=//p' "$_f" | while IFS= read -r _hw; do printf '\thwaddr %s\n' "$_hw"; done
-    grep '^IP=' "$_f" | while IFS='=' read -r _k _val; do
-        _ip="${_val%%|*}"
-        _mask="${_val#*|}"
-        printf '\tinet %s netmask %s broadcast 255.255.255.255\n' "$_ip" "$_mask"
-    done
-    exit 0
-fi
-
-shift
-[ -f "$_f" ] || { echo "ifconfig: interface $_dev does not exist" >&2; exit 1; }
-_cmd="$*"
-case "$_cmd" in
-    *" down"*|"down"|*" delete"*|"delete")
-        echo "FORBIDDEN ifconfig $_dev $_cmd" >> "${FORBIDDEN_OPS_LOG:-/dev/null}"
-        echo "ifconfig $_dev $_cmd" >> "${IFACE_LOG:-/dev/null}"
-        exit 1
-        ;;
-esac
-echo "ifconfig $_dev $_cmd" >> "${IFACE_LOG:-/dev/null}"
-
-_cur_mac=$(sed -n 's/^MAC=//p' "$_f" | head -n 1)
-_cur_flags=$(sed -n 's/^FLAGS=//p' "$_f" | head -n 1)
-_cur_descr=$(sed -n 's/^DESCR=//p' "$_f" | head -n 1)
-
-if [ "${1:-}" = "ether" ] && [ "$#" -ge 2 ]; then
-    _tmp="${_f}.tmp.$$"
-    {
-        printf 'MAC=%s\n' "$2"
-        printf 'FLAGS=%s\n' "${_cur_flags:-UP}"
-        printf 'DESCR=%s\n' "$_cur_descr"
-        grep '^IP=' "$_f" || true
-    } > "$_tmp" && /bin/mv "$_tmp" "$_f"
-    exit 0
-fi
-
-if [ "${1:-}" = "description" ] && [ "$#" -ge 2 ]; then
-    _tmp="${_f}.tmp.$$"
-    {
-        printf 'MAC=%s\n' "$_cur_mac"
-        printf 'FLAGS=%s\n' "${_cur_flags:-UP}"
-        printf 'DESCR=%s\n' "$2"
-        grep '^IP=' "$_f" || true
-    } > "$_tmp" && /bin/mv "$_tmp" "$_f"
-    exit 0
-fi
-
-if [ "${1:-}" = "inet" ] && [ "${3:-}" = "-alias" ]; then
-    _del_ip="$2"
-    _tmp="${_f}.tmp.$$"
-    {
-        printf 'MAC=%s\n' "$_cur_mac"
-        printf 'FLAGS=%s\n' "${_cur_flags:-UP}"
-        printf 'DESCR=%s\n' "$_cur_descr"
-        grep '^IP=' "$_f" | grep -Fv "IP=${_del_ip}|" || true
-    } > "$_tmp" && /bin/mv "$_tmp" "$_f"
-    exit 0
-fi
-
-if [ "${1:-}" = "inet" ] && [ "${3:-}" = "netmask" ] && [ "$#" -ge 4 ]; then
-    _new_ip="$2"
-    _new_mask="$4"
-    _is_alias=0
-    _new_descr="$_cur_descr"
-    shift 4
-    while [ "$#" -gt 0 ]; do
-        case "$1" in
-            alias) _is_alias=1 ;;
-            description) shift; [ "$#" -gt 0 ] && _new_descr="$1" ;;
-        esac
-        shift || true
-    done
-    _tmp="${_f}.tmp.$$"
-    {
-        printf 'MAC=%s\n' "$_cur_mac"
-        printf 'FLAGS=%s\n' "${_cur_flags:-UP}"
-        printf 'DESCR=%s\n' "$_new_descr"
-        if [ "$_is_alias" -eq 1 ]; then
-            grep '^IP=' "$_f" || true
-            if ! grep -Fq "IP=${_new_ip}|" "$_f"; then
-                printf 'IP=%s|%s\n' "$_new_ip" "$_new_mask"
-            fi
-        else
-            printf 'IP=%s|%s\n' "$_new_ip" "$_new_mask"
-            grep '^IP=' "$_f" | sed -n '2,$p' || true
-        fi
-    } > "$_tmp" && /bin/mv "$_tmp" "$_f"
-    exit 0
-fi
-exit 0
-EOF
-
-cat > "$MOCK_BIN/netstat" <<'EOF'
-#!/bin/sh
-echo "Routing tables"
-echo "Internet:"
-echo "Destination        Gateway            Netif"
-if [ -f "${MOCK_ROUTES_FILE:-}" ]; then
-    cat "$MOCK_ROUTES_FILE"
-fi
-exit 0
-EOF
-
-cat > "$MOCK_BIN/route" <<'EOF'
-#!/bin/sh
-_rf="${MOCK_ROUTES_FILE:?}"
-if [ "${1:-}" = "flush" ]; then
-    echo "FORBIDDEN route flush" >> "${FORBIDDEN_OPS_LOG:-/dev/null}"
-    echo "route $*" >> "${ROUTE_LOG:-/dev/null}"
-    exit 1
-fi
-echo "route $*" >> "${ROUTE_LOG:-/dev/null}"
-if [ "${1:-}" = "delete" ] && [ "${2:-}" = "default" ]; then
-    _tmp="${_rf}.tmp.$$"
-    grep -v '^default[[:space:]]' "$_rf" > "$_tmp" || true
-    /bin/mv "$_tmp" "$_rf"
-    exit 0
-fi
-if [ "${1:-}" = "add" ] && [ "${2:-}" = "default" ] && [ -n "${3:-}" ]; then
-    _gw="$3"
-    _tmp="${_rf}.tmp.$$"
-    {
-        printf 'default\t%s\twan\n' "$_gw"
-        grep -v '^default[[:space:]]' "$_rf" || true
-    } > "$_tmp" && /bin/mv "$_tmp" "$_rf"
-    exit 0
-fi
-exit 0
-EOF
+# mount, umount, uname, hostname, ifconfig, netstat, route, pfctl: one copy in lib_netmock.sh
+netmock_install "$MOCK_BIN"
 
 cat > "$MOCK_BIN/pfSsh.php" <<EOF
 #!/bin/sh
@@ -419,24 +231,6 @@ cat > "$MOCK_BIN/rc.reload_all" <<'EOF'
 exit 0
 EOF
 
-cat > "$MOCK_BIN/pfctl" <<'EOF'
-#!/bin/sh
-echo "pfctl $*" >> "${PFCTL_LOG:-/dev/null}"
-_pfs="${MOCK_PFCTL_STATE_FILE:-}"
-if [ "${1:-}" = "-s" ] && [ "${2:-}" = "info" ]; then
-    _st="Enabled"
-    [ -n "$_pfs" ] && [ -f "$_pfs" ] && _st=$(cat "$_pfs")
-    echo "Status: $_st"
-    exit 0
-fi
-if [ "${1:-}" = "-d" ] && [ -n "$_pfs" ]; then
-    echo "Disabled" > "$_pfs"
-elif [ "${1:-}" = "-e" ] && [ -n "$_pfs" ]; then
-    echo "Enabled" > "$_pfs"
-fi
-exit 0
-EOF
-
 chmod +x "$MOCK_BIN"/*
 export PATH="$MOCK_BIN:$PATH"
 
@@ -451,28 +245,13 @@ iface_descr() { sed -n 's/^DESCR=//p' "$MOCK_NET_DIR/ifaces/$1" 2>/dev/null | he
 cur_default_gw() { awk '/^default[[:space:]]/{print $2; exit}' "$MOCK_ROUTES_FILE" 2>/dev/null; }
 cur_hostname() { cat "$MOCK_HOSTNAME_FILE" 2>/dev/null; }
 
-add_iface() {
-    _ai_if="$1"; _ai_mac="$2"; _ai_fl="$3"; _ai_des="$4"
-    _ai_ip="${5:-}"; _ai_mask="${6:-}"
-    _ai_al_ip="${7:-}"; _ai_al_mask="${8:-}"
-    printf '%s\n' "$_ai_if" >> "$MOCK_NET_DIR/if_order"
-    {
-        printf 'MAC=%s\n' "$_ai_mac"
-        printf 'FLAGS=%s\n' "$_ai_fl"
-        printf 'DESCR=%s\n' "$_ai_des"
-        [ -n "$_ai_ip" ] && printf 'IP=%s|%s\n' "$_ai_ip" "$_ai_mask"
-        [ -n "$_ai_al_ip" ] && printf 'IP=%s|%s\n' "$_ai_al_ip" "$_ai_al_mask"
-    } > "$MOCK_NET_DIR/ifaces/$_ai_if"
-}
+add_iface() { netmock_add_iface "$MOCK_NET_DIR" "$@"; }
 
 remove_iface() {
     rm -f "$MOCK_NET_DIR/ifaces/$1"
 }
 
-build_xml() {
-    h=$("$PHP_REAL" -r 'echo password_hash("initial_password", PASSWORD_BCRYPT);')
-    sed "s|__BCRYPT_HASH__|$h|" "$FIXTURE_XML" | awk '/<\/pfsense>/{print "  <revision><time>1000</time><description>old</description><username>init</username></revision>"} {print}' > "$1"
-}
+build_xml() { netmock_fixture_xml "$1" "$PHP_REAL" "$FIXTURE_XML" old; }
 
 reset_env() {
     for v in MOCK_HOSTNAME_HOOK PFCTX_EVENT_TYPE PFCTX_MAX_RERUNS PFCTX_RERUN_COUNT \
@@ -538,37 +317,8 @@ setup_sandbox() {
     export FORBIDDEN_OPS_LOG="$d/forbidden.log"
     reset_counters
 
-    for m in "$SRC_DIR/etc/context.d/modules/"*.sh; do
-        [ -f "$m" ] || continue
-        mb=$(basename "$m")
-        sed -e "s|/etc/context.d/modules/|$d/modules/|g" \
-            -e "s|/etc/context.d/ContextOnly|$d/ContextOnly|g" \
-            -e "s|/var/run/pfcontext.lock|$d/pfcontext.lock|g" \
-            -e "s|/var/run/pfcontext.events|$d/events|g" \
-            -e "s|/var/run/pfctlcontext.pid|$d/pfctlcontext.pid|g" \
-            -e "s|/var/run/pfcontext.dns.pending|$d/pfcontext.dns.pending|g" \
-            -e "s|/etc/rc.reload_all|$MOCK_BIN/rc.reload_all|g" \
-            -e "s|/var/log/context.log|$d/ctx.log|g" \
-            -e "s|/etc/resolv.conf|$d/resolv.conf|g" \
-            -e "s|^PATH=.*|PATH=$MOCK_BIN:/usr/bin:/bin|" \
-            "$m" > "$d/modules/$mb"
-        chmod +x "$d/modules/$mb"
-    done
-    [ -f "$SRC_DIR/etc/context.d/VERSION" ] && cp "$SRC_DIR/etc/context.d/VERSION" "$d/VERSION"
-
-    sed -e "s|/cf/conf/config.xml|$d/config.xml|g" \
-        -e "s|/cf/conf/backup/|$d/backup/|g" \
-        -e "s|/var/log/context.log|$d/ctx.log|g" \
-        -e "s|/etc/context.d/net.pid|$d/net.pid|g" \
-        -e "s|/etc/context.d/firstboot|$d/firstboot|g" \
-        -e "s|/etc/context.d/modules/|$d/modules/|g" \
-        -e "s|/mnt/context|$d/mnt|g" \
-        -e "s|/dev/cd0|$d/cd0|g" \
-        -e "s|/etc/resolv.conf|$d/resolv.conf|g" \
-        -e "s|^PATH=.*|PATH=$MOCK_BIN:/usr/bin:/bin|" \
-        "$CONTEXT_ONLY" > "$d/ContextOnly"
+    netmock_patch_tree "$d" "$SRC_DIR" "$CONTEXT_ONLY" "$MOCK_BIN" "$MOCK_BIN:/usr/bin:/bin"
     : > "$d/cd0"
-    chmod +x "$d/ContextOnly"
 }
 
 reset_counters() {
@@ -3146,30 +2896,121 @@ LAN_IF="eth0"'
     done
 }
 
-# Unique sorted names of the context.sh control-variable list in ContextOnly. $1 - SAVE or RESTORE,
-# $2 - ContextOnly path. Output: one name per line. Comments, blanks and line continuations do not matter.
+# Words of the single context.sh control-variable list in ContextOnly: the raw lines between the opening
+# `readonly _pfctx_ctl_vars="` line and the closing `"` line of the SAVE block, one word per line, in the
+# order of the file. Nothing is stripped: in POSIX sh a "#" inside double quotes is an ordinary word, so a
+# comment inside the list stays a word and is rejected by _t76_static as "not a variable name".
+# Args: $1 - ContextOnly path. Returns: 1 if the list is missing, unterminated or declared more than once.
 _t76_names() {
-    sed -n "/^ *# --- BEGIN $1 CONTROL VARS ---/,/^ *# --- END $1 CONTROL VARS ---/p" "$2" \
-        | grep -v '^[[:space:]]*#' | sed 's/[[:space:]]#.*$//' | tr '\n' ' ' \
-        | sed -e 's/^.*for _pfctx_pv in[[:space:]]//' -e 's/[;[:space:]][;[:space:]]*do[[:space:]].*$//' \
-        | tr -s ' \t' '\n' | grep -v '^\\$' | grep . | sort -u
+    [ "$(grep -c '^readonly _pfctx_ctl_vars="$' "$1")" -eq 1 ] || return 1
+    _t76_blk=$(sed -n '/^ *# --- BEGIN SAVE CONTROL VARS ---/,/^ *# --- END SAVE CONTROL VARS ---/p' "$1" \
+        | sed -n '/^readonly _pfctx_ctl_vars="$/,/^"$/p')
+    [ "$(printf '%s\n' "$_t76_blk" | tail -n 1)" = '"' ] || return 1
+    printf '%s\n' "$_t76_blk" | sed -e '1d' -e '$d' | tr -s ' \t' '\n' | grep .
 }
 
-# Succeed when the lists saved before and restored after sourcing context.sh hold the same names
-# and both hold the key names. Args: $1 - ContextOnly path. Returns: 0 if so, 1 otherwise.
-_t76_lists_equal() {
-    _t76_s=$(_t76_names SAVE "$1") && _t76_r=$(_t76_names RESTORE "$1") || return 1
+# Static part of t76: ContextOnly protects the context.sh control variables through ONE readonly list.
+# Every word is a plain variable name (a stray "#" or quote fails here), no name repeats, the key names are
+# in it, the list is assigned exactly once, and the file holds exactly two loops over _pfctx_pv, both of
+# the anchored form `for _pfctx_pv in $_pfctx_ctl_vars; do` (a commented-out or hard-coded loop fails),
+# one inside the SAVE block and one inside the RESTORE block, each with the default-IFS wrapper lines.
+# Args: $1 - ContextOnly path. Returns: 0 if so, 1 otherwise.
+# shellcheck disable=SC2016 # The patterns below are literal source text of ContextOnly, not expansions.
+_t76_static() {
+    _t76_s=$(_t76_names "$1") || return 1
     [ -n "$_t76_s" ] || return 1
-    for _t76_k in PATH XML_BASELINE_FILE XML_SYNC_FAILED CONTEXT_ERROR PFCTX_CONFIG_LOCK backup_xml_file; do
+    ! printf '%s\n' "$_t76_s" | grep -qv '^[A-Za-z_][A-Za-z0-9_]*$' || return 1
+    [ -z "$(printf '%s\n' "$_t76_s" | sort | uniq -d)" ] || return 1
+    for _t76_k in PATH XML_BASELINE_FILE XML_SYNC_FAILED CONTEXT_ERROR PFCTX_CONFIG_LOCK backup_xml_file PFCTX_FS PFCTX_RS; do
         printf '%s\n' "$_t76_s" | grep -qx "$_t76_k" || return 1
-        printf '%s\n' "$_t76_r" | grep -qx "$_t76_k" || return 1
     done
-    [ "$_t76_s" = "$_t76_r" ]
+    [ "$(grep -c '_pfctx_ctl_vars=' "$1")" -eq 1 ] || return 1
+    [ "$(grep -c 'for _pfctx_pv in ' "$1")" -eq 2 ] || return 1
+    [ "$(grep -c '^[[:space:]]*for _pfctx_pv in \$_pfctx_ctl_vars; do$' "$1")" -eq 2 ] || return 1
+    for _t76_b in SAVE RESTORE; do
+        _t76_blk=$(sed -n "/^ *# --- BEGIN $_t76_b CONTROL VARS ---/,/^ *# --- END $_t76_b CONTROL VARS ---/p" "$1" \
+            | sed 's/^[[:space:]]*//')
+        [ "$(printf '%s\n' "$_t76_blk" | grep -c '^for _pfctx_pv in \$_pfctx_ctl_vars; do$')" -eq 1 ] || return 1
+        printf '%s\n' "$_t76_blk" | grep -Fxq 'IFS=$(printf '"' \\t\\n_'"'); IFS=${IFS%_}' || return 1
+        printf '%s\n' "$_t76_blk" | grep -Fxq 'if [ "$_pfctx_ifs_set" = set ]; then IFS=$_pfctx_ifs_val; else unset IFS; fi' || return 1
+    done
+}
+
+# Dynamic part of t76: run the real SAVE and RESTORE blocks of ContextOnly around a hostile "context.sh" and
+# compare every protected variable afterwards. Half of the names are set before the save and half are unset;
+# the hostile step overrides all of them (straight-line assignments: a loop there would depend on IFS) and
+# then does one thing, selected by $2:
+#   ifs_comma | ifs_empty | ifs_unset | ifs_name - leaves IFS as ",", "" , unset or "_" (the restore loop
+#                                                  must still work and must hand that IFS back);
+#   ro_assign | ro_unset - tries to assign or unset the list itself: the shell must stop (fail closed)
+#                          or, if it goes on, still restore every variable.
+# Args: $1 - ContextOnly path, $2 - variant. Returns: 0 if the variable states are as expected, 1 otherwise.
+# shellcheck disable=SC2016 # The generated lines are literal shell text, not expansions.
+_t76_run() {
+    _t76_f="$TMPDIR_ROOT/t76.$2.$$.sh"
+    _t76_names "$1" > "$_t76_f.names" || return 1
+    {
+        _t76_i=0
+        while read -r _t76_n; do
+            _t76_i=$((_t76_i + 1))
+            [ "$_t76_n" = PATH ] && continue
+            if [ $((_t76_i % 2)) -eq 0 ]; then printf '%s=orig_%s\n' "$_t76_n" "$_t76_n"; else printf 'unset %s\n' "$_t76_n"; fi
+        done < "$_t76_f.names"
+        printf '%s\n' '_t76_path0=$PATH'
+        sed -n '/^ *# --- BEGIN SAVE CONTROL VARS ---/,/^ *# --- END SAVE CONTROL VARS ---/p' "$1"
+        case "$2" in
+            ifs_comma) printf '%s\n' 'IFS=,' ;;
+            ifs_empty) printf '%s\n' 'IFS=' ;;
+            ifs_unset) printf '%s\n' 'unset IFS' ;;
+            ifs_name) printf '%s\n' 'IFS=_' ;;
+            ro_assign) printf '%s\n' '_pfctx_ctl_vars=evil' 'echo ALIVE' ;;
+            ro_unset) printf '%s\n' 'unset _pfctx_ctl_vars' 'echo ALIVE' ;;
+        esac
+        while read -r _t76_n; do
+            printf '%s=evil_%s\n' "$_t76_n" "$_t76_n"
+        done < "$_t76_f.names"
+        sed -n '/^ *# --- BEGIN RESTORE CONTROL VARS ---/,/^ *# --- END RESTORE CONTROL VARS ---/p' "$1"
+        _t76_i=0
+        while read -r _t76_n; do
+            _t76_i=$((_t76_i + 1))
+            if [ "$_t76_n" = PATH ]; then
+                printf '%s\n' '[ "$PATH" = "$_t76_path0" ] || echo BAD:PATH'
+            elif [ $((_t76_i % 2)) -eq 0 ]; then
+                printf '[ "${%s-UNSET}" = "orig_%s" ] || echo BAD:%s\n' "$_t76_n" "$_t76_n" "$_t76_n"
+            else
+                printf '[ -z "${%s+x}" ] || echo BAD:%s\n' "$_t76_n" "$_t76_n"
+            fi
+        done < "$_t76_f.names"
+        case "$2" in
+            ifs_comma) printf '%s\n' '[ "$IFS" = , ] || echo BAD:IFS' ;;
+            ifs_empty) printf '%s\n' '[ "${IFS+set}" = set ] && [ -z "$IFS" ] || echo BAD:IFS' ;;
+            ifs_unset) printf '%s\n' '[ -z "${IFS+x}" ] || echo BAD:IFS' ;;
+            ifs_name) printf '%s\n' '[ "$IFS" = _ ] || echo BAD:IFS' ;;
+        esac
+        printf '%s\n' 'echo DONE'
+    } > "$_t76_f"
+    _t76_rc=0
+    _t76_out=$(sh "$_t76_f" 2>/dev/null) || _t76_rc=$?
+    rm -f "$_t76_f" "$_t76_f.names"
+    ! printf '%s\n' "$_t76_out" | grep -q '^BAD:' || return 1
+    if printf '%s\n' "$_t76_out" | grep -qx DONE; then
+        [ "$_t76_rc" -eq 0 ]
+        return
+    fi
+    # No DONE: only the fail-closed stop of the readonly list is acceptable, and only before ALIVE.
+    case "$2" in
+        ro_*) [ "$_t76_rc" -ne 0 ] && ! printf '%s\n' "$_t76_out" | grep -qx ALIVE ;;
+        *) return 1 ;;
+    esac
 }
 
 t76() {
-    # A name added to only one of the SAVE/RESTORE lists would let context.sh override it or leave it unset.
-    _t76_lists_equal "$CONTEXT_ONLY"
+    # One readonly list for save and restore: a name can no longer be saved but not restored (or the reverse),
+    # context.sh cannot shorten the list, and a changed IFS cannot break the loops.
+    _t76_static "$CONTEXT_ONLY" || return 1
+    for _t76_v in ifs_comma ifs_empty ifs_unset ifs_name ro_assign ro_unset; do
+        _t76_run "$CONTEXT_ONLY" "$_t76_v" || return 1
+    done
 }
 
 t77() {
@@ -3212,6 +3053,306 @@ T77EOF
     _t77_rc=$?
     rm -f "$_t77_f"
     return "$_t77_rc"
+}
+
+t78() {
+    _t78_fs=$(printf '\037')
+    _t78_nl='
+'
+    # O2 TDD (H1): batched inventory and per-interface XML update deduplicate repeated child tags,
+    # handle special-char <descr>, preserve unmanaged VLAN roles, stay idempotent on rerun, and
+    # still refuse duplicate role elements before any live/XML change.
+    setup_sandbox t78
+    add_iface vtnet0 "02:00:00:00:00:11" UP "WAN" "10.0.0.10" "255.255.255.0"
+    add_iface vtnet1 "02:00:00:00:00:aa" UP "LAN" "192.168.10.1" "255.255.255.0"
+    # Seed wan + lan (with duplicate <ipaddr>/<enable>, missing <subnet>, uppercase <spoofmac>,
+    # special-char <descr>) plus an unmanaged VLAN carrying WAN's MAC (must stay untouched).
+    "$REAL_XMLSTARLET" ed -L -d "//interfaces/*" \
+        -s "//interfaces" -t elem -n "wan" -v "" \
+        -s "//interfaces/wan" -t elem -n "if" -v "vtnet0" \
+        -s "//interfaces/wan" -t elem -n "descr" -v "WAN" \
+        -s "//interfaces/wan" -t elem -n "enable" -v "" \
+        -s "//interfaces/wan" -t elem -n "ipaddr" -v "10.0.0.10" \
+        -s "//interfaces/wan" -t elem -n "subnet" -v "24" \
+        -s "//interfaces/wan" -t elem -n "spoofmac" -v "02:00:00:00:00:11" \
+        -s "//interfaces/wan" -t elem -n "blockpriv" -v "" \
+        -s "//interfaces/wan" -t elem -n "blockbogons" -v "" \
+        -s "//interfaces" -t elem -n "lan" -v "" \
+        -s "//interfaces/lan" -t elem -n "if" -v "vtnet1" \
+        -s "//interfaces/lan" -t elem -n "descr" -v "Old LAN &amp; Main (1)" \
+        -s "//interfaces/lan" -t elem -n "enable" -v "" \
+        -s "//interfaces/lan" -t elem -n "enable" -v "" \
+        -s "//interfaces/lan" -t elem -n "ipaddr" -v "192.168.10.1" \
+        -s "//interfaces/lan" -t elem -n "ipaddr" -v "192.168.10.99" \
+        -s "//interfaces/lan" -t elem -n "spoofmac" -v "02:00:00:00:00:AA" \
+        -s "//interfaces" -t elem -n "opt1" -v "" \
+        -s "//interfaces/opt1" -t elem -n "if" -v "vtnet0.100" \
+        -s "//interfaces/opt1" -t elem -n "descr" -v "Corp VLAN 100" \
+        -s "//interfaces/opt1" -t elem -n "spoofmac" -v "02:00:00:00:00:11" \
+        "$xml_file" || return 1
+    cat > "$d/mnt/context.sh" <<'EOF'
+ETH0_MAC="02:00:00:00:00:11"
+ETH0_IP="10.0.0.10"
+ETH0_MASK="255.255.255.0"
+ETH0_TYPE="wan"
+ETH1_MAC="02:00:00:00:00:aa"
+ETH1_IP="10.201.0.25"
+ETH1_MASK="255.255.255.128"
+ETH1_TYPE="lan"
+EOF
+    run_sandbox || return 1
+    [ "$(xcount '//interfaces/lan/ipaddr' "$xml_file")" -eq 1 ] \
+        && [ "$(xsel '//interfaces/lan/ipaddr' "$xml_file")" = "10.201.0.25" ] \
+        && [ "$(xcount '//interfaces/lan/subnet' "$xml_file")" -eq 1 ] \
+        && [ "$(xsel '//interfaces/lan/subnet' "$xml_file")" = "25" ] \
+        && [ "$(xcount '//interfaces/lan/enable' "$xml_file")" -eq 1 ] \
+        && [ "$(xcount '//interfaces/lan/descr' "$xml_file")" -eq 1 ] \
+        && [ "$(xsel '//interfaces/lan/descr' "$xml_file")" = "LAN" ] \
+        && [ "$(xcount '//interfaces/lan/spoofmac' "$xml_file")" -eq 1 ] \
+        && [ "$(xsel '//interfaces/lan/spoofmac' "$xml_file")" = "02:00:00:00:00:aa" ] \
+        && [ "$(xsel '//interfaces/opt1/if' "$xml_file")" = "vtnet0.100" ] \
+        && [ "$(xsel '//interfaces/opt1/descr' "$xml_file")" = "Corp VLAN 100" ] || return 1
+    # Repeat run must be strictly idempotent (no XML rewrite, no reloads).
+    _t78_md5=$(file_md5 "$xml_file")
+    reset_counters
+    run_sandbox || return 1
+    [ "$(file_md5 "$xml_file")" = "$_t78_md5" ] \
+        && [ "$(count_lines "$RESTART_COUNT_FILE")" -eq 0 ] \
+        && [ "$(count_lines "$IFACE_LOG")" -eq 0 ] || return 1
+
+    # Duplicate role element (<lan> twice) must be refused before any live or XML change.
+    setup_sandbox t78dup
+    add_iface vtnet0 "02:00:00:00:00:11" UP "WAN" "10.0.0.10" "255.255.255.0"
+    add_iface vtnet1 "02:00:00:00:00:22" UP "LAN" "192.168.10.1" "255.255.255.0"
+    "$REAL_XMLSTARLET" ed -L -d "//interfaces/*" \
+        -s "//interfaces" -t elem -n "wan" -v "" \
+        -s "//interfaces/wan" -t elem -n "if" -v "vtnet0" \
+        -s "//interfaces/wan" -t elem -n "spoofmac" -v "02:00:00:00:00:11" \
+        -s "//interfaces" -t elem -n "lan" -v "" \
+        -s "//interfaces/lan[1]" -t elem -n "if" -v "vtnet1" \
+        -s "//interfaces/lan[1]" -t elem -n "spoofmac" -v "02:00:00:00:00:22" \
+        -s "//interfaces" -t elem -n "lan" -v "" \
+        -s "//interfaces/lan[last()]" -t elem -n "if" -v "vtnet9" "$xml_file" || return 1
+    _t78d_md5=$(file_md5 "$xml_file")
+    cat > "$d/mnt/context.sh" <<'EOF'
+ETH0_MAC="02:00:00:00:00:11"
+ETH0_IP="10.0.0.10"
+ETH0_MASK="255.255.255.0"
+ETH0_TYPE="wan"
+ETH1_MAC="02:00:00:00:00:22"
+ETH1_IP="10.201.0.25"
+ETH1_MASK="255.255.255.0"
+ETH1_TYPE="lan"
+EOF
+    _t78d_rc=0; run_sandbox || _t78d_rc=$?
+    [ "$_t78d_rc" -eq 1 ] && [ "$(file_md5 "$xml_file")" = "$_t78d_md5" ] \
+        && [ "$(count_lines "$IFACE_LOG")" -eq 0 ] \
+        && grep -q "Duplicate interface role 'lan'" "$LOG" || return 1
+
+    # Empty <descr></descr>, trailing newline in <descr>WAN\n</descr>, and whitespace-padded
+    # <ipaddr>/<subnet> must NOT be masked by fast-path and must be normalized in config.xml.
+    setup_sandbox t78ws
+    add_iface vtnet0 "02:00:00:00:00:11" UP "WAN" "10.0.0.10" "255.255.255.0"
+    add_iface vtnet1 "02:00:00:00:00:22" UP "LAN" "10.201.0.25" "255.255.255.0"
+    "$REAL_XMLSTARLET" ed -L -d "//interfaces/*" \
+        -s "//interfaces" -t elem -n "wan" -v "" \
+        -s "//interfaces/wan" -t elem -n "if" -v "vtnet0" \
+        -s "//interfaces/wan" -t elem -n "descr" -v "WAN${_t78_nl}" \
+        -s "//interfaces/wan" -t elem -n "enable" -v "" \
+        -s "//interfaces/wan" -t elem -n "ipaddr" -v " 10.0.0.10 " \
+        -s "//interfaces/wan" -t elem -n "subnet" -v " 24 " \
+        -s "//interfaces/wan" -t elem -n "spoofmac" -v "02:00:00:00:00:11" \
+        -s "//interfaces/wan" -t elem -n "blockpriv" -v "" \
+        -s "//interfaces/wan" -t elem -n "blockbogons" -v "" \
+        -s "//interfaces" -t elem -n "lan" -v "" \
+        -s "//interfaces/lan" -t elem -n "if" -v "vtnet1" \
+        -s "//interfaces/lan" -t elem -n "descr" -v "" \
+        -s "//interfaces/lan" -t elem -n "enable" -v "" \
+        -s "//interfaces/lan" -t elem -n "ipaddr" -v "10.201.0.25" \
+        -s "//interfaces/lan" -t elem -n "subnet" -v "24" \
+        -s "//interfaces/lan" -t elem -n "spoofmac" -v "02:00:00:00:00:22" \
+        "$xml_file" || return 1
+    cat > "$d/mnt/context.sh" <<'EOF'
+ETH0_MAC="02:00:00:00:00:11"
+ETH0_IP="10.0.0.10"
+ETH0_MASK="255.255.255.0"
+ETH0_TYPE="wan"
+ETH1_MAC="02:00:00:00:00:22"
+ETH1_IP="10.201.0.25"
+ETH1_MASK="255.255.255.0"
+ETH1_TYPE="lan"
+EOF
+    run_sandbox || return 1
+    [ "$(xsel 'string-length(//interfaces/wan/descr)' "$xml_file")" = "3" ] \
+        && [ "$(xsel '//interfaces/wan/descr' "$xml_file")" = "WAN" ] \
+        && [ "$(xsel 'string-length(//interfaces/wan/ipaddr)' "$xml_file")" = "9" ] \
+        && [ "$(xsel '//interfaces/wan/ipaddr' "$xml_file")" = "10.0.0.10" ] \
+        && [ "$(xsel 'string-length(//interfaces/wan/subnet)' "$xml_file")" = "2" ] \
+        && [ "$(xsel 'string-length(//interfaces/lan/descr)' "$xml_file")" = "3" ] \
+        && [ "$(xsel '//interfaces/lan/descr' "$xml_file")" = "LAN" ] || return 1
+
+    # Truncated xml sel output (rc=0) in H1a (no newline, and line-count mismatch) must fail closed.
+    setup_sandbox t78th1a
+    add_iface vtnet0 "02:00:00:00:00:11" UP "WAN" "10.0.0.10" "255.255.255.0"
+    add_iface vtnet1 "02:00:00:00:00:22" UP "LAN" "10.201.0.25" "255.255.255.0"
+    "$REAL_XMLSTARLET" ed -L -d "//interfaces/*" \
+        -s "//interfaces" -t elem -n "wan" -v "" \
+        -s "//interfaces/wan" -t elem -n "if" -v "vtnet0" \
+        -s "//interfaces/wan" -t elem -n "spoofmac" -v "02:00:00:00:00:11" \
+        -s "//interfaces" -t elem -n "lan" -v "" \
+        -s "//interfaces/lan" -t elem -n "if" -v "vtnet1" \
+        -s "//interfaces/lan" -t elem -n "spoofmac" -v "02:00:00:00:00:22" \
+        "$xml_file" || return 1
+    _t78a_md5=$(file_md5 "$xml_file")
+    cat > "$d/mnt/context.sh" <<'EOF'
+ETH0_MAC="02:00:00:00:00:11"
+ETH0_IP="10.0.0.10"
+ETH0_MASK="255.255.255.0"
+ETH0_TYPE="wan"
+ETH1_MAC="02:00:00:00:00:22"
+ETH1_IP="10.201.0.99"
+ETH1_MASK="255.255.255.0"
+ETH1_TYPE="lan"
+EOF
+    _t78a_rc=0
+    MOCK_XML_SEL_TRUNC_MATCH="count(//interfaces/*)" MOCK_XML_SEL_TRUNC_OUT="2" run_sandbox || _t78a_rc=$?
+    [ "$_t78a_rc" -eq 1 ] && [ "$(file_md5 "$xml_file")" = "$_t78a_md5" ] \
+        && [ "$(count_lines "$IFACE_LOG")" -eq 0 ] \
+        && grep -q "Failed reading interface roles" "$LOG" || return 1
+
+    : > "$LOG"
+    _t78a2_rc=0
+    MOCK_XML_SEL_TRUNC_MATCH="count(//interfaces/*)" \
+        MOCK_XML_SEL_TRUNC_OUT="2${_t78_nl}wan${_t78_fs}vtnet0${_t78_fs}02:00:00:00:00:11${_t78_fs}END" \
+        run_sandbox || _t78a2_rc=$?
+    [ "$_t78a2_rc" -eq 1 ] && [ "$(file_md5 "$xml_file")" = "$_t78a_md5" ] \
+        && [ "$(count_lines "$IFACE_LOG")" -eq 0 ] \
+        && grep -q "Failed reading interface roles" "$LOG" || return 1
+
+    # Truncated xml sel output ("0", rc=0) in H1b must fail closed and NEVER create a duplicate <lan>.
+    setup_sandbox t78th1b
+    add_iface vtnet0 "02:00:00:00:00:11" UP "WAN" "10.0.0.10" "255.255.255.0"
+    add_iface vtnet1 "02:00:00:00:00:22" UP "LAN" "10.201.0.25" "255.255.255.0"
+    "$REAL_XMLSTARLET" ed -L -d "//interfaces/*" \
+        -s "//interfaces" -t elem -n "wan" -v "" \
+        -s "//interfaces/wan" -t elem -n "if" -v "vtnet0" \
+        -s "//interfaces/wan" -t elem -n "descr" -v "WAN" \
+        -s "//interfaces/wan" -t elem -n "enable" -v "" \
+        -s "//interfaces/wan" -t elem -n "ipaddr" -v "10.0.0.10" \
+        -s "//interfaces/wan" -t elem -n "subnet" -v "24" \
+        -s "//interfaces/wan" -t elem -n "spoofmac" -v "02:00:00:00:00:11" \
+        -s "//interfaces" -t elem -n "lan" -v "" \
+        -s "//interfaces/lan" -t elem -n "if" -v "vtnet1" \
+        -s "//interfaces/lan" -t elem -n "descr" -v "LAN" \
+        -s "//interfaces/lan" -t elem -n "enable" -v "" \
+        -s "//interfaces/lan" -t elem -n "ipaddr" -v "10.201.0.25" \
+        -s "//interfaces/lan" -t elem -n "subnet" -v "24" \
+        -s "//interfaces/lan" -t elem -n "spoofmac" -v "02:00:00:00:00:22" \
+        "$xml_file" || return 1
+    _t78b_md5=$(file_md5 "$xml_file")
+    cat > "$d/mnt/context.sh" <<'EOF'
+ETH0_MAC="02:00:00:00:00:11"
+ETH0_IP="10.0.0.10"
+ETH0_MASK="255.255.255.0"
+ETH0_TYPE="wan"
+ETH1_MAC="02:00:00:00:00:22"
+ETH1_IP="10.201.0.25"
+ETH1_MASK="255.255.255.0"
+ETH1_TYPE="lan"
+EOF
+    _t78b_rc=0
+    MOCK_XML_SEL_TRUNC_MATCH="count(//interfaces/lan)" MOCK_XML_SEL_TRUNC_OUT="0" run_sandbox || _t78b_rc=$?
+    [ "$_t78b_rc" -eq 1 ] && [ "$(xcount '//interfaces/lan' "$xml_file")" -eq 1 ] \
+        && [ "$(file_md5 "$xml_file")" = "$_t78b_md5" ] \
+        && grep -q "Unexpected XML interface count (err) for lan" "$LOG" || return 1
+
+    # Former delimiter text is ordinary XML text now (internal delimiter is control char \037):
+    # unmanaged <opt5><if>vtnet0@PFCTX_F</if></opt5> must stay untouched (not split to "vtnet0" and deleted).
+    setup_sandbox t78h1adelim
+    add_iface vtnet0 "02:00:00:00:00:11" UP "WAN" "10.0.0.10" "255.255.255.0"
+    add_iface vtnet1 "02:00:00:00:00:22" UP "LAN" "10.201.0.25" "255.255.255.0"
+    "$REAL_XMLSTARLET" ed -L -d "//interfaces/*" \
+        -s "//interfaces" -t elem -n "wan" -v "" \
+        -s "//interfaces/wan" -t elem -n "if" -v "vtnet0" \
+        -s "//interfaces/wan" -t elem -n "spoofmac" -v "02:00:00:00:00:11" \
+        -s "//interfaces" -t elem -n "lan" -v "" \
+        -s "//interfaces/lan" -t elem -n "if" -v "vtnet1" \
+        -s "//interfaces/lan" -t elem -n "spoofmac" -v "02:00:00:00:00:22" \
+        -s "//interfaces" -t elem -n "opt5" -v "" \
+        -s "//interfaces/opt5" -t elem -n "if" -v "vtnet0@PFCTX_F" \
+        -s "//interfaces/opt5" -t elem -n "descr" -v "Unmanaged Custom" \
+        "$xml_file" || return 1
+    cat > "$d/mnt/context.sh" <<'EOF'
+ETH0_MAC="02:00:00:00:00:11"
+ETH0_IP="10.0.0.10"
+ETH0_MASK="255.255.255.0"
+ETH0_TYPE="wan"
+ETH1_MAC="02:00:00:00:00:22"
+ETH1_IP="10.201.0.25"
+ETH1_MASK="255.255.255.0"
+ETH1_TYPE="lan"
+EOF
+    run_sandbox || return 1
+    [ "$(xcount '//interfaces/opt5' "$xml_file")" -eq 1 ] \
+        && [ "$(xsel '//interfaces/opt5/if' "$xml_file")" = "vtnet0@PFCTX_F" ] \
+        && [ "$(xsel '//interfaces/opt5/descr' "$xml_file")" = "Unmanaged Custom" ] || return 1
+    # A role line with extra delimiters (impossible in valid XML, only from a broken xml sel) fails closed.
+    : > "$LOG"
+    _t78x_md5=$(file_md5 "$xml_file")
+    _t78x_rc=0
+    MOCK_XML_SEL_TRUNC_MATCH="count(//interfaces/*)" \
+        MOCK_XML_SEL_TRUNC_OUT="1${_t78_nl}opt5${_t78_fs}vtnet0${_t78_fs}${_t78_fs}extra${_t78_fs}END" \
+        run_sandbox || _t78x_rc=$?
+    [ "$_t78x_rc" -eq 1 ] && [ "$(xcount '//interfaces/opt5' "$xml_file")" -eq 1 ] \
+        && [ "$(file_md5 "$xml_file")" = "$_t78x_md5" ] \
+        && grep -q "Failed reading interface roles" "$LOG" || return 1
+
+    # H1b: former delimiter text ("10.0.0.10@PFCTX_F", "LAN@PFCTX_F@old") is ordinary text now: values differ
+    # from the plan and are all rewritten in config.xml (no field shift, no skipped update).
+    setup_sandbox t78h1bdelim
+    add_iface vtnet0 "02:00:00:00:00:11" UP "WAN" "10.0.0.10" "255.255.255.0"
+    add_iface vtnet1 "02:00:00:00:00:22" UP "LAN" "10.201.0.25" "255.255.255.0"
+    "$REAL_XMLSTARLET" ed -L -d "//interfaces/*" \
+        -s "//interfaces" -t elem -n "wan" -v "" \
+        -s "//interfaces/wan" -t elem -n "if" -v "vtnet0" \
+        -s "//interfaces/wan" -t elem -n "descr" -v "WAN" \
+        -s "//interfaces/wan" -t elem -n "enable" -v "" \
+        -s "//interfaces/wan" -t elem -n "ipaddr" -v "10.0.0.10@PFCTX_F" \
+        -s "//interfaces/wan" -t elem -n "subnet" -v "24@PFCTX_F" \
+        -s "//interfaces/wan" -t elem -n "spoofmac" -v "02:00:00:00:00:11" \
+        -s "//interfaces" -t elem -n "lan" -v "" \
+        -s "//interfaces/lan" -t elem -n "if" -v "vtnet1" \
+        -s "//interfaces/lan" -t elem -n "descr" -v "LAN@PFCTX_F@old" \
+        -s "//interfaces/lan" -t elem -n "enable" -v "" \
+        -s "//interfaces/lan" -t elem -n "ipaddr" -v "10.201.0.25" \
+        -s "//interfaces/lan" -t elem -n "subnet" -v "24" \
+        -s "//interfaces/lan" -t elem -n "spoofmac" -v "02:00:00:00:00:22" \
+        "$xml_file" || return 1
+    cat > "$d/mnt/context.sh" <<'EOF'
+ETH0_MAC="02:00:00:00:00:11"
+ETH0_IP="10.0.0.10"
+ETH0_MASK="255.255.255.0"
+ETH0_TYPE="wan"
+ETH1_MAC="02:00:00:00:00:22"
+ETH1_IP="10.201.0.25"
+ETH1_MASK="255.255.255.0"
+ETH1_TYPE="lan"
+EOF
+    run_sandbox || return 1
+    [ "$(xsel '//interfaces/wan/ipaddr' "$xml_file")" = "10.0.0.10" ] \
+        && [ "$(xsel '//interfaces/wan/subnet' "$xml_file")" = "24" ] \
+        && [ "$(xsel '//interfaces/wan/descr' "$xml_file")" = "WAN" ] \
+        && [ "$(xsel '//interfaces/lan/descr' "$xml_file")" = "LAN" ] || return 1
+
+    # Extra FS delimiter in mocked H1b output (13 FS instead of 12) must fail closed (err).
+    : > "$LOG"
+    _t78h1be_md5=$(file_md5 "$xml_file")
+    _t78h1be_rc=0
+    MOCK_XML_SEL_TRUNC_MATCH="count(//interfaces/lan)" \
+        MOCK_XML_SEL_TRUNC_OUT="1${_t78_fs}1${_t78_fs}1${_t78_fs}1${_t78_fs}1${_t78_fs}1${_t78_fs}1${_t78_fs}vtnet1${_t78_fs}02:00:00:00:00:22${_t78_fs}10.201.0.25${_t78_fs}24${_t78_fs}LAN${_t78_fs}extra${_t78_fs}END" \
+        run_sandbox || _t78h1be_rc=$?
+    [ "$_t78h1be_rc" -eq 1 ] && [ "$(file_md5 "$xml_file")" = "$_t78h1be_md5" ] \
+        && grep -q "Unexpected XML interface count (err) for lan" "$LOG"
 }
 
 run_case 1  "Полная идемпотентность повторного неизменённого контекста" t01
@@ -3289,8 +3430,9 @@ run_case 72 "0.5.02: унаследованный выключенный или 
 run_case 73 "0.5.03: ранний режим игнорирует неверный WAN_IF и записывает верный LAN_IF" t73
 run_case 74 "0.5.03: верная переменная не вытесняет роль с игнорируемой переменной: конфликт отклоняется, без конфликта применяется" t74
 run_case 75 "0.5.03: две роли на одной NIC (в том числе через TYPE без адреса) отклоняются до живых шагов" t75
-run_case 76 "Список служебных переменных ContextOnly: сохраняемые до context.sh и восстанавливаемые после совпадают" t76
+run_case 76 "Список служебных переменных ContextOnly: один readonly-список для сохранения и восстановления; IFS и подмена списка в context.sh не ломают защиту" t76
 run_case 77 "Повторный запуск сбрасывает ETHx_*/ETHERNETx_* и WAN_IF/LAN_IF/WAN_GATEWAY, чужие имена не трогает" t77
+run_case 78 "O2 (H1): пакетное обновление NIC с дублями тегов, спецсимволами descr, сохранением VLAN и отказом на дубле ролей" t78
 
 run_cases_wait
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"

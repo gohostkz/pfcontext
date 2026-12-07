@@ -14,8 +14,9 @@
 #   PFCTX_VAR_ETC_DIR, PFCTX_MAX_DNS_SERVERS, PFCTX_DNS_PENDING_FILE.
 # Outputs / Exit codes:
 #   Exports PFCTX_NET_SNAPSHOT_DIR, PFCTX_NET_JOURNAL, PFCTX_RECOVERY_STATE
-#   (NONE | RECOVERED | PARTIAL | FAILED | SKIPPED_UNKNOWN | SKIPPED_SAVED_UNVERIFIED),
-#   PFCTX_DNS_LIST, PFCTX_DNS_COUNT, PFCTX_DNS_INVALID_TOKEN.
+#   (NONE | RECOVERED | PARTIAL | FAILED | SKIPPED_UNKNOWN | SKIPPED_SAVED_UNVERIFIED);
+#   sets PFCTX_DNS_LIST, PFCTX_DNS_COUNT, PFCTX_DNS_INVALID_TOKEN,
+#   PFCTX_CTX_VAL, PFCTX_CTX_SRC, PFCTX_FS (\037), PFCTX_RS (\036).
 # Dependencies:
 #   etc/context.d/modules/lock.sh (pfctx_log, pfctx_file_hash, pfctx_validate_xml,
 #   pfctx_xml_count, pfctx_file_mode, pfctx_event_write_atomic),
@@ -65,6 +66,13 @@ if ! command -v pfctx_log >/dev/null 2>&1; then
         return 1 2>/dev/null || exit 1
     fi
 fi
+
+# Internal xml sel field/record delimiters (SSOT for net-state.sh and ContextOnly H1/H2 batching).
+# ASCII control characters US (\037) and RS (\036) cannot occur in XML 1.0 text, so a config.xml value
+# can neither contain nor glue into a delimiter; "<delim>END" marks the end of a pack (truncation check).
+# Not IFS whitespace; defined on every load so context.sh cannot influence them.
+PFCTX_FS=$(printf '\037')
+PFCTX_RS=$(printf '\036')
 
 # Sanitize pipe characters in journal/snapshot values so pipe-delimited parsing never shifts fields.
 # Args: $1 - arbitrary text. Output: sanitized text on stdout. Returns: 0.
@@ -248,6 +256,60 @@ _pfctx_net_iface_has_ip() {
     '
 }
 
+# Verify that a RS-delimited body ($1, already stripped of trailing RS+END) with
+# header ($2) contains exactly $3 records; rejects truncated output or embedded RS tokens.
+# Args: $1 - body, $2 - header prefix, $3 - expected non-negative integer record count.
+# Sets: _pxp_recs (records payload after header's RS, empty when $3=0). Returns: 0 if valid, 1 otherwise.
+_pfctx_xml_recs_verify() {
+    _pxv_body="$1"
+    _pxv_hdr="$2"
+    _pxv_cnt="$3"
+    _pxp_recs=""
+    if [ "$_pxv_cnt" -eq 0 ]; then
+        [ "$_pxv_body" = "$_pxv_hdr" ] && return 0
+        return 1
+    fi
+    case "$_pxv_body" in
+        *"$PFCTX_RS"*) _pxp_recs="${_pxv_body#*"$PFCTX_RS"}" ;;
+        *) return 1 ;;
+    esac
+    _pxv_chk="$_pxp_recs"
+    _pxv_i=1
+    while [ "$_pxv_i" -lt "$_pxv_cnt" ]; do
+        case "$_pxv_chk" in
+            *"$PFCTX_RS"*) _pxv_chk="${_pxv_chk#*"$PFCTX_RS"}" ;;
+            *) _pxp_recs=""; return 1 ;;
+        esac
+        _pxv_i=$((_pxv_i + 1))
+    done
+    case "$_pxv_chk" in
+        *"$PFCTX_RS"*) _pxp_recs=""; return 1 ;;
+    esac
+    return 0
+}
+
+# Pop one record from a validated RS-delimited stream stored in _pxp_rest.
+# Args: $1 - 1-based record index, $2 - total record count.
+# Sets: _pxp_rec (current record verbatim), updates _pxp_rest.
+_pfctx_xml_recs_pop() {
+    if [ "$1" -lt "$2" ]; then
+        _pxp_rec="${_pxp_rest%%"$PFCTX_RS"*}"
+        _pxp_rest="${_pxp_rest#*"$PFCTX_RS"}"
+    else
+        _pxp_rec="$_pxp_rest"
+        _pxp_rest=""
+    fi
+}
+
+# Check whether an XML <ipaddr> value represents dynamic addressing (dhcp/pppoe/pptp/l2tp/ppp).
+# Args: $1 - ipaddr text. Returns: 0 if dynamic, 1 otherwise.
+_pfctx_net_ip_is_dynamic() {
+    case "${1:-}" in
+        [dD][hH][cC][pP]|[pP][pP][pP][oO][eE]|[pP][pP][tT][pP]|[lL]2[tT][pP]|[pP][pP][pP]) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 # Check whether interface $1 (or role $2) is configured for dynamic addressing (dhcp/pppoe/etc.) in XML $3.
 # Recovery MUST NEVER overwrite a DHCP-managed interface with an old static IP snapshot.
 # Args: $1 - xml path, $2 - physical interface name, $3 - optional logical role (wan/lan/optN).
@@ -264,11 +326,7 @@ pfctx_net_xml_is_dhcp() {
     if [ -z "$_pxd_ipaddr" ] && [ -n "$_pxd_role" ]; then
         _pxd_ipaddr=$(xml sel -t -v "//interfaces/$_pxd_role/ipaddr" "$_pxd_xml" 2>/dev/null | head -n 1) || _pxd_ipaddr=""
     fi
-    _pxd_lc=$(printf '%s' "$_pxd_ipaddr" | tr '[:upper:]' '[:lower:]')
-    case "$_pxd_lc" in
-        dhcp|pppoe|pptp|l2tp|ppp) return 0 ;;
-        *) return 1 ;;
-    esac
+    _pfctx_net_ip_is_dynamic "$_pxd_ipaddr"
 }
 
 # Validate that a string is a usable unicast IPv4 address (no leading zeros, not 0.0.0.0/255.255.255.255).
@@ -313,6 +371,52 @@ pfctx_net_snapshot_init() {
     : > "$PFCTX_NET_JOURNAL"
     : > "$PFCTX_NET_SNAPSHOT_DIR/ifaces.snap"
 
+    # Preload raw <if>/<ipaddr> for all //interfaces/* nodes in one xml sel pass (replaces 2*N per-NIC xml sel calls).
+    _psi_xml_cnt=0
+    _psi_xml_recs=""
+    _psi_nl='
+'
+    if [ -n "$_psi_xml" ] && [ -r "$_psi_xml" ]; then
+        _psi_xp_rc=0
+        _psi_xp_raw=$(xml sel -t \
+            -v "count(//interfaces/*)" \
+            -m "//interfaces/*" \
+            -o "$PFCTX_RS" -v "if[1]" -o "$PFCTX_FS" -v "ipaddr[1]" \
+            -b -o "${PFCTX_RS}END" \
+            "$_psi_xml" 2>/dev/null) || _psi_xp_rc=$?
+        if [ "$_psi_xp_rc" -eq 0 ]; then
+            case "$_psi_xp_raw" in
+                *"$PFCTX_RS"END)
+                    _psi_xp_body="${_psi_xp_raw%"${PFCTX_RS}END"}"
+                    _psi_xcnt="${_psi_xp_body%%"$PFCTX_RS"*}"
+                    case "$_psi_xcnt" in
+                        ''|*[!0-9]*) ;;
+                        *)
+                            if _pfctx_xml_recs_verify "$_psi_xp_body" "$_psi_xcnt" "$_psi_xcnt"; then
+                                _pxp_rest="$_pxp_recs"
+                                _psi_xp_i=1
+                                _psi_xp_ok=1
+                                while [ "$_psi_xp_i" -le "$_psi_xcnt" ]; do
+                                    _pfctx_xml_recs_pop "$_psi_xp_i" "$_psi_xcnt"
+                                    case "$_pxp_rec" in
+                                        *"$PFCTX_FS"*"$PFCTX_FS"*) _psi_xp_ok=0; break ;;
+                                        *"$PFCTX_FS"*) ;;
+                                        *) _psi_xp_ok=0; break ;;
+                                    esac
+                                    _psi_xp_i=$((_psi_xp_i + 1))
+                                done
+                                if [ "$_psi_xp_ok" -eq 1 ]; then
+                                    _psi_xml_cnt="$_psi_xcnt"
+                                    _psi_xml_recs="$_pxp_recs"
+                                fi
+                            fi
+                            ;;
+                    esac
+                    ;;
+            esac
+        fi
+    fi
+
     for _psi_if in $(ifconfig -l 2>/dev/null); do
         _psi_ifout=$(ifconfig "$_psi_if" 2>/dev/null || true)
         [ -n "$_psi_ifout" ] || continue
@@ -344,8 +448,19 @@ EOF
         [ -n "$_psi_mac" ] || continue
         # Prefer explicit IPv4 from baseline XML (so a VIP ordered first on FreeBSD never masquerades as primary IP).
         _psi_xml_ip=""
-        if [ -n "$_psi_xml" ] && [ -r "$_psi_xml" ]; then
-            _psi_xml_ip=$(xml sel -t -v "//interfaces/*[if='$_psi_if']/ipaddr" "$_psi_xml" 2>/dev/null | head -n 1 || true)
+        if [ "$_psi_xml_cnt" -gt 0 ]; then
+            _pxp_rest="$_psi_xml_recs"
+            _psi_ri=1
+            while [ "$_psi_ri" -le "$_psi_xml_cnt" ]; do
+                _pfctx_xml_recs_pop "$_psi_ri" "$_psi_xml_cnt"
+                _psi_mif="${_pxp_rec%%"$PFCTX_FS"*}"
+                if [ "$_psi_mif" = "$_psi_if" ]; then
+                    _psi_mip="${_pxp_rec#*"$PFCTX_FS"}"
+                    _psi_xml_ip="${_psi_mip%%"$_psi_nl"*}"
+                    break
+                fi
+                _psi_ri=$((_psi_ri + 1))
+            done
         fi
         _psi_want_xml_ip=0
         pfctx_net_valid_ipv4 "${_psi_xml_ip:-}" && _psi_want_xml_ip=1
@@ -372,7 +487,7 @@ EOF
             _psi_mask="$_psi_first_mask"
         fi
         _psi_dhcp=0
-        pfctx_net_xml_is_dhcp "$_psi_xml" "$_psi_if" "" && _psi_dhcp=1
+        _pfctx_net_ip_is_dynamic "$_psi_xml_ip" && _psi_dhcp=1
         printf '%s|%s|%s|%s|%s|%s|%s\n' \
             "$_psi_if" "$_psi_mac" "$_psi_flags" "$_psi_descr" "$_psi_ip" "$_psi_mask" "$_psi_dhcp" \
             >> "$PFCTX_NET_SNAPSHOT_DIR/ifaces.snap"
@@ -1013,23 +1128,39 @@ pfctx_net_reconcile_gateway() {
     _prg_pre_gwblock="${3:-}"
     _prg_gw_set="${4:-0}"
     [ -n "$_prg_xml" ] && [ -r "$_prg_xml" ] || return 0
-    _prg_wan_cnt=$(xml sel -t -v "count(//interfaces/wan)" "$_prg_xml" 2>/dev/null || echo "0")
+    _prg_pack=$(xml sel -t \
+        -v "count(//interfaces/wan)" -o "$PFCTX_FS" \
+        -v "count(//gateways/gateway_item[name='WANGW']/disabled)" -o "$PFCTX_FS" \
+        -v "//interfaces/wan/ipaddr[1]" -o "$PFCTX_FS" \
+        -v "//gateways/defaultgw4[1]" -o "$PFCTX_FS" \
+        -v "//gateways/gateway_item[name='WANGW']/gateway[1]" -o "${PFCTX_FS}END" \
+        "$_prg_xml" 2>/dev/null) || return 0
+    case "$_prg_pack" in
+        *"$PFCTX_FS"*"$PFCTX_FS"*"$PFCTX_FS"*"$PFCTX_FS"*"$PFCTX_FS"END)
+            _prg_pack="${_prg_pack%"${PFCTX_FS}END"}"
+            _prg_wan_cnt="${_prg_pack%%"$PFCTX_FS"*}"; _prg_pack="${_prg_pack#*"$PFCTX_FS"}"
+            _prg_dis_cnt="${_prg_pack%%"$PFCTX_FS"*}"; _prg_pack="${_prg_pack#*"$PFCTX_FS"}"
+            _prg_wan_ip="${_prg_pack%%"$PFCTX_FS"*}"; _prg_pack="${_prg_pack#*"$PFCTX_FS"}"
+            _prg_defgw4="${_prg_pack%%"$PFCTX_FS"*}"; _prg_want="${_prg_pack#*"$PFCTX_FS"}"
+            ;;
+        *) return 0 ;;
+    esac
+    case "$_prg_want" in *"$PFCTX_FS"*) return 0 ;; esac
+    [ -n "$_prg_wan_cnt" ] && [ -n "$_prg_dis_cnt" ] || return 0
+    case "${_prg_wan_cnt}${_prg_dis_cnt}" in
+        *[!0-9]*) return 0 ;;
+    esac
+    _prg_nl='
+'
+    _prg_wan_ip="${_prg_wan_ip%%"$_prg_nl"*}"
+    _prg_defgw4="${_prg_defgw4%%"$_prg_nl"*}"
+    _prg_want="${_prg_want%%"$_prg_nl"*}"
     [ "$_prg_wan_cnt" = "1" ] || return 0
-
-    if pfctx_net_xml_is_dhcp "$_prg_xml" "" "wan"; then
-        return 0
-    fi
-    _prg_wan_ip=$(xml sel -t -v "//interfaces/wan/ipaddr" "$_prg_xml" 2>/dev/null | head -n 1 || true)
+    _pfctx_net_ip_is_dynamic "$_prg_wan_ip" && return 0
     pfctx_net_valid_ipv4 "$_prg_wan_ip" || return 0
-
-    _prg_defgw4=$(xml sel -t -v "//gateways/defaultgw4" "$_prg_xml" 2>/dev/null | head -n 1 || true)
     [ "$_prg_defgw4" = "WANGW" ] || return 0
-
     # Respect explicitly disabled WANGW gateway in config.xml (D-13).
-    _prg_dis_cnt=$(pfctx_xml_count "//gateways/gateway_item[name='WANGW']/disabled" "$_prg_xml" || echo "0")
-    [ "${_prg_dis_cnt:-0}" -eq 0 ] 2>/dev/null || return 0
-
-    _prg_want=$(xml sel -t -v "//gateways/gateway_item[name='WANGW']/gateway" "$_prg_xml" 2>/dev/null | head -n 1 || true)
+    [ "$_prg_dis_cnt" -eq 0 ] || return 0
     pfctx_net_valid_ipv4 "$_prg_want" || return 0
 
     _prg_actual=$(pfctx_net_get_default_gw)
@@ -1175,6 +1306,43 @@ _pfctx_dns_trim() {
     printf '%s' "${1:-}" | tr '\r\n' '  ' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
 }
 
+# Resolve one per-interface context variable: ETH<idx>_<suffix>, else ETHERNET<idx>_<suffix>.
+# Both index (digits only) and suffix ([A-Za-z0-9_]+) are validated before eval; an empty or
+# invalid index or suffix returns immediately with both PFCTX_CTX_VAL and PFCTX_CTX_SRC empty.
+# Args: $1 - interface index, $2 - suffix (e.g. MAC, IP, MASK, GATEWAY, TYPE, DNS), $3 - "trim" to
+# trim whitespace before the emptiness test (a blank ETH value then falls back to ETHERNET); default: no trim.
+# Output (globals, no subshell): PFCTX_CTX_VAL - resolved value (or empty); PFCTX_CTX_SRC - "ETH" if the
+# ETH variable supplied a non-empty value, "ETHERNET" otherwise (including when both variables are empty),
+# or "" when $1/$2 fails validation. Returns: 0.
+pfctx_ctx_get() {
+    _pcg_idx="${1:-}"
+    _pcg_suf="${2:-}"
+    _pcg_trim="${3:-}"
+    PFCTX_CTX_VAL=""
+    PFCTX_CTX_SRC=""
+    case "$_pcg_idx" in ''|*[!0-9]*) return 0 ;; esac
+    case "$_pcg_suf" in ''|*[!A-Za-z0-9_]*) return 0 ;; esac
+    eval "_pcg_v=\${ETH${_pcg_idx}_${_pcg_suf}:-}"
+    [ "$_pcg_trim" = "trim" ] && _pcg_v=$(_pfctx_dns_trim "$_pcg_v")
+    if [ -n "$_pcg_v" ]; then
+        PFCTX_CTX_SRC="ETH"
+    else
+        PFCTX_CTX_SRC="ETHERNET"
+        eval "_pcg_v=\${ETHERNET${_pcg_idx}_${_pcg_suf}:-}"
+        [ "$_pcg_trim" = "trim" ] && _pcg_v=$(_pfctx_dns_trim "$_pcg_v")
+    fi
+    PFCTX_CTX_VAL="$_pcg_v"
+    return 0
+}
+
+# List sorted unique numeric indices declared across ETHx_* and ETHERNETx_* context variables.
+# Args: none. Output: one integer index per line on stdout. Returns: 0.
+pfctx_ctx_eth_indices() {
+    set | sed -n \
+        -e 's/^ETH\([0-9][0-9]*\)_[A-Za-z0-9_]*=.*/\1/p' \
+        -e 's/^ETHERNET\([0-9][0-9]*\)_[A-Za-z0-9_]*=.*/\1/p' | sort -nu
+}
+
 # Collect, prioritize, validate, and deduplicate DNS servers from ETHx_DNS / ETHERNETx_DNS.
 # Priority:
 #   1. Within each interface index i: non-empty trimmed ETHi_DNS overrides ETHERNETi_DNS.
@@ -1200,17 +1368,11 @@ pfctx_dns_collect() {
     _pdc_wan_idxs=""
     _pdc_other_idxs=""
     for _pdc_i in $_pdc_indices; do
-        # The index goes into eval below: accept digits only.
+        # Filter non-numeric tokens before ordering into $_pdc_ordered (pfctx_ctx_get also validates the index).
         case "$_pdc_i" in ''|*[!0-9]*) continue ;; esac
         _pdc_type=""
-        eval "_pdc_t1=\${ETH${_pdc_i}_TYPE:-}"
-        eval "_pdc_t2=\${ETHERNET${_pdc_i}_TYPE:-}"
-        _pdc_t1=$(_pfctx_dns_trim "$_pdc_t1" | tr '[:upper:]' '[:lower:]')
-        if [ -n "$_pdc_t1" ]; then
-            _pdc_type="$_pdc_t1"
-        else
-            _pdc_type=$(_pfctx_dns_trim "$_pdc_t2" | tr '[:upper:]' '[:lower:]')
-        fi
+        pfctx_ctx_get "$_pdc_i" TYPE trim
+        _pdc_type=$(printf '%s' "$PFCTX_CTX_VAL" | tr '[:upper:]' '[:lower:]')
         # WAN_IF (validated by ContextOnly) names the WAN NIC; without it ETHx_TYPE=wan does.
         if { [ -n "${PFCTX_DNS_WAN_IDX:-}" ] && [ "$_pdc_i" = "$PFCTX_DNS_WAN_IDX" ]; } \
             || { [ -z "${PFCTX_DNS_WAN_IDX:-}" ] && [ "$_pdc_type" = "wan" ]; }; then
@@ -1227,14 +1389,8 @@ pfctx_dns_collect() {
     case "$-" in *f*) _pdc_had_f=1 ;; *) _pdc_had_f=0 ;; esac
     set -f
     for _pdc_i in $_pdc_ordered; do
-        eval "_pdc_v1=\${ETH${_pdc_i}_DNS:-}"
-        _pdc_v1=$(_pfctx_dns_trim "$_pdc_v1")
-        if [ -n "$_pdc_v1" ]; then
-            _pdc_raw="$_pdc_v1"
-        else
-            eval "_pdc_v2=\${ETHERNET${_pdc_i}_DNS:-}"
-            _pdc_raw=$(_pfctx_dns_trim "$_pdc_v2")
-        fi
+        pfctx_ctx_get "$_pdc_i" DNS trim
+        _pdc_raw="$PFCTX_CTX_VAL"
         [ -n "$_pdc_raw" ] || continue
 
         _pdc_old_ifs="$IFS"
@@ -1293,37 +1449,84 @@ _pfctx_dns_csv_has() {
     return 1
 }
 
+# Read DNS policy fields (dnsallowoverride, dnsmasq/unbound settings, dnslocalhost, domain) in one xml sel call.
+# Validates exact 10 FS delimiters + FS+END sentinel fail-closed so truncated or malformed values never shift fields.
+# Args: $1 - XML config path. Sets: _pdp_dao, _pdp_dm, _pdp_ub, _pdp_edns, _pdp_loc, _pdp_dport,
+#       _pdp_difaces, _pdp_uport, _pdp_uifaces, _pdp_dom. Returns: 0 on success, 1 on XML/truncation error.
+_pfctx_dns_read_xml_policy() {
+    _pdp_xml="${1:-}"
+    [ -n "$_pdp_xml" ] && [ -r "$_pdp_xml" ] || return 1
+    _pdp_pack=$(xml sel -t \
+        -v "count(//system/dnsallowoverride)" -o "$PFCTX_FS" \
+        -v "count(//dnsmasq/enable)" -o "$PFCTX_FS" \
+        -v "count(//unbound/enable)" -o "$PFCTX_FS" \
+        -v "count(//unbound/edns)" -o "$PFCTX_FS" \
+        -v "//system/dnslocalhost[1]" -o "$PFCTX_FS" \
+        -v "//dnsmasq/port[1]" -o "$PFCTX_FS" \
+        -v "//dnsmasq/interface[1]" -o "$PFCTX_FS" \
+        -v "//unbound/port[1]" -o "$PFCTX_FS" \
+        -v "//unbound/active_interface[1]" -o "$PFCTX_FS" \
+        -v "//system/domain[1]" -o "${PFCTX_FS}END" \
+        "$_pdp_xml" 2>/dev/null) || return 1
+    case "$_pdp_pack" in
+        *"$PFCTX_FS"*"$PFCTX_FS"*"$PFCTX_FS"*"$PFCTX_FS"*"$PFCTX_FS"*"$PFCTX_FS"*"$PFCTX_FS"*"$PFCTX_FS"*"$PFCTX_FS"*"$PFCTX_FS"END)
+            _pdp_pack="${_pdp_pack%"${PFCTX_FS}END"}"
+            _pdp_dao="${_pdp_pack%%"$PFCTX_FS"*}"; _pdp_pack="${_pdp_pack#*"$PFCTX_FS"}"
+            _pdp_dm="${_pdp_pack%%"$PFCTX_FS"*}"; _pdp_pack="${_pdp_pack#*"$PFCTX_FS"}"
+            _pdp_ub="${_pdp_pack%%"$PFCTX_FS"*}"; _pdp_pack="${_pdp_pack#*"$PFCTX_FS"}"
+            _pdp_edns="${_pdp_pack%%"$PFCTX_FS"*}"; _pdp_pack="${_pdp_pack#*"$PFCTX_FS"}"
+            _pdp_loc="${_pdp_pack%%"$PFCTX_FS"*}"; _pdp_pack="${_pdp_pack#*"$PFCTX_FS"}"
+            _pdp_dport="${_pdp_pack%%"$PFCTX_FS"*}"; _pdp_pack="${_pdp_pack#*"$PFCTX_FS"}"
+            _pdp_difaces="${_pdp_pack%%"$PFCTX_FS"*}"; _pdp_pack="${_pdp_pack#*"$PFCTX_FS"}"
+            _pdp_uport="${_pdp_pack%%"$PFCTX_FS"*}"; _pdp_pack="${_pdp_pack#*"$PFCTX_FS"}"
+            _pdp_uifaces="${_pdp_pack%%"$PFCTX_FS"*}"; _pdp_dom="${_pdp_pack#*"$PFCTX_FS"}"
+            ;;
+        *) return 1 ;;
+    esac
+    case "$_pdp_dom" in
+        *"$PFCTX_FS"*) return 1 ;;
+    esac
+    [ -n "$_pdp_dao" ] && [ -n "$_pdp_dm" ] && [ -n "$_pdp_ub" ] && [ -n "$_pdp_edns" ] || return 1
+    case "${_pdp_dao}${_pdp_dm}${_pdp_ub}${_pdp_edns}" in
+        *[!0-9]*) return 1 ;;
+    esac
+    _pdp_nl='
+'
+    _pdp_loc="${_pdp_loc%%"$_pdp_nl"*}"
+    _pdp_dport="${_pdp_dport%%"$_pdp_nl"*}"
+    _pdp_difaces="${_pdp_difaces%%"$_pdp_nl"*}"
+    _pdp_uport="${_pdp_uport%%"$_pdp_nl"*}"
+    _pdp_uifaces="${_pdp_uifaces%%"$_pdp_nl"*}"
+    _pdp_dom="${_pdp_dom%%"$_pdp_nl"*}"
+    return 0
+}
+
+# Evaluate pfSense loopback resolver rule from already-loaded _pdp_* policy globals (0 xml calls).
+# Args: none. Returns: 0 if 127.0.0.1/::1 belong in resolv.conf, 1 otherwise.
+_pfctx_dns_local_resolver_from_policy() {
+    [ "$_pdp_loc" = "remote" ] && return 1
+    if [ "$_pdp_dm" -ge 1 ]; then
+        _pdl_dp="${_pdp_dport:-53}"
+        _pdl_di="${_pdp_difaces:-lo0}"
+        if [ "$_pdl_dp" = "53" ] && _pfctx_dns_csv_has "$_pdl_di" "lo0"; then
+            return 0
+        fi
+    fi
+    if [ "$_pdp_ub" -ge 1 ]; then
+        _pdl_up="${_pdp_uport:-53}"
+        _pdl_ui="${_pdp_uifaces:-all}"
+        if [ "$_pdl_up" = "53" ] && { _pfctx_dns_csv_has "$_pdl_ui" "all" || _pfctx_dns_csv_has "$_pdl_ui" "lo0"; }; then
+            return 0
+        fi
+    fi
+    return 1
+}
+
 # Mirror pfSense get_dns_nameservers() loopback check (etc/inc/system.inc lines 1979-1989).
 # Args: $1 - XML config path. Returns: 0 if 127.0.0.1/::1 belong in resolv.conf, 1 if inactive, 2 on XML/read error.
 pfctx_dns_local_resolver_active() {
-    _pdl_xml="${1:-}"
-    [ -n "$_pdl_xml" ] && [ -r "$_pdl_xml" ] || return 2
-    _pdl_loc=$(xml sel -t -v "//system/dnslocalhost" "$_pdl_xml" 2>/dev/null | head -n 1 || true)
-    [ "$_pdl_loc" = "remote" ] && return 1
-
-    _pdl_dm=$(pfctx_xml_count "//dnsmasq/enable" "$_pdl_xml") || return 2
-    if [ "$_pdl_dm" -ge 1 ]; then
-        _pdl_dport=$(xml sel -t -v "//dnsmasq/port" "$_pdl_xml" 2>/dev/null | head -n 1 || true)
-        [ -n "$_pdl_dport" ] || _pdl_dport="53"
-        _pdl_difaces=$(xml sel -t -v "//dnsmasq/interface" "$_pdl_xml" 2>/dev/null | head -n 1 || true)
-        [ -n "$_pdl_difaces" ] || _pdl_difaces="lo0"
-        if [ "$_pdl_dport" = "53" ] && _pfctx_dns_csv_has "$_pdl_difaces" "lo0"; then
-            return 0
-        fi
-    fi
-
-    _pdl_ub=$(pfctx_xml_count "//unbound/enable" "$_pdl_xml") || return 2
-    if [ "$_pdl_ub" -ge 1 ]; then
-        _pdl_uport=$(xml sel -t -v "//unbound/port" "$_pdl_xml" 2>/dev/null | head -n 1 || true)
-        [ -n "$_pdl_uport" ] || _pdl_uport="53"
-        _pdl_uifaces=$(xml sel -t -v "//unbound/active_interface" "$_pdl_xml" 2>/dev/null | head -n 1 || true)
-        [ -n "$_pdl_uifaces" ] || _pdl_uifaces="all"
-        if [ "$_pdl_uport" = "53" ] && { _pfctx_dns_csv_has "$_pdl_uifaces" "all" || _pfctx_dns_csv_has "$_pdl_uifaces" "lo0"; }; then
-            return 0
-        fi
-    fi
-
-    return 1
+    _pfctx_dns_read_xml_policy "${1:-}" || return 2
+    _pfctx_dns_local_resolver_from_policy
 }
 
 # Read dynamic DHCP/PPP nameservers or search domains from $1/${2}* regular non-symlink files.
@@ -1364,20 +1567,16 @@ pfctx_dns_render_resolvconf() {
     _pdr_vardir="${3:-/var/etc}"
     [ -n "$_pdr_xml" ] && [ -r "$_pdr_xml" ] || return 1
 
-    _pdr_loc=$(xml sel -t -v "//system/dnslocalhost" "$_pdr_xml" 2>/dev/null | head -n 1 || true)
-    _pdr_dao=$(pfctx_xml_count "//system/dnsallowoverride" "$_pdr_xml") || return 1
-    _pdr_dom=$(xml sel -t -v "//system/domain" "$_pdr_xml" 2>/dev/null | head -n 1 || true)
-    _pdr_dom=$(_pfctx_dns_trim "$_pdr_dom")
+    _pfctx_dns_read_xml_policy "$_pdr_xml" || return 1
+    _pdr_loc="$_pdp_loc"
+    _pdr_dao="$_pdp_dao"
+    _pdr_dom=$(_pfctx_dns_trim "$_pdp_dom")
 
     _pdr_ns_seen=""
     _pdr_lines=""
     _pdr_ns_cnt=0
 
-    _pdr_loc_rc=0
-    pfctx_dns_local_resolver_active "$_pdr_xml" || _pdr_loc_rc=$?
-    if [ "$_pdr_loc_rc" -eq 2 ]; then
-        return 1
-    elif [ "$_pdr_loc_rc" -eq 0 ]; then
+    if _pfctx_dns_local_resolver_from_policy; then
         _pdr_ns_seen="127.0.0.1 ::1"
         _pdr_lines="nameserver 127.0.0.1
 nameserver ::1"
@@ -1427,15 +1626,7 @@ search ${_pdr_sd}"
 search ${_pdr_dom}"
     fi
 
-    _pdr_ub_cnts=$(xml sel -t -v "count(//unbound/enable)" -o " " -v "count(//unbound/edns)" "$_pdr_xml" 2>/dev/null) || return 1
-    IFS=' ' read -r _pdr_ub_en _pdr_ub_edns _pdr_ub_extra <<EOF
-$_pdr_ub_cnts
-EOF
-    [ -z "$_pdr_ub_extra" ] && [ -n "$_pdr_ub_en" ] && [ -n "$_pdr_ub_edns" ] || return 1
-    case "${_pdr_ub_en}${_pdr_ub_edns}" in
-        *[!0-9]*) return 1 ;;
-    esac
-    if [ "$_pdr_ub_en" -ge 1 ] && [ "$_pdr_ub_edns" -ge 1 ]; then
+    if [ "$_pdp_ub" -ge 1 ] && [ "$_pdp_edns" -ge 1 ]; then
         _pdr_lines="${_pdr_lines}
 options edns0"
     fi
@@ -1475,16 +1666,8 @@ pfctx_dns_resolv_matches() {
     done)
     [ "$_prm_cur_norm" = "$_prm_full" ] && return 0
 
-    _prm_loc=$(xml sel -t -v "//system/dnslocalhost" "$_prm_xml" 2>/dev/null | head -n 1 || true)
-    _prm_cnts=$(xml sel -t -v "count(//unbound/enable)" -o " " -v "count(//dnsmasq/enable)" "$_prm_xml" 2>/dev/null) || return 1
-    IFS=' ' read -r _prm_ub _prm_dm _prm_extra <<EOF
-$_prm_cnts
-EOF
-    [ -z "$_prm_extra" ] && [ -n "$_prm_ub" ] && [ -n "$_prm_dm" ] || return 1
-    case "${_prm_ub}${_prm_dm}" in
-        *[!0-9]*) return 1 ;;
-    esac
-    if [ "$_prm_loc" != "local" ] && [ "$_prm_ub" -eq 0 ] && [ "$_prm_dm" -eq 0 ]; then
+    _pfctx_dns_read_xml_policy "$_prm_xml" || return 1
+    if [ "$_pdp_loc" != "local" ] && [ "$_pdp_ub" -eq 0 ] && [ "$_pdp_dm" -eq 0 ]; then
         _prm_dyn_ns=$(_pfctx_dns_read_dynamic_dir "$_prm_vardir" "nameserver_" "ip")
         _prm_dyn_sd=$(_pfctx_dns_read_dynamic_dir "$_prm_vardir" "searchdomain_" "domain")
         if [ -z "$_prm_dyn_ns" ] && [ -z "$_prm_dyn_sd" ]; then
@@ -1546,6 +1729,39 @@ pfctx_dns_apply_resolvconf() {
     return 1
 }
 
+# Read count(//system), count(//system/dnsserver), and all //system/dnsserver text nodes in one xml sel call.
+# Uses RS record delimiters and trailing RS+END sentinel so 0 elements exit 0, empty <dnsserver/>
+# and embedded/trailing newlines are preserved verbatim, and truncated output fails closed.
+# Args: $1 - XML file path. Sets: _pds_sys_cnt, _pds_cnt, _pds_recs. Returns: 0 on valid pack, 1 on error.
+_pfctx_dns_read_servers_pack() {
+    _pds_xml="${1:-}"
+    _pds_sys_cnt=""
+    _pds_cnt=""
+    _pds_recs=""
+    [ -n "$_pds_xml" ] && [ -r "$_pds_xml" ] || return 1
+    _pds_raw=$(xml sel -t \
+        -v "count(//system)" -o " " -v "count(//system/dnsserver)" \
+        -m "//system/dnsserver" -o "$PFCTX_RS" -v "." \
+        -b -o "${PFCTX_RS}END" \
+        "$_pds_xml" 2>/dev/null) || return 1
+    case "$_pds_raw" in
+        *"$PFCTX_RS"END) _pds_body="${_pds_raw%"${PFCTX_RS}END"}" ;;
+        *) return 1 ;;
+    esac
+    _pds_hdr="${_pds_body%%"$PFCTX_RS"*}"
+    _pds_extra=""
+    IFS=' ' read -r _pds_sys_cnt _pds_cnt _pds_extra <<EOF
+$_pds_hdr
+EOF
+    [ -z "$_pds_extra" ] && [ -n "$_pds_sys_cnt" ] && [ -n "$_pds_cnt" ] || return 1
+    case "${_pds_sys_cnt}${_pds_cnt}" in
+        *[!0-9]*) return 1 ;;
+    esac
+    _pfctx_xml_recs_verify "$_pds_body" "$_pds_hdr" "$_pds_cnt" || return 1
+    _pds_recs="$_pxp_recs"
+    return 0
+}
+
 # Reconcile //system/dnsserver elements in $xml_path with space-separated $dns_list without
 # modifying <dnsallowoverride>, <dnslocalhost>, <domain>, <dns*gw>, <dns*host>, <unbound>, <dnsmasq>, or <dhcpd>.
 # Args: $1 - target XML file (typically $backup_xml_file), $2 - space-separated DNS IP list.
@@ -1555,7 +1771,9 @@ pfctx_dns_xml_update_servers() {
     _pxu_list="${2:-}"
     [ -n "$_pxu_list" ] || return 2
 
-    _pxu_cur_cnt=$(pfctx_xml_count "//system/dnsserver" "$_pxu_xml") || return 1
+    _pfctx_dns_read_servers_pack "$_pxu_xml" || return 1
+    _pxu_cur_cnt="$_pds_cnt"
+    _pxu_sys_cnt="$_pds_sys_cnt"
 
     # shellcheck disable=SC2086 # Intentional word splitting of a list of validated addresses.
     set -- $_pxu_list
@@ -1563,10 +1781,11 @@ pfctx_dns_xml_update_servers() {
     _pxu_match=0
     if [ "$_pxu_cur_cnt" = "$_pxu_want_cnt" ]; then
         _pxu_match=1
+        _pxp_rest="$_pds_recs"
         _pxu_idx=1
         for _pxu_srv in "$@"; do
-            _pxu_val=$(xml sel -t -v "//system/dnsserver[${_pxu_idx}]" "$_pxu_xml" 2>/dev/null) || return 1
-            _pxu_val_trim=$(_pfctx_dns_trim "$_pxu_val")
+            _pfctx_xml_recs_pop "$_pxu_idx" "$_pxu_cur_cnt"
+            _pxu_val_trim=$(_pfctx_dns_trim "$_pxp_rec")
             _pxu_val_cmp="$_pxu_val_trim"
             if _pxu_val_norm=$(pfctx_dns_valid_ip "$_pxu_val_trim" 2>/dev/null); then
                 _pxu_val_cmp="$_pxu_val_norm"
@@ -1590,9 +1809,7 @@ pfctx_dns_xml_update_servers() {
         done
         xml ed "$@" "$_pxu_xml" >/dev/null 2>&1 || _pxu_ed_ok=0
     else
-        if [ "$(pfctx_xml_count "//system" "$_pxu_xml" || echo "0")" -lt 1 ]; then
-            return 1
-        fi
+        [ "$_pxu_sys_cnt" -ge 1 ] || return 1
         set -- -L -d "//system/dnsserver"
         for _pxu_srv in $_pxu_list; do
             set -- "$@" -s "//system" -t elem -n "dnsserver" -v "$_pxu_srv"
@@ -1601,12 +1818,14 @@ pfctx_dns_xml_update_servers() {
     fi
     [ "$_pxu_ed_ok" -eq 1 ] || return 1
 
-    _pxu_post_cnt=$(pfctx_xml_count "//system/dnsserver" "$_pxu_xml") || return 1
-    [ "$_pxu_post_cnt" = "$_pxu_want_cnt" ] || return 1
+    # Post-write verification (separate xml sel pass after xml ed): compare raw text strictly.
+    _pfctx_dns_read_servers_pack "$_pxu_xml" || return 1
+    [ "$_pds_cnt" = "$_pxu_want_cnt" ] || return 1
+    _pxp_rest="$_pds_recs"
     _pxu_idx=1
     for _pxu_srv in $_pxu_list; do
-        _pxu_post_val=$(xml sel -t -v "//system/dnsserver[${_pxu_idx}]" "$_pxu_xml" 2>/dev/null) || return 1
-        [ "$_pxu_post_val" = "$_pxu_srv" ] || return 1
+        _pfctx_xml_recs_pop "$_pxu_idx" "$_pds_cnt"
+        [ "$_pxp_rec" = "$_pxu_srv" ] || return 1
         _pxu_idx=$((_pxu_idx + 1))
     done
     return 0
@@ -1687,14 +1906,13 @@ pfctx_dns_pending_clear() {
 # Read configured //system/dnsserver entries from XML file $1 cleanly without masking xml errors.
 # Args: $1 - XML file path. Output: space-separated non-empty DNS entries on stdout. Returns: 0 on success, 1 on error.
 pfctx_dns_xml_read_servers() {
-    _pxr_xml="${1:-}"
-    [ -n "$_pxr_xml" ] && [ -r "$_pxr_xml" ] || return 1
-    _pxr_cnt=$(pfctx_xml_count "//system/dnsserver" "$_pxr_xml") || return 1
+    _pfctx_dns_read_servers_pack "${1:-}" || return 1
     _pxr_list=""
+    _pxp_rest="$_pds_recs"
     _pxr_i=1
-    while [ "$_pxr_i" -le "$_pxr_cnt" ]; do
-        _pxr_val=$(xml sel -t -v "//system/dnsserver[${_pxr_i}]" "$_pxr_xml" 2>/dev/null) || return 1
-        _pxr_val=$(_pfctx_dns_trim "$_pxr_val")
+    while [ "$_pxr_i" -le "$_pds_cnt" ]; do
+        _pfctx_xml_recs_pop "$_pxr_i" "$_pds_cnt"
+        _pxr_val=$(_pfctx_dns_trim "$_pxp_rec")
         if [ -n "$_pxr_val" ]; then
             _pxr_list="${_pxr_list}${_pxr_list:+ }${_pxr_val}"
         fi

@@ -60,6 +60,7 @@ mkdir -p "$MOCK_BIN" "$INC_DIR"
 
 REAL_MV=$(command -v mv)
 REAL_SED=$(command -v sed)
+REAL_DATE=$(command -v date)
 REAL_UNAME=$(command -v uname)
 
 cat > "$INC_DIR/config.inc" <<'EOF'
@@ -104,6 +105,17 @@ EOF
 
 cat > "$MOCK_BIN/sed" <<EOF
 #!/bin/sh
+if [ "\${1:-}" = "-i" ] && [ "\${2:-}" = "" ]; then
+    shift 2
+    exec "$REAL_SED" -i "\$@"
+fi
+exec "$REAL_SED" "\$@"
+EOF
+
+# Synchronization barrier for t14/t15 (SIGTERM/SIGINT while queue-runner.sh holds PFCTX_RUN_LOCK):
+# pfctx_log always invokes date(1) inside the lock-held window (unlike sed, which the fast-path skips).
+cat > "$MOCK_BIN/date" <<EOF
+#!/bin/sh
 if [ -n "\${MOCK_QR_SIG_HOOK:-}" ] && [ -n "\${PFCTX_RUN_LOCK:-}" ]; then
     if ! "$REAL_FLOCK" -n "\$PFCTX_RUN_LOCK" true 2>/dev/null; then
         if [ -n "\${MOCK_QR_READY_FILE:-}" ] && mkdir "\${MOCK_QR_READY_FILE}.once" 2>/dev/null; then
@@ -116,11 +128,7 @@ if [ -n "\${MOCK_QR_SIG_HOOK:-}" ] && [ -n "\${PFCTX_RUN_LOCK:-}" ]; then
         fi
     fi
 fi
-if [ "\${1:-}" = "-i" ] && [ "\${2:-}" = "" ]; then
-    shift 2
-    exec "$REAL_SED" -i "\$@"
-fi
-exec "$REAL_SED" "\$@"
+exec "$REAL_DATE" "\$@"
 EOF
 
 cat > "$MOCK_BIN/mv" <<EOF
@@ -900,15 +908,9 @@ t19() {
         && ! grep -Eq '^[[:space:]]*sleep[[:space:]]+[0-9]' "$RC_SERVICE"
 }
 
-run_case() {
-    num="$1"; title="$2"; fn="$3"
-    if ( "$fn" ) > "$TMPDIR_ROOT/case_$num.out" 2>&1; then
-        report_case "$num" "$title" "PASS" "ok"
-    else
-        report_case "$num" "$title" "FAIL" "assertion_failed"
-        [ -n "${PFCTX_DEBUG:-}" ] && sed 's/^/    | /' "$TMPDIR_ROOT/case_$num.out"
-    fi
-}
+# run_case() and skip_case() come from lib_common.sh. The cases share state, so they run one by one.
+# shellcheck disable=SC2034 # Read by run_case() in lib_common.sh.
+PFCTX_CASE_JOBS=1
 
 run_case 1  "Контракт структуры: нет rc.initial/uptime/cron @reboot 180s, есть rc.d и INSTALL" t01
 run_case 2  "Штатная загрузка: неблокирующий start, ResizeZfs строго до ContextOnly, нет демона" t02

@@ -15,7 +15,7 @@
 #   $xml_file (preserving prior YES), or resets RC_RELOAD_IFACE=NO and sets
 #   XML_SYNC_FAILED=YES / CONTEXT_ERROR=YES on validation or XML errors.
 # Dependencies:
-#   etc/context.d/modules/lock.sh (pfctx_xml_count, pfctx_log), xml (xmlstarlet),
+#   etc/context.d/modules/lock.sh (pfctx_log), xml (xmlstarlet),
 #   md5 (FreeBSD) or md5sum (Linux), tr.
 # Modified system files:
 #   $backup_xml_file (WAN blockpriv/blockbogons), $LOG.
@@ -25,7 +25,7 @@
 #   Targets only //interfaces/wan (never creates missing wan or touches lan/opt*).
 # =============================================================================
 
-if ! command -v pfctx_xml_count >/dev/null 2>&1 || ! command -v pfctx_log >/dev/null 2>&1; then
+if ! command -v pfctx_log >/dev/null 2>&1; then
     for _pf_lcand in "${PFCTX_MODULES_DIR:-}/lock.sh" \
         "$(dirname -- "${PFCTL_MOD:-/etc/context.d/modules/pfctl.sh}")/lock.sh" \
         "/etc/context.d/modules/lock.sh" \
@@ -36,7 +36,7 @@ if ! command -v pfctx_xml_count >/dev/null 2>&1 || ! command -v pfctx_log >/dev/
             break
         fi
     done
-    if ! command -v pfctx_log >/dev/null 2>&1 || ! command -v pfctx_xml_count >/dev/null 2>&1; then
+    if ! command -v pfctx_log >/dev/null 2>&1; then
         printf 'pfcontext: ERROR: unable to load modules/lock.sh for pfctl.sh\n' >&2
         # shellcheck disable=SC2317 # Return when sourced, otherwise exit on a missing lock helper.
         return 1 2>/dev/null || exit 1
@@ -76,60 +76,157 @@ _pfctl_iface_hash() {
     printf '%s' "$_pfctl_md5"
 }
 
-# Reconcile a single boolean XML flag element (<blockpriv/> or <blockbogons/>) on //interfaces/$_pfctl_target_if.
-# Args: $1 - element tag name, $2 - desired value (YES|NO), $3 - context variable label. Returns: 0 on success, 1 on error.
-_pfctl_reconcile_flag() {
-    _pfctl_tag="$1"
-    _pfctl_want="$2"
-    _pfctl_var="$3"
-    _pfctl_xpath="//interfaces/$_pfctl_target_if/$_pfctl_tag"
-    _pfctl_cur_cnt=""
+# Read WAN, blockpriv, and blockbogons element counts in a single xml sel call.
+# Uses count(...) expressions so fault-injection mocks matching count() continue to match.
+# Args: $1 - XML file path. Sets: _pfctl_c_wan, _pfctl_c_priv, _pfctl_c_bogon. Returns: 0 on valid integers, 1 otherwise.
+_pfctl_read_counts() {
+    _prc_file="$1"
+    _pfctl_c_wan=""
+    _pfctl_c_priv=""
+    _pfctl_c_bogon=""
+    [ -n "$_prc_file" ] && [ -r "$_prc_file" ] || return 1
+    _prc_out=""
+    _prc_rc=0
+    _prc_out=$(xml sel -t \
+        -v "count(//interfaces/$_pfctl_target_if)" -o " " \
+        -v "count(//interfaces/$_pfctl_target_if/blockpriv)" -o " " \
+        -v "count(//interfaces/$_pfctl_target_if/blockbogons)" \
+        "$_prc_file" 2>/dev/null) || _prc_rc=$?
+    [ "$_prc_rc" -eq 0 ] || return 1
+    # Only digits and blanks are valid: a multi-line or garbled output is rejected before it is split below
+    # (read would take just the first line and hide the rest).
+    case "$_prc_out" in
+        *[!0-9' ']*) return 1 ;;
+    esac
+    _prc_extra=""
+    IFS=' ' read -r _pfctl_c_wan _pfctl_c_priv _pfctl_c_bogon _prc_extra <<EOF
+$_prc_out
+EOF
+    [ -z "$_prc_extra" ] && [ -n "$_pfctl_c_wan" ] && [ -n "$_pfctl_c_priv" ] && [ -n "$_pfctl_c_bogon" ] || return 1
+    case "${_pfctl_c_wan}${_pfctl_c_priv}${_pfctl_c_bogon}" in
+        *[!0-9]*) return 1 ;;
+    esac
+    return 0
+}
 
-    if ! _pfctl_cur_cnt=$(pfctx_xml_count "$_pfctl_xpath" "$backup_xml_file"); then
-        pfctx_log "ERROR" "pfctl.sh" "ERROR" 1 "ERROR: failed to read $_pfctl_tag count from $backup_xml_file"
-        return 1
-    fi
-
-    case "$_pfctl_want" in
-        YES)
-            if [ "$_pfctl_cur_cnt" -eq 1 ]; then
-                pfctx_log "INFO" "pfctl.sh" "UNCHANGED" 0 "$_pfctl_var ($_pfctl_want) already configured as single <$_pfctl_tag/> on $_pfctl_target_if"
-                return 0
-            elif [ "$_pfctl_cur_cnt" -eq 0 ]; then
-                if ! xml ed -L -s "//interfaces/$_pfctl_target_if" -t elem -n "$_pfctl_tag" -v "" "$backup_xml_file" >/dev/null 2>&1; then
-                    pfctx_log "ERROR" "pfctl.sh" "ERROR" 1 "ERROR: xml ed failed adding <$_pfctl_tag/> to $_pfctl_target_if"
-                    return 1
-                fi
-            else
-                if ! xml ed -L -d "$_pfctl_xpath" -s "//interfaces/$_pfctl_target_if" -t elem -n "$_pfctl_tag" -v "" "$backup_xml_file" >/dev/null 2>&1; then
-                    pfctx_log "ERROR" "pfctl.sh" "ERROR" 1 "ERROR: xml ed failed deduplicating <$_pfctl_tag/> on $_pfctl_target_if"
-                    return 1
-                fi
-            fi
-            _pfctl_post_cnt=""
-            if ! _pfctl_post_cnt=$(pfctx_xml_count "$_pfctl_xpath" "$backup_xml_file") || [ "$_pfctl_post_cnt" -ne 1 ]; then
-                pfctx_log "ERROR" "pfctl.sh" "ERROR" 1 "ERROR: post-write verification failed for <$_pfctl_tag/> on $_pfctl_target_if (count=${_pfctl_post_cnt:-err})"
-                return 1
-            fi
-            pfctx_log "INFO" "pfctl.sh" "CHANGED" 0 "$_pfctl_var ($_pfctl_want) applied to $_pfctl_target_if (count=$_pfctl_post_cnt)"
+# Load the per-flag state used by _pfctl_reconcile_flags, so one loop serves both flags.
+# Args: $1 - flag key (priv or bogon). Uses: _pfctl_priv_val/_pfctl_bogon_val, _pfctl_pre_* (counts before the
+# edit, saved by the caller) and _pfctl_c_priv/_pfctl_c_bogon (latest counts read).
+# Sets: _pfctl_cur_tag (XML element), _pfctl_cur_name (context variable), _pfctl_cur_val (YES|NO),
+# _pfctl_cur_pre and _pfctl_cur_post (count before the edit and the latest count).
+_pfctl_flag_load() {
+    case "$1" in
+        priv)
+            _pfctl_cur_tag="blockpriv"; _pfctl_cur_name="BLOCK_PRIVATE_NETWORKS"
+            _pfctl_cur_val="$_pfctl_priv_val"; _pfctl_cur_pre="$_pfctl_pre_priv"; _pfctl_cur_post="$_pfctl_c_priv"
             ;;
-        NO)
-            if [ "$_pfctl_cur_cnt" -eq 0 ]; then
-                pfctx_log "INFO" "pfctl.sh" "UNCHANGED" 0 "No $_pfctl_var ($_pfctl_want), <$_pfctl_tag/> already absent on $_pfctl_target_if"
-                return 0
-            fi
-            if ! xml ed -L -d "$_pfctl_xpath" "$backup_xml_file" >/dev/null 2>&1; then
-                pfctx_log "ERROR" "pfctl.sh" "ERROR" 1 "ERROR: xml ed failed removing <$_pfctl_tag/> from $_pfctl_target_if"
-                return 1
-            fi
-            _pfctl_post_cnt=""
-            if ! _pfctl_post_cnt=$(pfctx_xml_count "$_pfctl_xpath" "$backup_xml_file") || [ "$_pfctl_post_cnt" -ne 0 ]; then
-                pfctx_log "ERROR" "pfctl.sh" "ERROR" 1 "ERROR: post-delete verification failed for <$_pfctl_tag/> on $_pfctl_target_if (count=${_pfctl_post_cnt:-err})"
-                return 1
-            fi
-            pfctx_log "INFO" "pfctl.sh" "CHANGED" 0 "No $_pfctl_var ($_pfctl_want), removed <$_pfctl_tag/> from $_pfctl_target_if"
+        *)
+            _pfctl_cur_tag="blockbogons"; _pfctl_cur_name="BLOCK_BOGON_NETWORKS"
+            _pfctl_cur_val="$_pfctl_bogon_val"; _pfctl_cur_pre="$_pfctl_pre_bogon"; _pfctl_cur_post="$_pfctl_c_bogon"
             ;;
     esac
+}
+
+# Plan the edit of one flag element from its wanted value and its current count.
+# Args: $1 - wanted value (YES|NO), $2 - current number of elements.
+# Sets: _pfctl_fp_act (unchanged|add|dedup|remove) and _pfctl_fp_exp (count that must hold afterwards).
+_pfctl_flag_plan() {
+    _pfctl_fp_act="unchanged"
+    _pfctl_fp_exp=0
+    case "$1" in
+        YES)
+            _pfctl_fp_exp=1
+            if [ "$2" -eq 0 ]; then
+                _pfctl_fp_act="add"
+            elif [ "$2" -gt 1 ]; then
+                _pfctl_fp_act="dedup"
+            fi
+            ;;
+        NO)
+            if [ "$2" -gt 0 ]; then
+                _pfctl_fp_act="remove"
+            fi
+            ;;
+    esac
+}
+
+# Reconcile <blockpriv/> and <blockbogons/> on //interfaces/$_pfctl_target_if using at most one
+# batched xml ed -L call and one batched post-write xml sel verification pass (both flags in one pass).
+# Args: none (uses _pfctl_c_priv, _pfctl_c_bogon, _pfctl_priv_val, _pfctl_bogon_val, _pfctl_target_if).
+# Side effects: edits only the working copy $backup_xml_file; logs one line per flag via pfctx_log.
+# Returns: 0 on success, 1 on error (xml ed failed or the re-read counts differ from the expected ones).
+_pfctl_reconcile_flags() {
+    _pfctl_pre_priv="$_pfctl_c_priv"
+    _pfctl_pre_bogon="$_pfctl_c_bogon"
+    _pfctl_need_ed=0
+    _pfctl_ed_tags=""
+    set -- -L
+    for _pfctl_fk in priv bogon; do
+        _pfctl_flag_load "$_pfctl_fk"
+        _pfctl_flag_plan "$_pfctl_cur_val" "$_pfctl_cur_pre"
+        case "$_pfctl_fp_act" in
+            add)
+                set -- "$@" -s "//interfaces/$_pfctl_target_if" -t elem -n "$_pfctl_cur_tag" -v ""
+                ;;
+            dedup)
+                set -- "$@" -d "//interfaces/$_pfctl_target_if/$_pfctl_cur_tag" -s "//interfaces/$_pfctl_target_if" -t elem -n "$_pfctl_cur_tag" -v ""
+                ;;
+            remove)
+                set -- "$@" -d "//interfaces/$_pfctl_target_if/$_pfctl_cur_tag"
+                ;;
+            *)
+                continue
+                ;;
+        esac
+        _pfctl_need_ed=1
+        _pfctl_ed_tags="${_pfctl_ed_tags:+${_pfctl_ed_tags}, }<${_pfctl_cur_tag}/>"
+    done
+
+    if [ "$_pfctl_need_ed" -eq 1 ]; then
+        if ! xml ed "$@" "$backup_xml_file" >/dev/null 2>&1; then
+            pfctx_log "ERROR" "pfctl.sh" "ERROR" 1 "ERROR: xml ed failed updating ${_pfctl_ed_tags} on $_pfctl_target_if"
+            return 1
+        fi
+        # The batched re-read returns all three counts: every flag must now have the expected count (also the
+        # one that was not edited) and the target interface must still be unique.
+        _pfctl_post_ok=0
+        _pfctl_read_counts "$backup_xml_file" && _pfctl_post_ok=1
+        for _pfctl_fk in priv bogon; do
+            _pfctl_flag_load "$_pfctl_fk"
+            _pfctl_flag_plan "$_pfctl_cur_val" "$_pfctl_cur_pre"
+            _pfctl_bad=0
+            if [ "$_pfctl_post_ok" -ne 1 ]; then
+                [ "$_pfctl_fp_act" = "unchanged" ] || _pfctl_bad=1
+            elif [ "$_pfctl_cur_post" -ne "$_pfctl_fp_exp" ]; then
+                _pfctl_bad=1
+            fi
+            if [ "$_pfctl_bad" -eq 1 ]; then
+                if [ "$_pfctl_cur_val" = "YES" ]; then _pfctl_vk="write"; else _pfctl_vk="delete"; fi
+                pfctx_log "ERROR" "pfctl.sh" "ERROR" 1 "ERROR: post-${_pfctl_vk} verification failed for <${_pfctl_cur_tag}/> on $_pfctl_target_if (count=${_pfctl_cur_post:-err})"
+                return 1
+            fi
+        done
+        if [ "${_pfctl_c_wan:-0}" -ne 1 ]; then
+            pfctx_log "ERROR" "pfctl.sh" "ERROR" 1 "ERROR: post-write verification failed for target interface $_pfctl_target_if (count=${_pfctl_c_wan:-err})"
+            return 1
+        fi
+    fi
+
+    for _pfctl_fk in priv bogon; do
+        _pfctl_flag_load "$_pfctl_fk"
+        _pfctl_flag_plan "$_pfctl_cur_val" "$_pfctl_cur_pre"
+        if [ "$_pfctl_fp_act" = "unchanged" ]; then
+            if [ "$_pfctl_cur_val" = "YES" ]; then
+                pfctx_log "INFO" "pfctl.sh" "UNCHANGED" 0 "$_pfctl_cur_name ($_pfctl_cur_val) already configured as single <${_pfctl_cur_tag}/> on $_pfctl_target_if"
+            else
+                pfctx_log "INFO" "pfctl.sh" "UNCHANGED" 0 "No $_pfctl_cur_name ($_pfctl_cur_val), <${_pfctl_cur_tag}/> already absent on $_pfctl_target_if"
+            fi
+        elif [ "$_pfctl_cur_val" = "YES" ]; then
+            pfctx_log "INFO" "pfctl.sh" "CHANGED" 0 "$_pfctl_cur_name ($_pfctl_cur_val) applied to $_pfctl_target_if (count=$_pfctl_cur_post)"
+        else
+            pfctx_log "INFO" "pfctl.sh" "CHANGED" 0 "No $_pfctl_cur_name ($_pfctl_cur_val), removed <${_pfctl_cur_tag}/> from $_pfctl_target_if"
+        fi
+    done
     return 0
 }
 
@@ -159,25 +256,20 @@ if [ "$_pfctl_valid" -ne 1 ]; then
     CONTEXT_ERROR="YES"
     export XML_SYNC_FAILED CONTEXT_ERROR
 else
-    _pfctl_wan_cnt=""
-    if ! _pfctl_wan_cnt=$(pfctx_xml_count "//interfaces/$_pfctl_target_if" "$backup_xml_file"); then
+    if ! _pfctl_read_counts "$backup_xml_file"; then
         pfctx_log "ERROR" "pfctl.sh" "ERROR" 1 "ERROR: failed to verify target interface $_pfctl_target_if in $backup_xml_file"
         XML_SYNC_FAILED="YES"
         CONTEXT_ERROR="YES"
         export XML_SYNC_FAILED CONTEXT_ERROR
-    elif [ "$_pfctl_wan_cnt" -gt 1 ]; then
-        pfctx_log "ERROR" "pfctl.sh" "ERROR" 1 "ERROR: ambiguous target interface $_pfctl_target_if in $backup_xml_file (count=$_pfctl_wan_cnt)"
+    elif [ "$_pfctl_c_wan" -gt 1 ]; then
+        pfctx_log "ERROR" "pfctl.sh" "ERROR" 1 "ERROR: ambiguous target interface $_pfctl_target_if in $backup_xml_file (count=$_pfctl_c_wan)"
         XML_SYNC_FAILED="YES"
         CONTEXT_ERROR="YES"
         export XML_SYNC_FAILED CONTEXT_ERROR
-    elif [ "$_pfctl_wan_cnt" -eq 0 ]; then
+    elif [ "$_pfctl_c_wan" -eq 0 ]; then
         pfctx_log "WARN" "pfctl.sh" "SKIPPED" 0 "WARNING: target interface $_pfctl_target_if not found in $backup_xml_file, skipping blockpriv/blockbogons"
     else
-        if ! _pfctl_reconcile_flag "blockpriv" "$_pfctl_priv_val" "BLOCK_PRIVATE_NETWORKS"; then
-            XML_SYNC_FAILED="YES"
-            CONTEXT_ERROR="YES"
-            export XML_SYNC_FAILED CONTEXT_ERROR
-        elif ! _pfctl_reconcile_flag "blockbogons" "$_pfctl_bogon_val" "BLOCK_BOGON_NETWORKS"; then
+        if ! _pfctl_reconcile_flags; then
             XML_SYNC_FAILED="YES"
             CONTEXT_ERROR="YES"
             export XML_SYNC_FAILED CONTEXT_ERROR

@@ -481,17 +481,9 @@ EOF
 }
 
 # ---------------------------------------------------------------- 11
-# Symlink / directory pfctlcontext.pid rejected safely without clobbering target
+# A directory in place of pfctlcontext.pid is rejected safely (PFCTL=YES). The symlink variant with
+# PFCTL=NO is asserted in t19 (case A) with stricter checks, so it is not repeated here.
 t11() {
-    setup_sandbox t11a
-    printf 'KEEP-ME\n' > "$d/victim"
-    ln -s "$d/victim" "$PFPID"
-    cat > "$d/mnt/context.sh" <<'EOF'
-PFCTL="NO"
-EOF
-    rc=0; run_sandbox || rc=$?
-    [ "$rc" -eq 1 ] && [ "$(cat "$d/victim")" = "KEEP-ME" ] || return 1
-
     setup_sandbox t11b
     echo "Disabled" > "$MOCK_PFCTL_STATE_FILE"
     mkdir -p "$PFPID"
@@ -755,15 +747,9 @@ t22() {
     [ "$(pf_state)" = "Disabled" ] && [ -f "$PFPID" ] && ! grep -Eq -- '(^| )-(d|e)( |$)' "$PFCTL_LOG"
 }
 
-run_case() {
-    num="$1"; title="$2"; fn="$3"
-    if ( "$fn" ) > "$TMPDIR_ROOT/case_$num.out" 2>&1; then
-        report_case "$num" "$title" "PASS" "ok"
-    else
-        report_case "$num" "$title" "FAIL" "assertion_failed"
-        [ -n "${PFCTX_DEBUG:-}" ] && sed 's/^/    | /' "$TMPDIR_ROOT/case_$num.out"
-    fi
-}
+# run_case() and skip_case() come from lib_common.sh. The cases share state, so they run one by one.
+# shellcheck disable=SC2034 # Read by run_case() in lib_common.sh.
+PFCTX_CASE_JOBS=1
 
 run_case 1  "reload-iface.sh: PFCTL=NO/0 отключает PF и создаёт pfctlcontext.pid" t01
 run_case 2  "reload-iface.sh: PFCTL=NO при уже отключённом PF не перезаписывает PID" t02
@@ -775,7 +761,7 @@ run_case 7  "reload-iface.sh: невалидный вывод pfctl -s info от
 run_case 8  "reload-iface.sh: ошибка pfctl -d не создаёт PID и не пишет ложный успех" t08
 run_case 9  "reload-iface.sh: пост-проверка выявляет несработавший pfctl -d" t09
 run_case 10 "reload-iface.sh: ошибка и несработавший pfctl -e обрабатываются корректно" t10
-run_case 11 "reload-iface.sh: отказ при симлинке или директории pfctlcontext.pid" t11
+run_case 11 "reload-iface.sh: отказ при директории вместо pfctlcontext.pid" t11
 run_case 12 "pfctl_off: штатная работа (нет PID, Disabled, Enabled)" t12
 run_case 13 "pfctl_off: обработка ошибок pfctl -s info и pfctl -d без ложного лога" t13
 run_case 14 "pfctl_off: отказ при симлинке pfctlcontext.pid" t14

@@ -552,7 +552,9 @@ count_own_tmp() {
         sleep 0.1
         waited=$((waited + 1))
     done
-    [ -s "$slow_pidfile" ] && [ "$(count_own_tmp "$d")" -eq 1 ]
+    # The precondition must hold: the run is blocked in validation with its own temp file created.
+    # Otherwise an early exit before mktemp would pass the SIGTERM cleanup checks below vacuously.
+    [ -s "$slow_pidfile" ] && [ "$(count_own_tmp "$d")" -eq 1 ] || { kill -TERM "$child_pid" 2>/dev/null || true; exit 1; }
     kill -TERM "$child_pid" 2>/dev/null || true
     # Wait briefly for trap cleanup and also terminate helper sleep child
     if [ -s "$slow_pidfile" ]; then
@@ -788,22 +790,41 @@ count_own_tmp() {
 ) && report_case "22" "Повторный запуск после ошибки" "PASS" "recovered_then_idempotent" || report_case "22" "Повторный запуск после ошибки" "FAIL" "retry_recovery_failed"
 
 # 23: No temp/backup filename collisions when invoked multiple times within the same second
+# The real code is executed: the backup-name block of ContextOnly and the mktemp line of sync-conf.sh are
+# cut out of the sources (not re-typed here), so removing the collision loop or the random suffix fails this case.
 (
     d="$TMPDIR_ROOT/s23"; mkdir -p "$d/backup"
-    # Verify ContextOnly's backup naming formula in two concurrent sh processes inside the same second
-    name_snippet=$(sed -n '/^_ctx_ts=/,/^backup_xml_file=/{/^_ctx_ts=/p; /^backup_xml_file=/p;}' "$CONTEXT_ONLY" | sed 's|/cf/conf/backup|'"$d/backup"'|g')
-    b1=$(sh -c "$name_snippet; printf '%s' \"\$backup_xml_file\"")
-    b2=$(sh -c "$name_snippet; printf '%s' \"\$backup_xml_file\"")
+    name_snippet="$d/name_snippet.sh"
+    sed -n '/^_ctx_ts=/,/^fi$/p' "$CONTEXT_ONLY" | sed 's|/cf/conf/backup|'"$d/backup"'|g' > "$name_snippet"
+    # The block must hold the timestamp+PID name and the collision loop, and must not reach outside $d.
+    # shellcheck disable=SC2016 # Literal source text of ContextOnly, not an expansion.
+    grep -q '^backup_xml_file="' "$name_snippet" && grep -q '_ctx_seq=\$((_ctx_seq + 1))' "$name_snippet" || exit 1
+    ! grep -q '/cf/conf' "$name_snippet" || exit 1
+    # Two concurrent shells in the same second get different names (the PID is part of the name).
+    b1=$(sh -c ". '$name_snippet'; printf '%s' \"\$backup_xml_file\"")
+    b2=$(sh -c ". '$name_snippet'; printf '%s' \"\$backup_xml_file\"")
     [ -n "$b1" ] && [ -n "$b2" ] && [ "$b1" != "$b2" ] || exit 1
-    # Also verify collision sequence loop when same PID+second path already exists
-    fixed_ts="2026-11-25_13-00-00.12345"
-    touch "$d/backup/config.xml.${fixed_ts}"
-    b3=$(sh -c 'backup_xml_file="'"$d/backup/config.xml.${fixed_ts}"'"; if [ -e "$backup_xml_file" ]; then _ctx_seq=1; while [ -e "${backup_xml_file}.${_ctx_seq}" ]; do _ctx_seq=$((_ctx_seq + 1)); done; backup_xml_file="${backup_xml_file}.${_ctx_seq}"; fi; printf "%s" "$backup_xml_file"')
-    [ "$b3" = "$d/backup/config.xml.${fixed_ts}.1" ] || exit 1
-    # And two mktemp names in sync-conf.sh are distinct
-    t1=$("$REAL_MKTEMP" "$d/.config.xml.tmp.$$.XXXXXX")
-    t2=$("$REAL_MKTEMP" "$d/.config.xml.tmp.$$.XXXXXX")
-    [ "$t1" != "$t2" ] && rm -f "$t1" "$t2"
+    # Same PID and same second (date is fixed here): an existing name gets .1, then .2, never an overwrite.
+    seq_out=$(sh -c 'date() { printf "2026-11-25_13-00-00"; }
+        . "$1"; first="$backup_xml_file"; : > "$first"
+        . "$1"; second="$backup_xml_file"; : > "$second"
+        . "$1"; printf "%s\n%s\n%s\n" "$first" "$second" "$backup_xml_file"' sh "$name_snippet")
+    [ "$(printf '%s\n' "$seq_out" | wc -l | tr -d ' ')" -eq 3 ] || exit 1
+    s1=$(printf '%s\n' "$seq_out" | sed -n 1p); s2=$(printf '%s\n' "$seq_out" | sed -n 2p); s3=$(printf '%s\n' "$seq_out" | sed -n 3p)
+    case "$s1" in "$d"/backup/config.xml.2026-11-25_13-00-00.*) ;; *) exit 1 ;; esac
+    [ "$s2" = "$s1.1" ] && [ "$s3" = "$s1.2" ] || exit 1
+    # The two temporary names of sync-conf.sh come from its own mktemp line and are distinct.
+    mk_line="$d/mk_line.sh"
+    # shellcheck disable=SC2016 # Literal source text of sync-conf.sh, not an expansion.
+    grep '^    _sync_own_tmp=\$(mktemp ' "$SYNC_CONF" > "$mk_line"
+    [ "$(wc -l < "$mk_line" | tr -d ' ')" -eq 1 ] || exit 1
+    t12=$(sh -c '_target_dir="$2"
+        . "$1"; t1="$_sync_own_tmp"
+        . "$1"; t2="$_sync_own_tmp"
+        printf "%s\n%s\n" "$t1" "$t2"' sh "$mk_line" "$d")
+    t1=$(printf '%s\n' "$t12" | sed -n 1p); t2=$(printf '%s\n' "$t12" | sed -n 2p)
+    [ -n "$t1" ] && [ -n "$t2" ] && [ "$t1" != "$t2" ] && [ -f "$t1" ] && [ -f "$t2" ] || exit 1
+    rm -f "$t1" "$t2"
 ) && report_case "23" "Отсутствие коллизий временных файлов" "PASS" "distinct_pid_and_seq_names" || report_case "23" "Отсутствие коллизий временных файлов" "FAIL" "filename_collision"
 
 # 24: Foreign temporary and existing backup files are never deleted

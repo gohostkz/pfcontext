@@ -65,6 +65,10 @@ if not real_mode and args:
         if fail_sel and os.path.abspath(target_file) == os.path.abspath(fail_sel):
             sys.stderr.write('Simulated xml sel failure\n')
             sys.exit(1)
+        trunc_match = os.environ.get('MOCK_XML_SEL_TRUNC_MATCH', '')
+        if trunc_match and any(trunc_match in a for a in args):
+            sys.stdout.write(os.environ.get('MOCK_XML_SEL_TRUNC_OUT', ''))
+            sys.exit(0)
     elif subcmd == 'ed':
         fail_ed = os.environ.get('MOCK_FAIL_XML_ED_FILE', '')
         noop_ed = os.environ.get('MOCK_NOOP_XML_ED_FILE', '')
@@ -214,6 +218,8 @@ PYEOF
 
 reset_gw_env() {
     export MOCK_FAIL_XML_SEL_FILE=""
+    export MOCK_XML_SEL_TRUNC_MATCH=""
+    export MOCK_XML_SEL_TRUNC_OUT=""
     export MOCK_FAIL_XML_ED_FILE=""
     export MOCK_NOOP_XML_ED_FILE=""
     export MOCK_IFACES_LIST="vtnet0 vtnet1"
@@ -704,6 +710,343 @@ NEOF
     pfctx_dns_collect 'x$(touch '"$d"'/pwned2)' >/dev/null 2>&1 || true
     [ ! -e "$d/pwned" ] && [ ! -e "$d/pwned2" ]
 ) && report_case "18" "Нечисловой индекс интерфейса не доходит до eval в pfctx_dns_collect" "PASS" "dns_index_numeric_only" || report_case "18" "Нечисловой индекс интерфейса не доходит до eval в pfctx_dns_collect" "FAIL" "dns_index_injection"
+
+# O1: one helper resolves ETHx_/ETHERNETx_ variables (digits-only index, optional trim), and the gateway
+# block loads it on its own when only lock.sh is present.
+# Drop every ETH<digits>_*/ETHERNET<digits>_* name, including ones inherited from the environment.
+g19_clear_eth() {
+    for _g19_v in $(set | sed -n -e 's/^\(ETH[0-9][0-9]*_[A-Za-z0-9_]*\)=.*/\1/p' -e 's/^\(ETHERNET[0-9][0-9]*_[A-Za-z0-9_]*\)=.*/\1/p'); do
+        unset "$_g19_v"
+    done
+}
+
+# Run the gateway block with only lock.sh loaded. Args: $1 - work dir name, $2 - MAC variable, $3 - GATEWAY
+# variable, $4 - expected source in the log (ETH0, ETHERNET1, ...).
+# shellcheck disable=SC1090,SC2030,SC2031 # sources are resolved at run time, like run_gw_pipeline
+g19_standalone_gw() {
+    (
+        d="$TMPDIR_ROOT/$1"; mkdir -p "$d"
+        xml_file="$d/config.xml"; backup_xml_file="$d/backup.xml"; LOG="$d/ctx.log"; PID="$d/net.pid"
+        : > "$LOG"; echo add > "$PID"
+        build_gw_xml "$xml_file" "yes"
+        cp "$xml_file" "$backup_xml_file"
+        reset_gw_env
+        g19_clear_eth
+        export ROUTE_LOG="$d/route.log" ACTIVE_GW_FILE="$d/active.gw" RESTART_COUNT_FILE="$d/r.cnt"
+        : > "$ROUTE_LOG"; echo 0 > "$RESTART_COUNT_FILE"
+        eval "export $2=52:54:00:AA:BB:01 $3=10.0.10.1"
+        tail_rc=0
+        . "$REPO_DIR/etc/context.d/modules/lock.sh"
+        ! command -v pfctx_ctx_get >/dev/null 2>&1 || exit 1
+        . "$GW_BLOCK"
+        command -v pfctx_ctx_get >/dev/null 2>&1 || exit 1
+        . "$PFCTL_MOD"
+        . "$SYNC_CONF"
+        . "$RELOAD_IFACE"
+        ( . "$TAIL_BLOCK" ) || tail_rc=$?
+        [ "$tail_rc" -eq 0 ] && [ "$(cat "$ACTIVE_GW_FILE")" = "10.0.10.1" ] \
+            && grep -q "Detected WAN_GATEWAY=10.0.10.1 from $4\$" "$LOG"
+    )
+}
+
+(
+    d="$TMPDIR_ROOT/g19"; mkdir -p "$d"
+    . "$REPO_DIR/etc/context.d/modules/lock.sh"
+    ! command -v pfctx_ctx_get >/dev/null 2>&1 || exit 1
+    . "$REPO_DIR/etc/context.d/modules/net-state.sh"
+    g19_clear_eth
+    ETH0_DNS="  "; ETHERNET0_DNS=" 1.1.1.1 "; ETH1_MAC="aa"; ETHERNET1_MAC="bb"; ETHERNET2_MAC="cc"
+    export ETH0_DNS ETHERNET0_DNS ETH1_MAC ETHERNET1_MAC ETHERNET2_MAC
+    pfctx_ctx_get 0 DNS trim && [ "$PFCTX_CTX_VAL" = "1.1.1.1" ] && [ "$PFCTX_CTX_SRC" = "ETHERNET" ] || exit 1
+    pfctx_ctx_get 0 DNS && [ "$PFCTX_CTX_VAL" = "  " ] && [ "$PFCTX_CTX_SRC" = "ETH" ] || exit 1
+    pfctx_ctx_get 1 MAC && [ "$PFCTX_CTX_VAL" = "aa" ] && [ "$PFCTX_CTX_SRC" = "ETH" ] || exit 1
+    pfctx_ctx_get 2 MAC && [ "$PFCTX_CTX_VAL" = "cc" ] && [ "$PFCTX_CTX_SRC" = "ETHERNET" ] || exit 1
+    pfctx_ctx_get 3 MAC && [ -z "$PFCTX_CTX_VAL" ] && [ "$PFCTX_CTX_SRC" = "ETHERNET" ] || exit 1
+    # Invalid index/suffix must reset BOTH PFCTX_CTX_VAL and PFCTX_CTX_SRC after a successful call
+    # and must never execute ; or $() payloads in eval.
+    pfctx_ctx_get 1 MAC && [ "$PFCTX_CTX_VAL" = "aa" ] && [ "$PFCTX_CTX_SRC" = "ETH" ] || exit 1
+    pfctx_ctx_get "1;touch $d/pwned" MAC && [ -z "$PFCTX_CTX_VAL" ] && [ -z "$PFCTX_CTX_SRC" ] || exit 1
+    pfctx_ctx_get 1 MAC && [ "$PFCTX_CTX_VAL" = "aa" ] && [ "$PFCTX_CTX_SRC" = "ETH" ] || exit 1
+    # shellcheck disable=SC2016 # Literal $() payload must not be expanded before reaching pfctx_ctx_get
+    pfctx_ctx_get '1$(touch '"$d"'/pwned3)' MAC && [ -z "$PFCTX_CTX_VAL" ] && [ -z "$PFCTX_CTX_SRC" ] || exit 1
+    pfctx_ctx_get 1 MAC && [ "$PFCTX_CTX_VAL" = "aa" ] && [ "$PFCTX_CTX_SRC" = "ETH" ] || exit 1
+    pfctx_ctx_get 1 'MAC;touch '"$d"'/pwned2' && [ -z "$PFCTX_CTX_VAL" ] && [ -z "$PFCTX_CTX_SRC" ] || exit 1
+    pfctx_ctx_get 1 MAC && [ "$PFCTX_CTX_VAL" = "aa" ] && [ "$PFCTX_CTX_SRC" = "ETH" ] || exit 1
+    # shellcheck disable=SC2016 # Literal $() payload must not be expanded before reaching pfctx_ctx_get
+    pfctx_ctx_get 1 'MAC$(touch '"$d"'/pwned4)' && [ -z "$PFCTX_CTX_VAL" ] && [ -z "$PFCTX_CTX_SRC" ] || exit 1
+    pfctx_ctx_get 1 MAC && [ "$PFCTX_CTX_VAL" = "aa" ] && [ "$PFCTX_CTX_SRC" = "ETH" ] || exit 1
+    pfctx_ctx_get "" MAC && [ -z "$PFCTX_CTX_VAL" ] && [ -z "$PFCTX_CTX_SRC" ] || exit 1
+    pfctx_ctx_get 1 MAC && [ "$PFCTX_CTX_VAL" = "aa" ] && [ "$PFCTX_CTX_SRC" = "ETH" ] || exit 1
+    pfctx_ctx_get 1 "" && [ -z "$PFCTX_CTX_VAL" ] && [ -z "$PFCTX_CTX_SRC" ] || exit 1
+    [ ! -e "$d/pwned" ] && [ ! -e "$d/pwned2" ] && [ ! -e "$d/pwned3" ] && [ ! -e "$d/pwned4" ] || exit 1
+) \
+    && g19_standalone_gw g19b ETHERNET1_MAC ETHERNET1_GATEWAY ETHERNET1 \
+    && g19_standalone_gw g19c ETH0_MAC ETHERNET0_GATEWAY ETH0 \
+    && report_case "19" "O1: pfctx_ctx_get (цифровой индекс, trim) и автономный блок шлюза: источник в логе берётся по MAC" "PASS" "ctx_get_and_standalone_gw" \
+    || report_case "19" "O1: pfctx_ctx_get (цифровой индекс, trim) и автономный блок шлюза: источник в логе берётся по MAC" "FAIL" "ctx_get_or_standalone_gw_failed"
+
+# Standalone GW_BLOCK loader must reject a net-state.sh that defines pfctx_net_valid_ipv4 without pfctx_ctx_get.
+(
+    d="$TMPDIR_ROOT/g20"; mkdir -p "$d/mods"
+    xml_file="$d/config.xml"; backup_xml_file="$d/backup.xml"; LOG="$d/ctx.log"; PID="$d/net.pid"
+    : > "$LOG"; echo add > "$PID"
+    build_gw_xml "$xml_file" "yes"
+    cp "$xml_file" "$backup_xml_file"
+    reset_gw_env
+    g19_clear_eth
+    # shellcheck disable=SC2030,SC2031 # Exports are intentionally scoped to this isolated test subshell
+    export ROUTE_LOG="$d/route.log" ACTIVE_GW_FILE="$d/active.gw" RESTART_COUNT_FILE="$d/r.cnt"
+    : > "$ROUTE_LOG"; echo 0 > "$RESTART_COUNT_FILE"
+    # shellcheck disable=SC2030,SC2031 # Exports are intentionally scoped to this isolated test subshell
+    export ETH0_MAC="52:54:00:AA:BB:01" ETH0_GATEWAY="10.0.10.1"
+    cp "$REPO_DIR/etc/context.d/modules/lock.sh" "$d/mods/lock.sh"
+    cat > "$d/mods/net-state.sh" <<'EOF'
+# Stub older net-state.sh lacking pfctx_ctx_get.
+pfctx_net_valid_ipv4() { return 0; }
+EOF
+    export PFCTX_MODULES_DIR="$d/mods"
+    cd "$d" || exit 1
+    # (a) Neither helper loaded yet; loader sources stub net-state.sh and must refuse it.
+    # shellcheck source=/dev/null
+    . "$d/mods/lock.sh"
+    ! command -v pfctx_ctx_get >/dev/null 2>&1 || exit 1
+    rc_a=0
+    # shellcheck source=/dev/null
+    ( . "$GW_BLOCK" ) 2>"$d/err_a" || rc_a=$?
+    [ "$rc_a" -eq 1 ] && grep -q 'pfctx_ctx_get' "$d/err_a" && ! grep -q 'Found WAN interface' "$LOG" && [ ! -s "$ROUTE_LOG" ] || exit 1
+    # (b) pfctx_net_valid_ipv4 already present in shell without pfctx_ctx_get; loader must still refuse.
+    # shellcheck disable=SC2329 # Checked via command -v inside sourced GW_BLOCK
+    pfctx_net_valid_ipv4() { return 0; }
+    rc_b=0
+    # shellcheck source=/dev/null
+    ( . "$GW_BLOCK" ) 2>"$d/err_b" || rc_b=$?
+    [ "$rc_b" -eq 1 ] && grep -q 'pfctx_ctx_get' "$d/err_b" && ! grep -q 'Found WAN interface' "$LOG" && [ ! -s "$ROUTE_LOG" ] || exit 1
+    # (c) net-state.sh with all helpers but without the PFCTX_FS delimiter (stale module) must be refused too.
+    cat > "$d/mods/net-state.sh" <<'EOF'
+# Stub net-state.sh with helpers but no PFCTX_FS.
+pfctx_net_valid_ipv4() { return 0; }
+pfctx_ctx_get() { PFCTX_CTX_VAL=""; PFCTX_CTX_SRC=""; return 0; }
+pfctx_ctx_eth_indices() { return 0; }
+EOF
+    # shellcheck disable=SC2329 # Checked via command -v inside sourced GW_BLOCK
+    pfctx_ctx_get() { PFCTX_CTX_VAL=""; PFCTX_CTX_SRC=""; return 0; }
+    # shellcheck disable=SC2329 # Checked via command -v inside sourced GW_BLOCK
+    pfctx_ctx_eth_indices() { return 0; }
+    [ -z "${PFCTX_FS:-}" ] || exit 1
+    rc_c=0
+    # shellcheck source=/dev/null
+    ( . "$GW_BLOCK" ) 2>"$d/err_c" || rc_c=$?
+    [ "$rc_c" -eq 1 ] && grep -q 'PFCTX_FS' "$d/err_c" && ! grep -q 'Found WAN interface' "$LOG" && [ ! -s "$ROUTE_LOG" ]
+) && report_case "20" "O1: автономный загрузчик GW_BLOCK отклоняет net-state.sh без pfctx_ctx_get" "PASS" "loader_requires_ctx_get" || report_case "20" "O1: автономный загрузчик GW_BLOCK отклоняет net-state.sh без pfctx_ctx_get" "FAIL" "stale_net_state_accepted"
+
+# O2 TDD (H2): in-place update of existing WANGW preserves custom weight/descr, deduplicates child tags,
+# cleans stale WANGW ref on lan, stays idempotent on rerun, and fails closed on MOCK_NOOP_XML_ED_FILE.
+(
+    d="$TMPDIR_ROOT/g21a"; mkdir -p "$d"
+    xml_file="$d/config.xml"; backup_xml_file="$d/backup.xml"; LOG="$d/ctx.log"; PID="$d/net.pid"
+    : > "$LOG"; echo add > "$PID"
+    build_gw_xml "$xml_file" "yes"
+    # Seed existing WANGW with custom weight=5, custom descr, duplicate ipprotocol, missing defaultgw4, and stale lan/gateway=WANGW.
+    MOCK_REAL_XML=1 "$MOCK_BIN/xml" ed -L \
+        -s "//pfsense" -t elem -n "gateways" -v "" \
+        -s "//gateways" -t elem -n "gateway_item" -v "" \
+        -s "//gateways/gateway_item[last()]" -t elem -n "interface" -v "wan" \
+        -s "//gateways/gateway_item[last()]" -t elem -n "gateway" -v "10.0.10.1" \
+        -s "//gateways/gateway_item[last()]" -t elem -n "name" -v "WANGW" \
+        -s "//gateways/gateway_item[last()]" -t elem -n "weight" -v "5" \
+        -s "//gateways/gateway_item[last()]" -t elem -n "ipprotocol" -v "inet6" \
+        -s "//gateways/gateway_item[last()]" -t elem -n "ipprotocol" -v "inet" \
+        -s "//gateways/gateway_item[last()]" -t elem -n "descr" -v "Custom Upstream GW" \
+        -s "//gateways" -t elem -n "defaultgw4" -v "WANGW" \
+        -s "//interfaces/wan" -t elem -n "gateway" -v "WANGW" \
+        -s "//interfaces/lan" -t elem -n "gateway" -v "WANGW" \
+        "$xml_file" || exit 1
+    cp "$xml_file" "$backup_xml_file"
+    reset_gw_env
+    # shellcheck disable=SC2030,SC2031 # Exports are intentionally scoped to this isolated test subshell
+    export ROUTE_LOG="$d/route.log" ACTIVE_GW_FILE="$d/active.gw" RESTART_COUNT_FILE="$d/r.cnt"
+    : > "$ROUTE_LOG"; echo 0 > "$RESTART_COUNT_FILE"
+    WAN_GATEWAY="10.0.20.1"
+    run_gw_pipeline
+    [ "$tail_rc" -eq 0 ] \
+        && [ "$(xml_val "//gateways/gateway_item[name='WANGW']/gateway" "$xml_file")" = "10.0.20.1" ] \
+        && [ "$(xml_val "count(//gateways/gateway_item[name='WANGW']/ipprotocol)" "$xml_file")" -eq 1 ] \
+        && [ "$(xml_val "//gateways/gateway_item[name='WANGW']/ipprotocol" "$xml_file")" = "inet" ] \
+        && [ "$(xml_val "count(//gateways/gateway_item[name='WANGW']/defaultgw4)" "$xml_file")" -eq 1 ] \
+        && [ "$(xml_val "//gateways/gateway_item[name='WANGW']/defaultgw4" "$xml_file")" = "yes" ] \
+        && [ "$(xml_val "//gateways/gateway_item[name='WANGW']/weight" "$xml_file")" = "5" ] \
+        && [ "$(xml_val "//gateways/gateway_item[name='WANGW']/descr" "$xml_file")" = "Custom Upstream GW" ] \
+        && [ "$(xml_val "count(//interfaces/lan/gateway)" "$xml_file")" -eq 0 ] \
+        && [ "$(xml_val "//gateways/defaultgw4" "$xml_file")" = "WANGW" ] \
+        && [ "$(xml_val "//interfaces/wan/gateway" "$xml_file")" = "WANGW" ] || exit 1
+    # Idempotent rerun must keep XML unchanged and perform 0 restarts.
+    cp "$xml_file" "$backup_xml_file"
+    : > "$LOG"
+    reset_gw_env
+    # shellcheck disable=SC2030,SC2031 # Exports are intentionally scoped to this isolated test subshell
+    export ROUTE_LOG="$d/route.log" ACTIVE_GW_FILE="$d/active.gw" RESTART_COUNT_FILE="$d/r.cnt"
+    : > "$ROUTE_LOG"; echo 0 > "$RESTART_COUNT_FILE"
+    WAN_GATEWAY="10.0.20.1"
+    run_gw_pipeline
+    [ "$tail_rc" -eq 0 ] && [ "$(cat "$RESTART_COUNT_FILE")" -eq 0 ] \
+        && grep -q "already matches 10.0.20.1" "$LOG" || exit 1
+
+    # (b) MOCK_NOOP_XML_ED_FILE on existing WANGW update must be caught by batched post-verify.
+    d="$TMPDIR_ROOT/g21b"; mkdir -p "$d"
+    xml_file="$d/config.xml"; backup_xml_file="$d/backup.xml"; LOG="$d/ctx.log"; PID="$d/net.pid"
+    : > "$LOG"; echo add > "$PID"
+    build_gw_xml "$xml_file" "yes"
+    MOCK_REAL_XML=1 "$MOCK_BIN/xml" ed -L \
+        -s "//pfsense" -t elem -n "gateways" -v "" \
+        -s "//gateways" -t elem -n "gateway_item" -v "" \
+        -s "//gateways/gateway_item[last()]" -t elem -n "interface" -v "wan" \
+        -s "//gateways/gateway_item[last()]" -t elem -n "gateway" -v "10.0.10.1" \
+        -s "//gateways/gateway_item[last()]" -t elem -n "name" -v "WANGW" \
+        -s "//gateways/gateway_item[last()]" -t elem -n "weight" -v "1" \
+        -s "//gateways/gateway_item[last()]" -t elem -n "ipprotocol" -v "inet" \
+        -s "//gateways/gateway_item[last()]" -t elem -n "descr" -v "Default IPv4 Gateway" \
+        -s "//gateways/gateway_item[last()]" -t elem -n "defaultgw4" -v "yes" \
+        -s "//gateways" -t elem -n "defaultgw4" -v "WANGW" \
+        -s "//interfaces/wan" -t elem -n "gateway" -v "WANGW" \
+        "$xml_file" || exit 1
+    cp "$xml_file" "$backup_xml_file"
+    reset_gw_env
+    # shellcheck disable=SC2030,SC2031 # Exports are intentionally scoped to this isolated test subshell
+    export ROUTE_LOG="$d/route.log" ACTIVE_GW_FILE="$d/active.gw" RESTART_COUNT_FILE="$d/r.cnt" MOCK_NOOP_XML_ED_FILE="$backup_xml_file"
+    : > "$ROUTE_LOG"; echo 0 > "$RESTART_COUNT_FILE"
+    WAN_GATEWAY="10.0.20.1"
+    run_gw_pipeline
+    [ "$tail_rc" -eq 1 ] && [ "${XML_SYNC_FAILED}" = "YES" ] && [ "${CONTEXT_ERROR}" = "YES" ] \
+        && [ "$(cat "$RESTART_COUNT_FILE")" -eq 0 ] \
+        && [ "$(xml_val "//gateways/gateway_item[name='WANGW']/gateway" "$xml_file")" = "10.0.10.1" ] \
+        && grep -q "post-write verification failed for gateway WANGW" "$LOG" || exit 1
+
+    # (c) Truncated H2 xml sel output with only 11 counts + FS END (missing 5 value fields) must fail closed.
+    _g_fs=$(printf '\037')
+    d="$TMPDIR_ROOT/g21c"; mkdir -p "$d"
+    xml_file="$d/config.xml"; backup_xml_file="$d/backup.xml"; LOG="$d/ctx.log"; PID="$d/net.pid"
+    : > "$LOG"; echo add > "$PID"
+    build_gw_xml "$xml_file" "yes"
+    MOCK_REAL_XML=1 "$MOCK_BIN/xml" ed -L \
+        -s "//pfsense" -t elem -n "gateways" -v "" \
+        -s "//gateways" -t elem -n "gateway_item" -v "" \
+        -s "//gateways/gateway_item[last()]" -t elem -n "interface" -v "wan" \
+        -s "//gateways/gateway_item[last()]" -t elem -n "gateway" -v "10.0.10.1" \
+        -s "//gateways/gateway_item[last()]" -t elem -n "name" -v "WANGW" \
+        -s "//gateways/gateway_item[last()]" -t elem -n "weight" -v "1" \
+        -s "//gateways/gateway_item[last()]" -t elem -n "ipprotocol" -v "inet" \
+        -s "//gateways/gateway_item[last()]" -t elem -n "descr" -v "Default IPv4 Gateway" \
+        -s "//gateways/gateway_item[last()]" -t elem -n "defaultgw4" -v "yes" \
+        -s "//gateways" -t elem -n "defaultgw4" -v "WANGW" \
+        -s "//interfaces/wan" -t elem -n "gateway" -v "WANGW" \
+        "$xml_file" || exit 1
+    cp "$xml_file" "$backup_xml_file"
+    reset_gw_env
+    # shellcheck disable=SC2030,SC2031 # Exports are intentionally scoped to this isolated test subshell
+    export ROUTE_LOG="$d/route.log" ACTIVE_GW_FILE="$d/active.gw" RESTART_COUNT_FILE="$d/r.cnt"
+    # shellcheck disable=SC2030,SC2031 # Exports are intentionally scoped to this isolated test subshell
+    export MOCK_XML_SEL_TRUNC_MATCH="count(//pfsense/gateways)"
+    # shellcheck disable=SC2030,SC2031 # Exports are intentionally scoped to this isolated test subshell
+    export MOCK_XML_SEL_TRUNC_OUT="1${_g_fs}1${_g_fs}1${_g_fs}1${_g_fs}0${_g_fs}1${_g_fs}1${_g_fs}1${_g_fs}1${_g_fs}1${_g_fs}1${_g_fs}END"
+    : > "$ROUTE_LOG"; echo 0 > "$RESTART_COUNT_FILE"
+    WAN_GATEWAY="10.0.20.1"
+    run_gw_pipeline
+    [ "$tail_rc" -eq 1 ] && [ "${XML_SYNC_FAILED}" = "YES" ] && [ "${CONTEXT_ERROR}" = "YES" ] \
+        && [ "$(cat "$RESTART_COUNT_FILE")" -eq 0 ] \
+        && [ "$(xml_val "//gateways/gateway_item[name='WANGW']/gateway" "$xml_file")" = "10.0.10.1" ] \
+        && grep -q "failed reading gateway counts" "$LOG" || exit 1
+
+    # (d) Former delimiter text in <gateway> ("10.0.10.1@PFCTX_F") is ordinary text now: no field shift,
+    # value differs from WAN_GATEWAY and is replaced in place.
+    d="$TMPDIR_ROOT/g21d"; mkdir -p "$d"
+    xml_file="$d/config.xml"; backup_xml_file="$d/backup.xml"; LOG="$d/ctx.log"; PID="$d/net.pid"
+    : > "$LOG"; echo add > "$PID"
+    build_gw_xml "$xml_file" "yes"
+    MOCK_REAL_XML=1 "$MOCK_BIN/xml" ed -L \
+        -s "//pfsense" -t elem -n "gateways" -v "" \
+        -s "//gateways" -t elem -n "gateway_item" -v "" \
+        -s "//gateways/gateway_item[last()]" -t elem -n "interface" -v "wan" \
+        -s "//gateways/gateway_item[last()]" -t elem -n "gateway" -v "10.0.10.1@PFCTX_F" \
+        -s "//gateways/gateway_item[last()]" -t elem -n "name" -v "WANGW" \
+        -s "//gateways/gateway_item[last()]" -t elem -n "weight" -v "1" \
+        -s "//gateways/gateway_item[last()]" -t elem -n "ipprotocol" -v "inet" \
+        -s "//gateways/gateway_item[last()]" -t elem -n "descr" -v "Default IPv4 Gateway" \
+        -s "//gateways/gateway_item[last()]" -t elem -n "defaultgw4" -v "yes" \
+        -s "//gateways" -t elem -n "defaultgw4" -v "WANGW" \
+        -s "//interfaces/wan" -t elem -n "gateway" -v "WANGW" \
+        "$xml_file" || exit 1
+    cp "$xml_file" "$backup_xml_file"
+    reset_gw_env
+    # shellcheck disable=SC2030,SC2031 # Exports are intentionally scoped to this isolated test subshell
+    export ROUTE_LOG="$d/route.log" ACTIVE_GW_FILE="$d/active.gw" RESTART_COUNT_FILE="$d/r.cnt"
+    : > "$ROUTE_LOG"; echo 0 > "$RESTART_COUNT_FILE"
+    WAN_GATEWAY="10.0.20.1"
+    run_gw_pipeline
+    [ "$tail_rc" -eq 0 ] \
+        && [ "$(xml_val "//gateways/gateway_item[name='WANGW']/gateway" "$xml_file")" = "10.0.20.1" ] \
+        && [ "$(xml_val "count(//gateways/gateway_item[name='WANGW'])" "$xml_file")" -eq 1 ] \
+        && [ "$(xml_val "//gateways/defaultgw4" "$xml_file")" = "WANGW" ]
+) && report_case "21" "O2 (H2): пакетное обновление существующего WANGW сохраняет weight/descr, дедуплицирует теги и ловит no-op в post-verify" "PASS" "wangw_batch_update_and_postverify_ok" || report_case "21" "O2 (H2): пакетное обновление существующего WANGW сохраняет weight/descr, дедуплицирует теги и ловит no-op в post-verify" "FAIL" "wangw_batch_update_failed"
+
+# SSOT pfctx_ctx_eth_indices in net-state.sh: no duplicate fallback in standalone GW_BLOCK,
+# fail-closed when net-state.sh lacks pfctx_ctx_eth_indices, and GW_BLOCK delegates to it.
+(
+    d="$TMPDIR_ROOT/g22"; mkdir -p "$d/mods"
+    xml_file="$d/config.xml"; backup_xml_file="$d/backup.xml"; LOG="$d/ctx.log"; PID="$d/net.pid"
+    : > "$LOG"; echo add > "$PID"
+    build_gw_xml "$xml_file" "yes"
+    cp "$xml_file" "$backup_xml_file"
+    reset_gw_env
+    g19_clear_eth
+    # shellcheck disable=SC2030,SC2031 # Exports are intentionally scoped to this isolated test subshell
+    export ROUTE_LOG="$d/route.log" ACTIVE_GW_FILE="$d/active.gw" RESTART_COUNT_FILE="$d/r.cnt"
+    : > "$ROUTE_LOG"; echo 0 > "$RESTART_COUNT_FILE"
+    # (a) net-state.sh alone provides pfctx_ctx_eth_indices (numeric sort, dedup, rejects non-ETHx names).
+    # shellcheck source=/dev/null
+    . "$REPO_DIR/etc/context.d/modules/lock.sh"
+    # shellcheck source=/dev/null
+    . "$REPO_DIR/etc/context.d/modules/net-state.sh"
+    command -v pfctx_ctx_eth_indices >/dev/null 2>&1 || exit 1
+    # shellcheck disable=SC2034 # Read dynamically via set inside pfctx_ctx_eth_indices
+    ETH10_MAC="aa" ETHERNET2_IP="1.2.3.4" ETH2_GATEWAY="1.2.3.1" ETH0_MAC="bb" ETHbad_MAC="cc" FOO_ETH1_MAC="dd"
+    _g22_got=$(pfctx_ctx_eth_indices | tr '\n' ' ')
+    [ "$_g22_got" = "0 2 10 " ] || exit 1
+    # (b) Standalone GW_BLOCK refuses a stub net-state.sh that has valid_ipv4/ctx_get/PFCTX_FS but lacks pfctx_ctx_eth_indices.
+    cp "$REPO_DIR/etc/context.d/modules/lock.sh" "$d/mods/lock.sh"
+    cat > "$d/mods/net-state.sh" <<'EOF'
+pfctx_net_valid_ipv4() { return 0; }
+pfctx_ctx_get() { PFCTX_CTX_VAL=""; PFCTX_CTX_SRC=""; return 0; }
+PFCTX_FS=$(printf '\037')
+EOF
+    (
+        unset -f pfctx_net_valid_ipv4 pfctx_ctx_get pfctx_ctx_eth_indices 2>/dev/null || true
+        unset PFCTX_FS
+        # shellcheck disable=SC2030,SC2031 # Exports are intentionally scoped to this isolated test subshell
+        export PFCTX_MODULES_DIR="$d/mods"
+        # shellcheck disable=SC2030,SC2031 # Exports are intentionally scoped to this isolated test subshell
+        export ETH0_MAC="52:54:00:AA:BB:01" ETH0_GATEWAY="10.0.10.1"
+        cd "$d" || exit 1
+        rc_b=0
+        # shellcheck source=/dev/null
+        ( . "$GW_BLOCK" ) 2>"$d/err_b" || rc_b=$?
+        [ "$rc_b" -eq 1 ] && grep -q 'pfctx_ctx_eth_indices' "$d/err_b" \
+            && ! grep -q 'Found WAN interface' "$LOG" && [ ! -s "$ROUTE_LOG" ]
+    ) || exit 1
+    # (c) Standalone GW_BLOCK delegates index discovery to pfctx_ctx_eth_indices (no inline fallback copy).
+    (
+        g19_clear_eth
+        # shellcheck disable=SC2030,SC2031 # Exports are intentionally scoped to this isolated test subshell
+        export ETH0_MAC="52:54:00:AA:BB:01" ETH0_GATEWAY="10.0.10.1"
+        # shellcheck disable=SC2030,SC2031 # Exports are intentionally scoped to this isolated test subshell
+        export ETH7_MAC="52:54:00:AA:BB:01" ETH7_GATEWAY="10.0.70.1"
+        # shellcheck disable=SC2329 # Invoked by sourced GW_BLOCK to prove delegation to pfctx_ctx_eth_indices
+        pfctx_ctx_eth_indices() { printf '7\n'; }
+        : > "$LOG"; : > "$ROUTE_LOG"; echo 0 > "$RESTART_COUNT_FILE"
+        # shellcheck source=/dev/null
+        . "$GW_BLOCK"
+        grep -q 'Detected WAN_GATEWAY=10.0.70.1 from ETH7' "$LOG"
+    )
+) && report_case "22" "SSOT pfctx_ctx_eth_indices в net-state.sh: единый источник без дубля в GW_BLOCK и fail-closed загрузчика" "PASS" "ssot_eth_indices_ok" || report_case "22" "SSOT pfctx_ctx_eth_indices в net-state.sh: единый источник без дубля в GW_BLOCK и fail-closed загрузчика" "FAIL" "ssot_eth_indices_failed"
 
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]

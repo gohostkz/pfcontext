@@ -100,7 +100,8 @@ mk_sandbox() {
     mkdir -p "$S/state" "$S/ev" "$S/ssh" "$S/root/.ssh" "$S/conf/backup" "$S/run" "$S/tmp" "$S/mock"
     OUT="$TMPDIR_ROOT/$1.out"
     mk_conf "$S/conf/config.xml"
-    _crt=$(xml sel -t -v "/pfsense/cert[refid='abc123']/crt" "$S/conf/config.xml")
+    # The wrapper is called by path: PATH gets $BIN only below, so a host without `xml` in PATH works too.
+    _crt=$("$BIN/xml" sel -t -v "/pfsense/cert[refid='abc123']/crt" "$S/conf/config.xml")
     printf '%s' "$_crt" | sha256sum | awk '{print $1}' > "$S/state/webgui.cert.installed"
     : > "$S/state/sshkeys.installed"
     : > "$S/run/hold"
@@ -185,7 +186,7 @@ t3() {
     _before=$(tree_sum)
     gi --check
     [ "$RC" -eq 0 ] && grep -q 'Ready' "$OUT" && grep -q 'replaces the admin password' "$OUT" \
-        && ! grep -q 'secretcomm\|PRIVATEKEYVALUE' "$OUT" || return 1
+        && ! grep -Eq 'secretcomm|PRIVATEKEYVALUE' "$OUT" || return 1
     [ "$_before" = "$(tree_sum)" ] && [ ! -e "$S/mock/pkg.calls" ] && [ ! -e "$S/mock/shutdown.calls" ]
 }
 
@@ -359,7 +360,7 @@ t10() {
     [ -f "$_m" ] && [ "$(stat -c %a "$_m" 2>/dev/null || stat -f %Lp "$_m")" = "600" ] \
         && grep -q '^version=' "$_m" && grep -q '^cert_sha256=[0-9a-f]\{64\}$' "$_m" \
         && grep -q '^admin_password_reset=yes$' "$_m" && grep -q '^ssh_keys_count=0$' "$_m" \
-        && ! grep -q 'PRIVATEKEYVALUE\|2y\|BEGIN' "$_m" || return 1
+        && ! grep -Eq 'PRIVATEKEYVALUE|2y|BEGIN' "$_m" || return 1
     [ ! -e "$S/mock/shutdown.calls" ] && grep -q 'NOT powered off' "$OUT" || return 1
     [ -z "$(find "$S/tmp" -mindepth 1 2>/dev/null)" ]
 }
@@ -438,7 +439,6 @@ t15() {
 # Busy run lock, resize lock or package transaction: exit 75/1 and nothing is changed.
 t16() {
     mk_sandbox t16
-    _before=$(tree_sum)
     ( . "$MODULES/lock.sh"
       pfctx_flock_acquire "$S/run/l1" 0 9 _hold 0644 || exit 1
       : > "$S/mock/held"
@@ -446,10 +446,13 @@ t16() {
     _hp=$!
     _w=0
     while [ ! -e "$S/mock/held" ] && [ "$_w" -lt 100 ]; do _w=$((_w + 1)); sleep 0.1 2>/dev/null || sleep 1; done
+    # Taken after the holder created its lock file: only what the refused run itself changes counts.
+    _before=$(tree_sum)
     gi --all --yes --keep-admin-password
     _rc_run=$RC
+    _after=$(tree_sum)
     kill "$_hp" 2>/dev/null; wait "$_hp" 2>/dev/null
-    [ "$_rc_run" -eq 75 ] && grep -q 'run lock' "$OUT" || return 1
+    [ "$_rc_run" -eq 75 ] && grep -q 'run lock' "$OUT" && [ "$_before" = "$_after" ] || return 1
     mk_sandbox t16b
     ( . "$MODULES/lock.sh"
       pfctx_flock_acquire "$S/run/l2" 0 7 _hold 0644 || exit 1
@@ -458,18 +461,24 @@ t16() {
     _hp=$!
     _w=0
     while [ ! -e "$S/mock/held" ] && [ "$_w" -lt 100 ]; do _w=$((_w + 1)); sleep 0.1 2>/dev/null || sleep 1; done
+    # The refused run takes and releases the run lock first, which creates its (empty) file: not a state change.
+    : > "$S/run/l1"
+    _before=$(tree_sum)
     gi --all --yes --keep-admin-password
     _rc_rs=$RC
+    _after=$(tree_sum)
     kill "$_hp" 2>/dev/null; wait "$_hp" 2>/dev/null
-    [ "$_rc_rs" -eq 75 ] && grep -q 'resize lock' "$OUT" && [ -e "$S/state/firstboot" ] && [ "$(admin_hash)" = "$OLD_HASH" ] || return 1
+    [ "$_rc_rs" -eq 75 ] && grep -q 'resize lock' "$OUT" && [ -e "$S/state/firstboot" ] && [ "$(admin_hash)" = "$OLD_HASH" ] \
+        && [ "$_before" = "$_after" ] || return 1
     # the run lock taken first was released again
     ( . "$MODULES/lock.sh"; pfctx_flock_acquire "$S/run/l1" 0 9 _t 0644 ) || return 1
     # a live package transaction refuses too
     mk_sandbox t16c
     printf 'created_at=%s\n' "$(date +%s)" > "$S/run/busy"
+    _before=$(tree_sum)
     gi --all --yes --keep-admin-password
     [ "$RC" -eq 1 ] && grep -q 'package transaction' "$OUT" && [ ! -e "$S/mock/shutdown.calls" ] && [ -e "$S/state/firstboot" ] \
-        && [ "$_before" != "" ]
+        && [ ! -e "$S/mock/cp.pwlen" ] && [ "$_before" = "$(tree_sum)" ]
 }
 
 # ---------------------------------------------------------------- 17
@@ -640,7 +649,7 @@ t23() {
         esac
         _before=$(tree_sum)
         gi --all --yes --no-poweroff
-        [ "$RC" -eq 1 ] && grep -q 'handle it first' "$OUT" && [ "$_before" = "$(tree_sum)" ] && [ ! -e "$S/mock/cp.calls" ] || return 1
+        [ "$RC" -eq 1 ] && grep -q 'handle it first' "$OUT" && [ "$_before" = "$(tree_sum)" ] && [ ! -e "$S/mock/cp.pwlen" ] || return 1
     done
     mk_sandbox t23w
     xml ed -L -s "//interfaces/wan" -t elem -n ipaddr -v "pppoe" "$S/conf/config.xml"
@@ -802,9 +811,17 @@ t26() {
     echo gone > "$S/other/a b*.log.1"
     gi --all --yes --keep-admin-password --no-poweroff
     [ "$RC" -eq 0 ] && [ ! -e "$S/other/a b*.log.1" ] && [ ! -s "$S/other/a b*.log" ] && [ "$(cat "$S/other/a bc.log.1")" = "keep" ] || return 1
-    # a failing truncation (read-only target) is an error, not a silent exit of the shell;
-    # as root the permission bits do not stop it, so this last branch runs only for other users
-    [ "$(id -u)" = "0" ] && return 0
+}
+
+# ---------------------------------------------------------------- 27
+# 0.5.04: a failing truncation (read-only target) is an error, not a silent exit of the shell.
+# As root the permission bits do not stop the truncation, so the case cannot test anything there: it is
+# reported as SKIP (not as a PASS that checked nothing); with FAIL_ON_SKIP=1 the run then fails honestly.
+t27() {
+    if [ "$(id -u)" = "0" ]; then
+        skip_case "running as root: permission bits do not stop the truncation"
+        return
+    fi
     mk_sandbox t26f
     chmod 444 "$S/logs/auth.log"
     gi --all --yes --keep-admin-password
@@ -838,6 +855,7 @@ run_case 23 "0.5.02: PPP, группы шлюзов, VIP и DHCP-сервер о
 run_case 24 "0.5.04: --all опустошает журналы /var/log и nginx, записи входов и context.log последним шагом; ротации удаляются" t24
 run_case 25 "0.5.04: --clean-backups удаляет копии конфигурации, по умолчанию они остаются с пометкой; только с --all" t25
 run_case 26 "0.5.04: сбой очистки не выключает ВМ; жёсткие ссылки, ссылка вместо каталога и похожие имена не трогаются; состояние на входе в shutdown" t26
+run_case 27 "0.5.04: сбой усечения лога (только чтение) даёт ошибку; под root случай пропускается (SKIP)" t27
 
 run_cases_wait
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"

@@ -205,6 +205,16 @@ EOF
 
 cat > "$MOCK_BIN/xml" <<EOF
 #!/bin/sh
+if [ "\${1:-}" = "sel" ] && [ -n "\${MOCK_XML_SEL_TRUNC_MATCH:-}" ]; then
+    for _xa in "\$@"; do
+        case "\$_xa" in
+            *"\$MOCK_XML_SEL_TRUNC_MATCH"*)
+                printf '%s' "\${MOCK_XML_SEL_TRUNC_OUT:-}"
+                exit 0
+                ;;
+        esac
+    done
+fi
 if [ "\${1:-}" = "ed" ]; then
     [ -n "\${XML_ED_LOG:-}" ] && echo "xml \$*" >> "\$XML_ED_LOG"
     if [ "\${MOCK_FAIL_XML_DNS_ED:-0}" = "1" ]; then
@@ -722,7 +732,10 @@ t08() {
         '8.8.8.8"' \
         "1.1.1.1 8.8.8.8 9.9.9.9 1.0.0.1 bad-5th"
     do
-        setup_sandbox t08
+        # A sandbox per input: a shared event directory would let the failed.* file of the first input
+        # satisfy the event check for every later one.
+        _t08_n=$((${_t08_n:-0} + 1))
+        setup_sandbox "t08_$_t08_n"
         add_iface re0 "02:00:00:00:00:11" UP "WAN" "10.0.0.10" "255.255.255.0"
         printf 'nameserver 1.1.1.1\n' > "$d/resolv.conf"
         orig_xml_md5=$(file_md5 "$xml_file")
@@ -1064,6 +1077,16 @@ EOF
     unset MOCK_MUTATE_RESOLV_ON_ED
     cat > "$MOCK_BIN/xml" <<EOF
 #!/bin/sh
+if [ "\${1:-}" = "sel" ] && [ -n "\${MOCK_XML_SEL_TRUNC_MATCH:-}" ]; then
+    for _xa in "\$@"; do
+        case "\$_xa" in
+            *"\$MOCK_XML_SEL_TRUNC_MATCH"*)
+                printf '%s' "\${MOCK_XML_SEL_TRUNC_OUT:-}"
+                exit 0
+                ;;
+        esac
+    done
+fi
 if [ "\${1:-}" = "ed" ]; then
     [ -n "\${XML_ED_LOG:-}" ] && echo "xml \$*" >> "\$XML_ED_LOG"
     if [ "\${MOCK_FAIL_XML_DNS_ED:-0}" = "1" ]; then
@@ -1111,6 +1134,16 @@ EOF
     unset MOCK_SYMLINK_RESOLV_ON_ED
     cat > "$MOCK_BIN/xml" <<EOF
 #!/bin/sh
+if [ "\${1:-}" = "sel" ] && [ -n "\${MOCK_XML_SEL_TRUNC_MATCH:-}" ]; then
+    for _xa in "\$@"; do
+        case "\$_xa" in
+            *"\$MOCK_XML_SEL_TRUNC_MATCH"*)
+                printf '%s' "\${MOCK_XML_SEL_TRUNC_OUT:-}"
+                exit 0
+                ;;
+        esac
+    done
+fi
 if [ "\${1:-}" = "ed" ]; then
     [ -n "\${XML_ED_LOG:-}" ] && echo "xml \$*" >> "\$XML_ED_LOG"
     if [ "\${MOCK_FAIL_XML_DNS_ED:-0}" = "1" ]; then
@@ -1796,15 +1829,132 @@ EOF
         && grep -q 'error_reason=invalid_hostname' "$PFCTX_EVENT_DIR"/failed.*
 }
 
-run_case() {
-    num="$1"; title="$2"; fn="$3"
-    if ( "$fn" ) > "$TMPDIR_ROOT/case_$num.out" 2>&1; then
-        report_case "$num" "$title" "PASS" "ok"
-    else
-        report_case "$num" "$title" "FAIL" "assertion_failed"
-        [ -n "${PFCTX_DEBUG:-}" ] && sed 's/^/    | /' "$TMPDIR_ROOT/case_$num.out"
-    fi
+# ---------------------------------------------------------------- 33
+# O2 TDD (H3): empty <dnsserver/>, spaces/newlines in <domain>/<dnsserver>, non-default
+# unbound/dnsmasq port & interface, and fail-closed on truncated xml sel output
+_t33_ns() {
+    # shellcheck disable=SC2016 # Arguments are expanded inside the child sh -c invocation.
+    env PATH="$MOCK_BIN:$PATH" sh -c '. "$1"; . "$2"; shift 2; "$@"' \
+        _ "$d/modules/lock.sh" "$d/modules/net-state.sh" "$@"
 }
+
+_t33_ns_trunc() {
+    _tn_m="$1"; _tn_o="$2"; shift 2
+    # shellcheck disable=SC2016 # Arguments are expanded inside the child sh -c invocation.
+    env PATH="$MOCK_BIN:$PATH" MOCK_XML_SEL_TRUNC_MATCH="$_tn_m" MOCK_XML_SEL_TRUNC_OUT="$_tn_o" \
+        sh -c '. "$1"; . "$2"; shift 2; "$@"' \
+        _ "$d/modules/lock.sh" "$d/modules/net-state.sh" "$@"
+}
+
+t33() {
+    _t33_fs=$(printf '\037')
+    _t33_rs=$(printf '\036')
+    # (a) Empty <dnsserver/> + padded/newline <dnsserver> and <domain>
+    setup_sandbox t33a
+    _t33_nl='
+'
+    "$REAL_XMLSTARLET" ed -L -d "//system/dnsserver" -d "//system/dnsallowoverride" \
+        -u "//system/domain" -v "  corp.example.local${_t33_nl}" \
+        "$xml_file" || return 1
+    # 0 <dnsserver> elements must succeed (rc=0) with empty stdout (not treated as xml error)
+    _t33_zero=$(_t33_ns pfctx_dns_xml_read_servers "$xml_file") || return 1
+    [ -z "$_t33_zero" ] || return 1
+
+    "$REAL_XMLSTARLET" ed -L \
+        -s "//system" -t elem -n "dnsserver" -v "9.9.9.9" \
+        -s "//system" -t elem -n "dnsserver" -v "" \
+        -s "//system" -t elem -n "dnsserver" -v " 1.1.1.1${_t33_nl}" \
+        "$xml_file" || return 1
+    _t33_rd=$(_t33_ns pfctx_dns_xml_read_servers "$xml_file") || return 1
+    [ "$_t33_rd" = "9.9.9.9 1.1.1.1" ] || return 1
+    cat > "$d/mnt/context.sh" <<'EOF'
+ETH0_DNS="9.9.9.9 1.1.1.1"
+EOF
+    run_sandbox || return 1
+    [ "$(xcount '//system/dnsserver' "$xml_file")" -eq 2 ] \
+        && [ "$(xsel '//system/dnsserver[1]' "$xml_file")" = "9.9.9.9" ] \
+        && [ "$(xsel 'string-length(//system/dnsserver[1])' "$xml_file")" = "7" ] \
+        && [ "$(xsel '//system/dnsserver[2]' "$xml_file")" = "1.1.1.1" ] \
+        && [ "$(xsel 'string-length(//system/dnsserver[2])' "$xml_file")" = "7" ] \
+        && grep -Fxq "nameserver 9.9.9.9" "$d/resolv.conf" \
+        && grep -Fxq "nameserver 1.1.1.1" "$d/resolv.conf" \
+        && grep -Fxq "search corp.example.local" "$d/resolv.conf" || return 1
+    reset_counters
+    run_sandbox || return 1
+    [ "$(count_lines "$MV_COUNT_FILE")" -eq 0 ] \
+        && [ "$(count_lines "$RESOLV_WRITE_COUNT_FILE")" -eq 0 ] \
+        && [ "$(count_lines "$DNS_RELOAD_LOG")" -eq 0 ] || return 1
+
+    # (b) Unbound on non-53 port with <edns/> + dnsmasq without lo0 -> no 127.0.0.1, edns0 kept;
+    # adding lo0 to dnsmasq/interface -> 127.0.0.1 & ::1 included.
+    setup_sandbox t33b
+    "$REAL_XMLSTARLET" ed -L -d "//system/dnsallowoverride" \
+        -s "//pfsense" -t elem -n "unbound" -v "" \
+        -s "//unbound" -t elem -n "enable" -v "" \
+        -s "//unbound" -t elem -n "edns" -v "" \
+        -s "//unbound" -t elem -n "port" -v "5353" \
+        -s "//unbound" -t elem -n "active_interface" -v "all" \
+        -s "//pfsense" -t elem -n "dnsmasq" -v "" \
+        -s "//dnsmasq" -t elem -n "enable" -v "" \
+        -s "//dnsmasq" -t elem -n "port" -v "53" \
+        -s "//dnsmasq" -t elem -n "interface" -v "lan" \
+        "$xml_file" || return 1
+    _t33_out=$(_t33_ns pfctx_dns_render_resolvconf "$xml_file" "9.9.9.9" "$d/var_etc") || return 1
+    ! printf '%s\n' "$_t33_out" | grep -Fxq "nameserver 127.0.0.1" \
+        && printf '%s\n' "$_t33_out" | grep -Fxq "nameserver 9.9.9.9" \
+        && printf '%s\n' "$_t33_out" | grep -Fxq "options edns0" || return 1
+
+    "$REAL_XMLSTARLET" ed -L -u "//dnsmasq/interface" -v "lan,lo0" "$xml_file" || return 1
+    _t33_out2=$(_t33_ns pfctx_dns_render_resolvconf "$xml_file" "9.9.9.9" "$d/var_etc") || return 1
+    printf '%s\n' "$_t33_out2" | grep -Fxq "nameserver 127.0.0.1" \
+        && printf '%s\n' "$_t33_out2" | grep -Fxq "nameserver ::1" || return 1
+
+    # (c) Truncated xml sel output (rc=0) fails closed in render_resolvconf, xml_read_servers, xml_update_servers.
+    _t33_r1=0
+    _t33_ns_trunc "dnsallowoverride" "0${_t33_fs}0" \
+        pfctx_dns_render_resolvconf "$xml_file" "9.9.9.9" "$d/var_etc" >/dev/null || _t33_r1=$?
+    [ "$_t33_r1" -eq 1 ] || return 1
+
+    _t33_r2=0
+    _t33_ns_trunc "dnsserver" "1 2" \
+        pfctx_dns_xml_read_servers "$xml_file" >/dev/null || _t33_r2=$?
+    [ "$_t33_r2" -eq 1 ] || return 1
+
+    _t33_r3=0
+    _t33_ns_trunc "dnsserver" "1 2" \
+        pfctx_dns_xml_update_servers "$xml_file" "9.9.9.9" >/dev/null || _t33_r3=$?
+    [ "$_t33_r3" -eq 1 ] || return 1
+
+    # Sentinel present, but record count (1) mismatches declared count (2) -> fail closed
+    _t33_r4=0
+    _t33_ns_trunc "dnsserver" "1 2${_t33_rs}9.9.9.9${_t33_rs}END" \
+        pfctx_dns_xml_read_servers "$xml_file" >/dev/null || _t33_r4=$?
+    [ "$_t33_r4" -eq 1 ] || return 1
+
+    # Former delimiter text is ordinary XML text now (delimiter is control char \037): port "53@PFCTX_F@lo0"
+    # is simply not 53, so no loopback; render succeeds and fields never shift.
+    "$REAL_XMLSTARLET" ed -L -u "//dnsmasq/interface" -v "lan" \
+        -u "//dnsmasq/port" -v "53@PFCTX_F@lo0" "$xml_file" || return 1
+    _t33_r5=0
+    _t33_out5=$(_t33_ns pfctx_dns_render_resolvconf "$xml_file" "9.9.9.9" "$d/var_etc") || _t33_r5=$?
+    [ "$_t33_r5" -eq 0 ] \
+        && ! printf '%s\n' "$_t33_out5" | grep -Fxq "nameserver 127.0.0.1" \
+        && printf '%s\n' "$_t33_out5" | grep -Fxq "nameserver 9.9.9.9" || return 1
+    # Domain ending in "@PFCTX_F" (old delimiter prefix) must be kept verbatim in the search line.
+    "$REAL_XMLSTARLET" ed -L -u "//system/domain" -v "corp.example@PFCTX_F" "$xml_file" || return 1
+    _t33_out6=$(_t33_ns pfctx_dns_render_resolvconf "$xml_file" "9.9.9.9" "$d/var_etc") || return 1
+    printf '%s\n' "$_t33_out6" | grep -Fxq "search corp.example@PFCTX_F" || return 1
+
+    # Extra FS delimiter in mocked policy output (11 FS instead of 10) must fail closed
+    _t33_r6=0
+    _t33_ns_trunc "dnsallowoverride" "0${_t33_fs}1${_t33_fs}0${_t33_fs}0${_t33_fs}${_t33_fs}53${_t33_fs}lo0${_t33_fs}lan${_t33_fs}${_t33_fs}${_t33_fs}dom${_t33_fs}END" \
+        pfctx_dns_render_resolvconf "$xml_file" "9.9.9.9" "$d/var_etc" >/dev/null || _t33_r6=$?
+    [ "$_t33_r6" -eq 1 ]
+}
+
+# run_case() and skip_case() come from lib_common.sh. The cases share state, so they run one by one.
+# shellcheck disable=SC2034 # Read by run_case() in lib_common.sh.
+PFCTX_CASE_JOBS=1
 
 run_case 1  "Приоритет ETHx_DNS над ETHERNETx_DNS в пределах одного интерфейса" t01
 run_case 2  "Пробельный ETHx_DNS (фоллбэк на ETHERNETx_DNS) и пустой DNS как строгий no-op" t02
@@ -1838,6 +1988,7 @@ run_case 29 "RED/GREEN: пост-проверка фактического resol
 run_case 30 "Политика NOT_SAVED: очистка нового write-ahead pending (без утечки) при сохранении старого pending" t30
 run_case 31 "Идемпотентность и сохранность сторонних DNS-настроек при повторе с активным service-utils.inc" t31
 run_case 32 "D-14: семантическая эквивалентность IPv6 DNS и валидация SET_HOSTNAME" t32
+run_case 33 "O2 (H3): пустой <dnsserver/>, пробелы/\\n в <domain>/<dnsserver>, порты unbound/dnsmasq и отказ на усечённом xml sel" t33
 
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]

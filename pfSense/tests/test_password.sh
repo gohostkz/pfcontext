@@ -676,12 +676,23 @@ run_password_change_test "10" "Пароль с кириллицей" 'Парол
     cp "$xml_file" "$backup_xml_file"
     reset_fault_env
     export MOCK_XML_FILE="$xml_file" ARGV_LOG CALL_COUNT_FILE
-    SECRET='SuperSecretToken_NoLeak_987!'
-    PASSWORD_ROOT=""
-    PASSWORD="$SECRET"
+    SECRET_PW='SuperSecretToken_NoLeak_987!'
+    SECRET_ROOT='RootSecretToken_NoLeak_654!'
+    PASSWORD_ROOT="$SECRET_ROOT"
+    PASSWORD="$SECRET_PW"
     . "$PASS_BLOCK"
     . "$SYNC_CONF"
-    ! grep -Fq "$SECRET" "$LOG" && ! grep -Fq "$SECRET" "$ARGV_LOG"
+    final_hash=$(get_xml_hash "$xml_file")
+    calls=$(get_call_count "$CALL_COUNT_FILE")
+    [ "$calls" -eq 1 ] \
+        && [ "$final_hash" != "$init_hash" ] \
+        && [ "${PASSWORD_SYNC_FAILED:-}" = "NO" ] \
+        && verify_real_bcrypt "$SECRET_ROOT" "$final_hash" \
+        && ! grep -Fq "$SECRET_PW" "$LOG" \
+        && ! grep -Fq "$SECRET_PW" "$ARGV_LOG" \
+        && ! grep -Fq "$SECRET_ROOT" "$LOG" \
+        && ! grep -Fq "$SECRET_ROOT" "$ARGV_LOG" \
+        && ! grep -Fq "$final_hash" "$LOG"
 ) && report_case "20" "Отсутствие раскрытия паролей в журналах и аргументах процессов" "PASS" "absent_in_log_and_argv" || report_case "20" "Отсутствие раскрытия паролей в журналах и аргументах процессов" "FAIL" "secret_leaked"
 
 # --- New Stage 2 stabilization scenarios ---
@@ -1145,17 +1156,17 @@ run_password_change_test "30" "Граничная длина bcrypt: 72 байт
     # a) Legacy second argument rejected immediately without reading stdin
     rc_legacy=0
     out_legacy=$(pfSsh.php playback ChangePassTool admin legacy_arg </dev/null 2>&1) || rc_legacy=$?
-    [ "$rc_legacy" -eq 1 ] && echo "$out_legacy" | grep -q "use stdin"
+    [ "$rc_legacy" -eq 1 ] && echo "$out_legacy" | grep -q "use stdin" || exit 1
 
     # b) Missing username rejected immediately
     rc_nouser=0
     out_nouser=$(printf 'abc' | pfSsh.php playback ChangePassTool 2>&1) || rc_nouser=$?
-    [ "$rc_nouser" -eq 1 ] && echo "$out_nouser" | grep -q "Username argument is required"
+    [ "$rc_nouser" -eq 1 ] && echo "$out_nouser" | grep -q "Username argument is required" || exit 1
 
     # c) Open pipe without input times out cleanly via PFCTX_STDIN_TIMEOUT=1
     rc_timeout=0
     out_timeout=$( (sleep 3 | PFCTX_STDIN_TIMEOUT=1 pfSsh.php playback ChangePassTool admin) 2>&1 ) || rc_timeout=$?
-    [ "$rc_timeout" -eq 1 ] && echo "$out_timeout" | grep -q "Timed out waiting for password on stdin"
+    [ "$rc_timeout" -eq 1 ] && echo "$out_timeout" | grep -q "Timed out waiting for complete password on stdin" || exit 1
 
     # d) pfSense helper failure (write_config returns false) fails ChangePassTool
     rc_wfail=0
@@ -1423,7 +1434,7 @@ run_password_change_test "30" "Граничная длина bcrypt: 72 байт
     if [ "$tail_rc" -eq 1 ] \
         && [ -f "$PID" ] \
         && grep -q "FINISH WITH ERRORS" "$LOG" \
-        && ! grep -qx '.*\[context\] FINISH$' "$LOG"; then
+        && ! grep -qE '\[ContextOnly\] \[RES:OK\] \[RC:0\] FINISH$' "$LOG"; then
         report_case "46" "Корректный итоговый код завершения при критической ошибке" "PASS" "exit_rc=1_pid_retained_finish_with_errors"
     else
         report_case "46" "Корректный итоговый код завершения при критической ошибке" "FAIL" "bad_exit_rc_or_pid_deleted"

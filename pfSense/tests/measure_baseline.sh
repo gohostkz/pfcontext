@@ -43,6 +43,8 @@ set -u
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 # shellcheck source=tests/lib_common.sh
 . "$SCRIPT_DIR/lib_common.sh"
+# shellcheck source=tests/lib_netmock.sh
+. "$SCRIPT_DIR/lib_netmock.sh"
 REPO_DIR=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)
 SRC_DIR="${PFCTX_SRC_DIR:-$REPO_DIR}"
 
@@ -92,14 +94,6 @@ WRAP_BIN="$TMPDIR_ROOT/wrap_bin"
 mkdir -p "$MOCK_BIN" "$WRAP_BIN" || {
     echo "ERROR: failed to initialize mock/wrapper directories" >&2
     exit 1
-}
-
-SYS_PATH="/usr/bin:/bin"
-
-# Escape \, &, and | so a path can be used safely in a `sed s|...|...|` replacement.
-# Args: $1 - raw string. Output: escaped string on stdout. Returns: 0. Side effects: none.
-sed_escape_repl() {
-    printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/&/\\&/g' -e 's/|/\\|/g'
 }
 
 # Locate a real host utility in /usr/bin or /bin (ignoring mock/wrap dirs).
@@ -347,205 +341,9 @@ build_wrappers_and_mocks() {
         [ -n "$_real" ] && make_wrapper "$_cmd" "$_real" plain
     done
 
-    _real_uname=$(resolve_sys_bin uname)
-
-    # Stateful mocks reset PATH=$SYS_PATH immediately after logging so internal
-    # helper commands inside mocks are never counted as production calls.
-    cat > "$MOCK_BIN/mount" <<EOF
-#!/bin/sh
-[ -n "\${TRACE_PROC_LOG:-}" ] && printf '%s\n' "mount" >> "\$TRACE_PROC_LOG"
-PATH="$SYS_PATH"
-if [ "\$#" -eq 0 ]; then
-    [ -z "\${MOCK_MOUNTED_LINE:-}" ] || echo "\$MOCK_MOUNTED_LINE"
-    exit 0
-fi
-exit 0
-EOF
-
-    cat > "$MOCK_BIN/umount" <<EOF
-#!/bin/sh
-[ -n "\${TRACE_PROC_LOG:-}" ] && printf '%s\n' "umount" >> "\$TRACE_PROC_LOG"
-exit 0
-EOF
-
-    cat > "$MOCK_BIN/uname" <<EOF
-#!/bin/sh
-[ -n "\${TRACE_PROC_LOG:-}" ] && printf '%s\n' "uname" >> "\$TRACE_PROC_LOG"
-PATH="$SYS_PATH"
-if [ "\${1:-}" = "-n" ] && [ -n "\${MOCK_HOSTNAME_FILE:-}" ] && [ -f "\$MOCK_HOSTNAME_FILE" ]; then
-    cat "\$MOCK_HOSTNAME_FILE"
-    exit 0
-fi
-exec "$_real_uname" "\$@"
-EOF
-
-    cat > "$MOCK_BIN/hostname" <<EOF
-#!/bin/sh
-[ -n "\${TRACE_PROC_LOG:-}" ] && printf '%s\n' "hostname" >> "\$TRACE_PROC_LOG"
-PATH="$SYS_PATH"
-if [ "\$#" -eq 0 ]; then
-    cat "\${MOCK_HOSTNAME_FILE:-/etc/hostname}"
-    exit 0
-fi
-printf '%s\n' "\$1" > "\$MOCK_HOSTNAME_FILE"
-exit 0
-EOF
-
-    cat > "$MOCK_BIN/ifconfig" <<EOF
-#!/bin/sh
-[ -n "\${TRACE_PROC_LOG:-}" ] && printf '%s\n' "ifconfig" >> "\$TRACE_PROC_LOG"
-PATH="$SYS_PATH"
-_if_dir="\${MOCK_NET_DIR:?}/ifaces"
-_if_ord="\${MOCK_NET_DIR}/if_order"
-
-if [ "\${1:-}" = "-l" ]; then
-    if [ -f "\$_if_ord" ]; then
-        _out=""
-        while IFS= read -r _n; do
-            [ -f "\$_if_dir/\$_n" ] && _out="\${_out}\${_out:+ }\${_n}"
-        done < "\$_if_ord"
-        printf '%s\n' "\$_out"
-    else
-        ls "\$_if_dir" 2>/dev/null | tr '\n' ' ' | sed 's/ \$/\n/'
-    fi
-    exit 0
-fi
-
-_dev="\${1:-}"
-[ -n "\$_dev" ] || exit 1
-_f="\$_if_dir/\$_dev"
-
-if [ "\$#" -eq 1 ]; then
-    [ -f "\$_f" ] || { echo "ifconfig: interface \$_dev does not exist" >&2; exit 1; }
-    _flags=\$(sed -n 's/^FLAGS=//p' "\$_f" | head -n 1)
-    _mac=\$(sed -n 's/^MAC=//p' "\$_f" | head -n 1)
-    _descr=\$(sed -n 's/^DESCR=//p' "\$_f" | head -n 1)
-    if [ "\$_flags" = "DOWN" ]; then
-        printf '%s: flags=8802<BROADCAST,SIMPLEX,MULTICAST> metric 0 mtu 1500\n' "\$_dev"
-    else
-        printf '%s: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> metric 0 mtu 1500\n' "\$_dev"
-    fi
-    [ -n "\$_descr" ] && printf '\tdescription: %s\n' "\$_descr"
-    [ -n "\$_mac" ] && printf '\tether %s\n' "\$_mac"
-    grep '^IP=' "\$_f" | while IFS='=' read -r _k _val; do
-        _ip="\${_val%%|*}"
-        _mask="\${_val#*|}"
-        printf '\tinet %s netmask %s broadcast 255.255.255.255\n' "\$_ip" "\$_mask"
-    done
-    exit 0
-fi
-
-shift
-[ -f "\$_f" ] || { echo "ifconfig: interface \$_dev does not exist" >&2; exit 1; }
-[ -n "\${TRACE_IFACE_MUT_LOG:-}" ] && printf 'ifconfig %s %s\n' "\$_dev" "\$*" >> "\$TRACE_IFACE_MUT_LOG"
-
-_cur_mac=\$(sed -n 's/^MAC=//p' "\$_f" | head -n 1)
-_cur_flags=\$(sed -n 's/^FLAGS=//p' "\$_f" | head -n 1)
-_cur_descr=\$(sed -n 's/^DESCR=//p' "\$_f" | head -n 1)
-
-if [ "\${1:-}" = "ether" ] && [ "\$#" -ge 2 ]; then
-    _tmp="\${_f}.tmp.\$\$"
-    {
-        printf 'MAC=%s\n' "\$2"
-        printf 'FLAGS=%s\n' "\${_cur_flags:-UP}"
-        printf 'DESCR=%s\n' "\$_cur_descr"
-        grep '^IP=' "\$_f" || true
-    } > "\$_tmp" && mv "\$_tmp" "\$_f"
-    exit 0
-fi
-
-if [ "\${1:-}" = "description" ] && [ "\$#" -ge 2 ]; then
-    _tmp="\${_f}.tmp.\$\$"
-    {
-        printf 'MAC=%s\n' "\$_cur_mac"
-        printf 'FLAGS=%s\n' "\${_cur_flags:-UP}"
-        printf 'DESCR=%s\n' "\$2"
-        grep '^IP=' "\$_f" || true
-    } > "\$_tmp" && mv "\$_tmp" "\$_f"
-    exit 0
-fi
-
-if [ "\${1:-}" = "inet" ] && [ "\${3:-}" = "-alias" ]; then
-    _del_ip="\$2"
-    _tmp="\${_f}.tmp.\$\$"
-    {
-        printf 'MAC=%s\n' "\$_cur_mac"
-        printf 'FLAGS=%s\n' "\${_cur_flags:-UP}"
-        printf 'DESCR=%s\n' "\$_cur_descr"
-        grep '^IP=' "\$_f" | grep -Fv "IP=\${_del_ip}|" || true
-    } > "\$_tmp" && mv "\$_tmp" "\$_f"
-    exit 0
-fi
-
-if [ "\${1:-}" = "inet" ] && [ "\${3:-}" = "netmask" ] && [ "\$#" -ge 4 ]; then
-    _new_ip="\$2"
-    _new_mask="\$4"
-    _is_alias=0
-    _new_descr="\$_cur_descr"
-    shift 4
-    while [ "\$#" -gt 0 ]; do
-        case "\$1" in
-            alias) _is_alias=1 ;;
-            description) shift; [ "\$#" -gt 0 ] && _new_descr="\$1" ;;
-        esac
-        shift || true
-    done
-    _tmp="\${_f}.tmp.\$\$"
-    {
-        printf 'MAC=%s\n' "\$_cur_mac"
-        printf 'FLAGS=%s\n' "\${_cur_flags:-UP}"
-        printf 'DESCR=%s\n' "\$_new_descr"
-        if [ "\$_is_alias" -eq 1 ]; then
-            grep '^IP=' "\$_f" || true
-            if ! grep -Fq "IP=\${_new_ip}|" "\$_f"; then
-                printf 'IP=%s|%s\n' "\$_new_ip" "\$_new_mask"
-            fi
-        else
-            printf 'IP=%s|%s\n' "\$_new_ip" "\$_new_mask"
-            grep '^IP=' "\$_f" | sed -n '2,\$p' || true
-        fi
-    } > "\$_tmp" && mv "\$_tmp" "\$_f"
-    exit 0
-fi
-exit 0
-EOF
-
-    cat > "$MOCK_BIN/netstat" <<EOF
-#!/bin/sh
-[ -n "\${TRACE_PROC_LOG:-}" ] && printf '%s\n' "netstat" >> "\$TRACE_PROC_LOG"
-PATH="$SYS_PATH"
-echo "Routing tables"
-echo "Internet:"
-echo "Destination        Gateway            Netif"
-if [ -f "\${MOCK_ROUTES_FILE:-}" ]; then
-    cat "\$MOCK_ROUTES_FILE"
-fi
-exit 0
-EOF
-
-    cat > "$MOCK_BIN/route" <<EOF
-#!/bin/sh
-[ -n "\${TRACE_PROC_LOG:-}" ] && printf '%s\n' "route" >> "\$TRACE_PROC_LOG"
-PATH="$SYS_PATH"
-_rf="\${MOCK_ROUTES_FILE:?}"
-[ -n "\${TRACE_ROUTE_MUT_LOG:-}" ] && printf 'route %s\n' "\$*" >> "\$TRACE_ROUTE_MUT_LOG"
-if [ "\${1:-}" = "delete" ] && [ "\${2:-}" = "default" ]; then
-    _tmp="\${_rf}.tmp.\$\$"
-    grep -v '^default[[:space:]]' "\$_rf" > "\$_tmp" || true
-    mv "\$_tmp" "\$_rf"
-    exit 0
-fi
-if [ "\${1:-}" = "add" ] && [ "\${2:-}" = "default" ] && [ -n "\${3:-}" ]; then
-    _gw="\$3"
-    _tmp="\${_rf}.tmp.\$\$"
-    {
-        printf 'default\t%s\twan\n' "\$_gw"
-        grep -v '^default[[:space:]]' "\$_rf" || true
-    } > "\$_tmp" && mv "\$_tmp" "\$_rf"
-    exit 0
-fi
-exit 0
-EOF
+    # Stateful network mocks (mount, umount, uname, hostname, ifconfig, netstat, route, pfctl)
+    # come from lib_netmock.sh and count themselves into $TRACE_PROC_LOG.
+    netmock_install "$MOCK_BIN"
 
     cat > "$MOCK_BIN/pfSsh.php" <<EOF
 #!/bin/sh
@@ -571,50 +369,7 @@ EOF
 exit 0
 EOF
 
-    cat > "$MOCK_BIN/pfctl" <<EOF
-#!/bin/sh
-[ -n "\${TRACE_PROC_LOG:-}" ] && printf '%s\n' "pfctl" >> "\$TRACE_PROC_LOG"
-PATH="$SYS_PATH"
-_pfs="\${MOCK_PFCTL_STATE_FILE:-}"
-if [ "\${1:-}" = "-s" ] && [ "\${2:-}" = "info" ]; then
-    _st="Enabled"
-    [ -n "\$_pfs" ] && [ -f "\$_pfs" ] && _st=\$(cat "\$_pfs")
-    echo "Status: \$_st"
-    exit 0
-fi
-if [ "\${1:-}" = "-d" ] && [ -n "\$_pfs" ]; then
-    echo "Disabled" > "\$_pfs"
-elif [ "\${1:-}" = "-e" ] && [ -n "\$_pfs" ]; then
-    echo "Enabled" > "\$_pfs"
-fi
-exit 0
-EOF
-
     chmod +x "$MOCK_BIN"/*
-}
-
-# Register a mock network interface in the sandbox network state directory.
-# Args: $1 - net dir, $2 - iface, $3 - MAC, $4 - flags (UP|DOWN), $5 - descr, $6 - IP, $7 - netmask.
-# Returns: 0 on success, non-zero on write error.
-# Side effects: updates $1/if_order and creates $1/ifaces/$2.
-add_iface() {
-    printf '%s\n' "$2" >> "$1/if_order"
-    {
-        printf 'MAC=%s\n' "$3"
-        printf 'FLAGS=%s\n' "$4"
-        printf 'DESCR=%s\n' "$5"
-        [ -n "${6:-}" ] && printf 'IP=%s|%s\n' "$6" "$7"
-    } > "$1/ifaces/$2"
-}
-
-# Build a fresh sandboxed config.xml from tests/fixtures/config.xml.
-# Args: $1 - destination path. Returns: 0 on success, non-zero on error.
-# Side effects: writes $1 with a valid bcrypt hash and revision tag.
-build_fixture_xml() {
-    _bfx_h=$("$PHP_REAL" -r 'echo password_hash("initial_password", PASSWORD_BCRYPT);') || return 1
-    sed "s|__BCRYPT_HASH__|$_bfx_h|" "$FIXTURE_XML" \
-        | awk '/<\/pfsense>/{print "  <revision><time>1000</time><description>init</description><username>init</username></revision>"} {print}' \
-        > "$1"
 }
 
 # Initialize a clean sandbox with patched ContextOnly/modules pointing to $MOCK_BIN:$WRAP_BIN.
@@ -624,7 +379,7 @@ setup_sandbox() {
     d="$1"
     mkdir -p "$d/backup" "$d/tmp" "$d/mnt" "$d/modules" "$d/events" "$d/net/ifaces" "$d/var_etc" "$d/traces" || return 1
 
-    build_fixture_xml "$d/config.xml" || return 1
+    netmock_fixture_xml "$d/config.xml" "$PHP_REAL" "$FIXTURE_XML" init || return 1
     : > "$d/ctx.log"
     : > "$d/firstboot"
     : > "$d/cd0"
@@ -634,47 +389,12 @@ setup_sandbox() {
     printf 'default\t10.0.0.1\twan\n' > "$d/net/routes"
     printf 'Enabled\n' > "$d/pfctl.state"
 
-    add_iface "$d/net" vtnet0 "02:00:00:00:4f:83" UP "" "10.0.0.10" "255.255.255.0"
-    add_iface "$d/net" vtnet1 "02:00:00:00:c9:0f" UP "" "192.168.10.1" "255.255.255.0"
+    netmock_add_iface "$d/net" vtnet0 "02:00:00:00:4f:83" UP "" "10.0.0.10" "255.255.255.0"
+    netmock_add_iface "$d/net" vtnet1 "02:00:00:00:c9:0f" UP "" "192.168.10.1" "255.255.255.0"
 
-    _esc_d=$(sed_escape_repl "$d")
-    _esc_mock=$(sed_escape_repl "$MOCK_BIN")
-    _esc_wrap=$(sed_escape_repl "$WRAP_BIN")
-
-    # Rewrite only sandboxed copies; production files in $SRC_DIR are untouched.
-    # Quote PATH and rc.reload_all so spaces in TMPDIR do not split tokens.
+    # Only sandboxed copies are rewritten; production files in $SRC_DIR are untouched.
     # PATH uses ONLY $MOCK_BIN:$WRAP_BIN so any unwrapped external command fails loudly.
-    for _m in "$SRC_DIR/etc/context.d/modules/"*.sh; do
-        [ -f "$_m" ] || continue
-        _mb=$(basename "$_m")
-        sed -e "s|/etc/context.d/modules/|${_esc_d}/modules/|g" \
-            -e "s|/etc/context.d/ContextOnly|${_esc_d}/ContextOnly|g" \
-            -e "s|/var/run/pfcontext.lock|${_esc_d}/pfcontext.lock|g" \
-            -e "s|/var/run/pfcontext.events|${_esc_d}/events|g" \
-            -e "s|/var/run/pfctlcontext.pid|${_esc_d}/pfctlcontext.pid|g" \
-            -e "s|/var/run/pfcontext.dns.pending|${_esc_d}/pfcontext.dns.pending|g" \
-            -e "s|/etc/rc.reload_all|\"${_esc_mock}/rc.reload_all\"|g" \
-            -e "s|/var/log/context.log|${_esc_d}/ctx.log|g" \
-            -e "s|/etc/resolv.conf|${_esc_d}/resolv.conf|g" \
-            -e "s|^PATH=.*|PATH=\"${_esc_mock}:${_esc_wrap}\"|" \
-            "$_m" > "$d/modules/$_mb"
-        chmod +x "$d/modules/$_mb"
-    done
-    [ -f "$SRC_DIR/etc/context.d/VERSION" ] && cp "$SRC_DIR/etc/context.d/VERSION" "$d/VERSION"
-
-    sed -e "s|/cf/conf/config.xml|${_esc_d}/config.xml|g" \
-        -e "s|/cf/conf/backup/|${_esc_d}/backup/|g" \
-        -e "s|/var/log/context.log|${_esc_d}/ctx.log|g" \
-        -e "s|/etc/context.d/net.pid|${_esc_d}/net.pid|g" \
-        -e "s|/etc/context.d/firstboot|${_esc_d}/firstboot|g" \
-        -e "s|\. /etc/context\.d/modules/\([A-Za-z0-9_.-]*\)|. \"${_esc_d}/modules/\1\"|g" \
-        -e "s|/etc/context.d/modules/|${_esc_d}/modules/|g" \
-        -e "s|/mnt/context|${_esc_d}/mnt|g" \
-        -e "s|/dev/cd0|${_esc_d}/cd0|g" \
-        -e "s|/etc/resolv.conf|${_esc_d}/resolv.conf|g" \
-        -e "s|^PATH=.*|PATH=\"${_esc_mock}:${_esc_wrap}\"|" \
-        "$CONTEXT_ONLY" > "$d/ContextOnly"
-    chmod +x "$d/ContextOnly"
+    netmock_patch_tree "$d" "$SRC_DIR" "$CONTEXT_ONLY" "$MOCK_BIN" "$MOCK_BIN:$WRAP_BIN"
 }
 
 # Write a 2-interface (WAN+LAN, gateway, DNS) context.sh into the sandbox.
@@ -784,8 +504,8 @@ run_scenario() {
         TRACE_CFG_WRITE_ATT_LOG="${_rs_pfx}.cfg_write_att" \
         TRACE_CFG_WRITE_OK_LOG="${_rs_pfx}.cfg_write_ok" \
         TRACE_RELOAD_LOG="${_rs_pfx}.reload" \
-        TRACE_IFACE_MUT_LOG="${_rs_pfx}.iface_mut" \
-        TRACE_ROUTE_MUT_LOG="${_rs_pfx}.route_mut" \
+        IFACE_LOG="${_rs_pfx}.iface_mut" \
+        ROUTE_LOG="${_rs_pfx}.route_mut" \
         /bin/sh "$_rs_d/ContextOnly" >/dev/null 2>&1 || _rs_rc=$?
     return "$_rs_rc"
 }

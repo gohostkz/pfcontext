@@ -916,7 +916,28 @@ pfctx_read_version() {
 # private keys, OpenSSH public key blobs, inline PASSWORD*/bcrypt-hash/authorizedkeys values).
 # Args: $1 - message string. Output: sanitized single-line message on stdout. Returns: 0.
 pfctx_log_sanitize() {
-    _pls_in=$(printf '%s' "${1:-}" | tr '\r\n' '  ')
+    _pls_raw="${1:-}"
+    [ -n "$_pls_raw" ] || return 0
+    # Fast path (0 forks): only for single-line messages without any control char (LF/CR/TAB)
+    # and without any trigger substring of the 9 redaction regexes below (conservative
+    # case-insensitive superset); on any doubt, fall through to the full tr + sed -E pipeline.
+    case "$_pls_raw" in
+        *[[:cntrl:]]* \
+        |*\$2* \
+        |*[pP][rR][iI][vV][aA][tT][eE]* \
+        |*[sS][sS][hH]-* \
+        |*[eE][cC][dD][sS][aA]-[sS][hH][aA]2-* \
+        |*[sS][kK]-* \
+        |*[pP][aA][sS][sS][wW][oO][rR][dD]* \
+        |*[bB][cC][rR][yY][pP][tT]-[hH][aA][sS][hH]* \
+        |*[aA][uU][tT][hH][oO][rR][iI][zZ][eE][dD][kK][eE][yY][sS]*)
+            ;;
+        *)
+            printf '%s\n' "$_pls_raw"
+            return 0
+            ;;
+    esac
+    _pls_in=$(printf '%s' "$_pls_raw" | tr '\r\n' '  ')
     [ -n "$_pls_in" ] || return 0
     # shellcheck disable=SC2016 # sed needs literal dollar signs in the bcrypt pattern.
     printf '%s\n' "$_pls_in" | sed -E \
@@ -963,7 +984,15 @@ pfctx_log() {
         _pl_ver=$(pfctx_read_version "${PFCTX_MODULES_DIR:-/etc/context.d/modules}")
     fi
     _pl_run="${PFCTX_RUN_ID:-standalone.$$}"
-    _pl_src=$(printf '%s' "${PFCTX_EVENT_TYPE:-manual}" | tr -cs 'A-Za-z0-9_.-' '_' | sed -e 's/^_//' -e 's/_$//')
+    _pl_raw_src="${PFCTX_EVENT_TYPE:-manual}"
+    case "$_pl_raw_src" in
+        ''|*[!A-Za-z0-9_.-]*|_*|*_|*__*)
+            _pl_src=$(printf '%s' "$_pl_raw_src" | tr -cs 'A-Za-z0-9_.-' '_' | sed -e 's/^_//' -e 's/_$//')
+            ;;
+        *)
+            _pl_src="$_pl_raw_src"
+            ;;
+    esac
     [ -n "$_pl_src" ] || _pl_src="manual"
     _pl_ts=$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo '1970-01-01 00:00:00')
     _pl_target="${LOG:-${PFCTX_LOG:-/var/log/context.log}}"

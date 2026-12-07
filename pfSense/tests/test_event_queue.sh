@@ -1202,15 +1202,9 @@ t22() {
     [ "$(ev_count -name 'ev.*' -o -name 'retry.*' -o -name 'inflight.*')" -eq 0 ] && run_lock_free
 }
 
-run_case() {
-    num="$1"; title="$2"; fn="$3"
-    if ( "$fn" ) > "$TMPDIR_ROOT/case_$num.out" 2>&1; then
-        report_case "$num" "$title" "PASS" "ok"
-    else
-        report_case "$num" "$title" "FAIL" "assertion_failed"
-        [ -n "${PFCTX_DEBUG:-}" ] && sed 's/^/    | /' "$TMPDIR_ROOT/case_$num.out"
-    fi
-}
+# run_case() and skip_case() come from lib_common.sh. The cases share state, so they run one by one.
+# shellcheck disable=SC2034 # Read by run_case() in lib_common.sh.
+PFCTX_CASE_JOBS=1
 
 run_case 1  "Автоматическая обработка оставшейся очереди без нового события devd" t01
 run_case 2  "Обработка очереди после PFCTX_MAX_RERUNS" t02

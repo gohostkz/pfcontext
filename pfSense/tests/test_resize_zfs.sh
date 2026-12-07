@@ -1876,7 +1876,7 @@ echo 1
 EOF
     chmod +x "$BIN/gpart" "$BIN/sysctl"
     rc=0; PATH="$BIN:$PATH" sh "$MODDIR/ResizeZfs" || rc=$?
-    [ "$rc" -ne 0 ] && ! grep -q '^gpart commit\|^gpart resize\|^gpart recover' "$d/cmds.log"
+    [ "$rc" -ne 0 ] && ! grep -Eq '^gpart commit|^gpart resize|^gpart recover' "$d/cmds.log"
 }
 
 # A resize under backoff must not block unrelated ContextOnly recovery.
@@ -1912,7 +1912,7 @@ EOF
     chmod +x "$BIN/gpart"
     rc=0; PATH="$BIN:$PATH" sh "$MODDIR/ResizeZfs" || rc=$?
     [ "$rc" -ne 0 ] && grep -q '^gpart recover vtbd0$' "$d/cmds.log" \
-        && ! grep -q '^gpart resize\|^gpart commit\|^zpool online' "$d/cmds.log"
+        && ! grep -Eq '^gpart resize|^gpart commit|^zpool online' "$d/cmds.log"
 }
 
 # A later GEOM event neither hides nor removes an earlier permanent failure record.

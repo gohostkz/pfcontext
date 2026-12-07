@@ -597,39 +597,57 @@ t13() {
 # Symlink safety in lifecycle hooks: pre-install / pre-deinstall / post-* never unlink symlink targets
 t14() {
     _d="$TMPDIR_ROOT/t14"
-    mkdir -p "$_d/root/var/run" "$_d/root/etc" "$_d/root/usr/local/etc/newsyslog.conf.d" "$_d/root/var/etc/newsyslog.conf.d"
+    mkdir -p "$_d/a/root/var/run" "$_d/a/root/etc" "$_d/a/root/usr/local/etc/newsyslog.conf.d" "$_d/a/root/var/etc/newsyslog.conf.d"
     printf 'KEEP_ME\n' > "$_d/victim"
-    printf '/var/log/context.log root:wheel 640 7 1024 * JBCN\n' > "$_d/root/usr/local/etc/newsyslog.conf.d/pfcontext.conf"
-    ln -s "$_d/victim" "$_d/root/var/run/contextallrun_started"
-    ln -s "$_d/victim" "$_d/root/var/run/pfcontext.boot.state"
-    ln -s "$_d/victim" "$_d/root/var/run/pfcontext.boot.lock"
-    ln -s "$_d/victim" "$_d/root/var/run/pfctlcontext.pid"
-    ln -s "$_d/victim" "$_d/root/var/run/pfcontext.pkg.busy"
-    ln -s "$_d/victim" "$_d/root/var/etc/newsyslog.conf.d/pfcontext.conf"
+    printf '/var/log/context.log root:wheel 640 7 1024 * JBCN\n' > "$_d/a/root/usr/local/etc/newsyslog.conf.d/pfcontext.conf"
+
+    # (a) Fail-closed symlinks: pfcontext.pkg.busy and newsyslog target
+    ln -s "$_d/victim" "$_d/a/root/var/run/pfcontext.pkg.busy"
+    ln -s "$_d/victim" "$_d/a/root/var/etc/newsyslog.conf.d/pfcontext.conf"
 
     _rc_pre=0
-    PKG_ROOTDIR="$_d/root" PKG_UPGRADE="" sh "$SRC_DIR/pkg/pkg-pre-install" >/dev/null 2>&1 || _rc_pre=$?
+    PKG_ROOTDIR="$_d/a/root" PKG_UPGRADE="" sh "$SRC_DIR/pkg/pkg-pre-install" >/dev/null 2>&1 || _rc_pre=$?
     _rc_dep=0
-    PKG_ROOTDIR="$_d/root" PKG_UPGRADE="" sh "$SRC_DIR/pkg/pkg-pre-deinstall" >/dev/null 2>&1 || _rc_dep=$?
+    PKG_ROOTDIR="$_d/a/root" PKG_UPGRADE="" sh "$SRC_DIR/pkg/pkg-pre-deinstall" >/dev/null 2>&1 || _rc_dep=$?
     _rc_post_i=0
-    PKG_ROOTDIR="$_d/root" PKG_UPGRADE="" PFCTX_PKG_NO_SERVICE_RELOAD=1 sh "$SRC_DIR/pkg/pkg-post-install" >/dev/null 2>&1 || _rc_post_i=$?
+    PKG_ROOTDIR="$_d/a/root" PKG_UPGRADE="" PFCTX_PKG_NO_SERVICE_RELOAD=1 sh "$SRC_DIR/pkg/pkg-post-install" >/dev/null 2>&1 || _rc_post_i=$?
     _rc_post_d=0
-    PKG_ROOTDIR="$_d/root" PKG_UPGRADE="" PFCTX_PKG_NO_SERVICE_RELOAD=1 sh "$SRC_DIR/pkg/pkg-post-deinstall" >/dev/null 2>&1 || _rc_post_d=$?
+    PKG_ROOTDIR="$_d/a/root" PKG_UPGRADE="" PFCTX_PKG_NO_SERVICE_RELOAD=1 sh "$SRC_DIR/pkg/pkg-post-deinstall" >/dev/null 2>&1 || _rc_post_d=$?
 
     _busy_rc=0
     (
         # shellcheck source=/dev/null
         . "$SRC_DIR/etc/context.d/modules/lock.sh"
-        pfctx_pkg_is_busy "$_d/root/var/run/pfcontext.pkg.busy"
+        pfctx_pkg_is_busy "$_d/a/root/var/run/pfcontext.pkg.busy"
     ) || _busy_rc=$?
 
     [ "$_rc_pre" -ne 0 ] && [ "$_rc_dep" -ne 0 ] && [ "$_rc_post_i" -ne 0 ] && [ "$_rc_post_d" -ne 0 ] && [ "$_busy_rc" -ne 0 ] \
-        && [ -L "$_d/root/var/run/contextallrun_started" ] \
-        && [ -L "$_d/root/var/run/pfcontext.boot.state" ] \
-        && [ -L "$_d/root/var/run/pfcontext.boot.lock" ] \
-        && [ -L "$_d/root/var/run/pfctlcontext.pid" ] \
-        && [ -L "$_d/root/var/run/pfcontext.pkg.busy" ] \
-        && [ -L "$_d/root/var/etc/newsyslog.conf.d/pfcontext.conf" ] \
+        && [ -L "$_d/a/root/var/run/pfcontext.pkg.busy" ] \
+        && [ -L "$_d/a/root/var/etc/newsyslog.conf.d/pfcontext.conf" ] \
+        && [ "$(cat "$_d/victim")" = "KEEP_ME" ] || return 1
+
+    # (b) Marker/lock symlinks without pfcontext.pkg.busy symlink so pre-install and pre-deinstall
+    # actually execute past _set_busy/_ensure_busy and reach every [ ! -L ] cleanup guard.
+    mkdir -p "$_d/b/root/var/run" "$_d/b/root/etc"
+    ln -s "$_d/victim" "$_d/b/root/var/run/contextallrun_started"
+    ln -s "$_d/victim" "$_d/b/root/var/run/pfcontext.boot.state"
+    ln -s "$_d/victim" "$_d/b/root/var/run/pfcontext.boot.lock"
+    ln -s "$_d/victim" "$_d/b/root/var/run/pfctlcontext.pid"
+
+    _rc_pre_m=0
+    PKG_ROOTDIR="$_d/b/root" PKG_UPGRADE="" sh "$SRC_DIR/pkg/pkg-pre-install" >/dev/null 2>&1 || _rc_pre_m=$?
+    [ "$_rc_pre_m" -eq 0 ] \
+        && [ -L "$_d/b/root/var/run/contextallrun_started" ] \
+        && [ -L "$_d/b/root/var/run/pfcontext.boot.lock" ] \
+        && [ "$(cat "$_d/victim")" = "KEEP_ME" ] || return 1
+
+    _rc_dep_m=0
+    PKG_ROOTDIR="$_d/b/root" PKG_UPGRADE="" sh "$SRC_DIR/pkg/pkg-pre-deinstall" >/dev/null 2>&1 || _rc_dep_m=$?
+    [ "$_rc_dep_m" -eq 0 ] \
+        && [ -L "$_d/b/root/var/run/contextallrun_started" ] \
+        && [ -L "$_d/b/root/var/run/pfcontext.boot.state" ] \
+        && [ -L "$_d/b/root/var/run/pfcontext.boot.lock" ] \
+        && [ -L "$_d/b/root/var/run/pfctlcontext.pid" ] \
         && [ "$(cat "$_d/victim")" = "KEEP_ME" ]
 }
 
@@ -1475,15 +1493,9 @@ EOF
         && grep -q 'Completed reaper-safe deferred devd reload' "$_d/qr.log"
 }
 
-run_case() {
-    num="$1"; title="$2"; fn="$3"
-    if ( "$fn" ) > "$TMPDIR_ROOT/case_$num.out" 2>&1; then
-        report_case "$num" "$title" "PASS" "ok"
-    else
-        report_case "$num" "$title" "FAIL" "assertion_failed"
-        [ -n "${PFCTX_DEBUG:-}" ] && sed 's/^/    | /' "$TMPDIR_ROOT/case_$num.out"
-    fi
-}
+# run_case() and skip_case() come from lib_common.sh. The cases share state, so they run one by one.
+# shellcheck disable=SC2034 # Read by run_case() in lib_common.sh.
+PFCTX_CASE_JOBS=1
 
 # ---------------------------------------------------------------- 27
 # 1.6: the early boot hook is added to /etc/rc.custom_boot_early without touching user

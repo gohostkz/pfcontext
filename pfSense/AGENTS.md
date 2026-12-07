@@ -288,12 +288,14 @@ Apply these requirements to all subsequent pfcontext development stages.
 ## 21. Roles of the agents and the working cycle
 Work is done in the visible Herdr terminals (`hc ls`); no hidden or duplicate agent instances.
 
-| Role | Agent | Duties |
-| --- | --- | --- |
-| Orchestrator | Claude Code | Analysis, decomposition, assignment of tasks and file areas, acceptance, versions and commits. Writes no feature code; edits project instructions. |
-| Developer 1 | AntiGravity (Gemini) | Code, fixes, tests, remarks of the reviewer. |
-| Developer 2 | Claude Code (second session) | The same as Developer 1, on independent tasks. |
-| Reviewer | Codex | Read-only audit of the changes of both developers: logic, security, compatibility, regressions, excess complexity, sufficiency of tests; a repeat review after fixes. Changes no files. |
+| Name | Role | Agent (Herdr terminal) | Duties |
+| --- | --- | --- | --- |
+| Прораб | Orchestrator | Claude Code (`t1`) | Analysis, decomposition, assignment of tasks and file areas, acceptance, versions and commits. Writes no feature code; edits project instructions. |
+| Кулибин | Developer 1 | AntiGravity (`t4`) | Code, fixes, tests, remarks of the reviewer. |
+| Костыль | Developer 2 | Claude Code, second session (`t1f`) | The same as Developer 1, on independent tasks. |
+| Душнила | Reviewer | Codex (`t1c`) | Read-only audit of the changes of both developers: logic, security, compatibility, regressions, excess complexity, sufficiency of tests; a repeat review after fixes. Changes no files. |
+
+The terminal ids can change after a restart: find them with `hc ls --table` and `herdr-app ls`, and set the pane titles again with `herdr-app do pane.rename --pane <pane id> --name <name>` (pane ids from `herdr-app ls`). Titles only; roles, models and sessions stay as they are. The names are used in every task, status and report, each with the work that agent did.
 
 Rules:
 - The orchestrator names the files each developer may change; two developers never edit the same file. Use separate Git worktrees when the areas overlap.
@@ -301,3 +303,11 @@ Rules:
 - A change is accepted only after the reviewer's approval and the checks of sections 7, 14, 15, 19 and 20.
 - No `commit` or `push` without the user's approval.
 - A stage is marked done in `ROADMAP.md` only when all its acceptance criteria are met.
+
+### Orchestration cycle
+- Never block on one agent. Start a status watcher (a loop over `hc ls --table` that prints a line when the status of any named agent changes) as a background monitor, and handle each event as it arrives: `done` - read the result and pass it on; `blocked` - a permission request is waiting; `idle` with no result - the task was not taken, send it again.
+- `hc wait <t> --timeout N` is only a bounded check, never the main loop. If it times out or is interrupted, run `hc ls --table`, restart the watcher if it is gone, and go on from the current statuses; no work is lost because results stay on the agents' screens (`hc read <t> --lines N`).
+- Independent tasks run in parallel on separate files; an agent that finishes is given the next task at once (the next implementation step, a review, or a plan). The reviewer works as soon as a developer's files are stable.
+- A permission request of an agent (`blocked`): read the whole command first. A plain, clearly in-scope command can be allowed; a command that cannot be read with certainty (scripts rewriting files, compound `rm`) is declined and the agent is told to use the `Edit` tool and simple commands. A safety prompt is never bypassed and the permission mode of a session is never changed.
+- The orchestrator decides inside the agreed scope (ROADMAP stages, this file) and asks the user only for critical decisions: commits and pushes, version increases, anything outside the agreed scope, dangerous operations on real systems.
+- Reports to the user name the agents and what each did (for example: "Кулибин: tests 11-12; Душнила: review; Костыль: shared `run_case()`").

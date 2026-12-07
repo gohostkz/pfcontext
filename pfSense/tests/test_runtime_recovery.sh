@@ -145,6 +145,16 @@ EOF
 
 cat > "$MOCK_BIN/xml" <<EOF
 #!/bin/sh
+if [ "\${1:-}" = "sel" ] && [ -n "\${MOCK_XML_SEL_TRUNC_MATCH:-}" ]; then
+    for _xa in "\$@"; do
+        case "\$_xa" in
+            *"\$MOCK_XML_SEL_TRUNC_MATCH"*)
+                printf '%s' "\${MOCK_XML_SEL_TRUNC_OUT:-}"
+                exit 0
+                ;;
+        esac
+    done
+fi
 if [ "\${1:-}" = "val" ] && [ -n "\${MOCK_FAIL_XML_VAL_FILE:-}" ]; then
     _last=""
     for _a in "\$@"; do _last="\$_a"; done
@@ -942,7 +952,9 @@ ETH0_TYPE="wan"
 EOF
     export MOCK_FAIL_MV=1
     rc=0; run_sandbox || rc=$?
-    [ "$rc" -eq 1 ] && grep -qi 'dhcp' "$LOG"
+    [ "$rc" -eq 1 ] && grep -qi 'dhcp' "$LOG" \
+        && [ "$(iface_primary_ip re0)" = "198.51.100.9" ] \
+        && ! iface_has_ip re0 "192.0.2.50"
 }
 
 # ---------------------------------------------------------------- 10
@@ -2143,15 +2155,94 @@ t61() {
     [ "$rc" -ne 0 ] && [ "$(cur_default_gw)" = "10.0.0.53" ] && ! grep -q '^route delete' "$ROUTE_LOG"
 }
 
-run_case() {
-    num="$1"; title="$2"; fn="$3"
-    if ( "$fn" ) > "$TMPDIR_ROOT/case_$num.out" 2>&1; then
-        report_case "$num" "$title" "PASS" "ok"
-    else
-        report_case "$num" "$title" "FAIL" "assertion_failed"
-        [ -n "${PFCTX_DEBUG:-}" ] && sed 's/^/    | /' "$TMPDIR_ROOT/case_$num.out"
-    fi
+# O2 TDD (H4): snapshot_init (mixed DHCP + static + VIP-first NIC) and reconcile_gateway
+# (active static WANGW, disabled WANGW, DHCP WAN, and truncated xml sel output).
+t62() {
+    _t62_fs=$(printf '\037')
+    _t62_rs=$(printf '\036')
+    # (a) snapshot_init: re0 is dhcp (flag=1), em0 has VIP before XML static primary 192.168.10.1 (flag=0)
+    setup_sandbox t62a
+    add_iface re0 "02:00:00:00:00:11" UP WAN "192.0.2.50" "255.255.255.0"
+    add_iface em0 "02:00:00:00:00:22" UP LAN "192.168.10.254" "255.255.255.0" "192.168.10.1" "255.255.255.0"
+    seed_wan_lan_xml "dhcp" "re0" "02:00:00:00:00:11"
+    # shellcheck source=/dev/null
+    . "$d/modules/lock.sh"
+    # shellcheck source=/dev/null
+    . "$d/modules/net-state.sh"
+    pfctx_net_snapshot_init "$xml_file" "$d/resolv.conf" || return 1
+    grep -Fxq "re0|02:00:00:00:00:11|UP|WAN|192.0.2.50|255.255.255.0|1" "$PFCTX_NET_SNAPSHOT_DIR/ifaces.snap" \
+        && grep -Fxq "em0|02:00:00:00:00:22|UP|LAN|192.168.10.1|255.255.255.0|0" "$PFCTX_NET_SNAPSHOT_DIR/ifaces.snap" || return 1
+    pfctx_net_snapshot_cleanup
+
+    # (a2) snapshot_init: truncated xml sel output (rc=0, missing RS+END marker) must NOT accept partial XML record
+    MOCK_XML_SEL_TRUNC_MATCH="count(//interfaces/*)" MOCK_XML_SEL_TRUNC_OUT="2${_t62_rs}re0${_t62_fs}dhcp" \
+        pfctx_net_snapshot_init "$xml_file" "$d/resolv.conf" || return 1
+    grep -Fxq "re0|02:00:00:00:00:11|UP|WAN|192.0.2.50|255.255.255.0|0" "$PFCTX_NET_SNAPSHOT_DIR/ifaces.snap" \
+        && grep -Fxq "em0|02:00:00:00:00:22|UP|LAN|192.168.10.254|255.255.255.0|0" "$PFCTX_NET_SNAPSHOT_DIR/ifaces.snap" || return 1
+    pfctx_net_snapshot_cleanup
+
+    # (b1) reconcile_gateway: static WAN + active WANGW reconciles missing default route
+    setup_sandbox t62b
+    add_iface re0 "02:00:00:00:00:11" UP WAN "10.0.0.10" "255.255.255.0"
+    seed_wan_lan_xml "10.0.0.10" "re0" "02:00:00:00:00:11"
+    "$REAL_XMLSTARLET" ed -L \
+        -s "//pfsense" -t elem -n "gateways" -v "" \
+        -s "//gateways" -t elem -n "gateway_item" -v "" \
+        -s "//gateways/gateway_item[last()]" -t elem -n "interface" -v "wan" \
+        -s "//gateways/gateway_item[last()]" -t elem -n "gateway" -v "10.0.0.1" \
+        -s "//gateways/gateway_item[last()]" -t elem -n "name" -v "WANGW" \
+        -s "//gateways/gateway_item[last()]" -t elem -n "ipprotocol" -v "inet" \
+        -s "//gateways" -t elem -n "defaultgw4" -v "WANGW" \
+        -s "//interfaces/wan" -t elem -n "gateway" -v "WANGW" \
+        "$xml_file" || return 1
+    : > "$MOCK_ROUTES_FILE"; : > "$ROUTE_LOG"
+    # shellcheck source=/dev/null
+    . "$d/modules/lock.sh"
+    # shellcheck source=/dev/null
+    . "$d/modules/net-state.sh"
+    pfctx_net_reconcile_gateway "$xml_file" "10.0.0.1" "10.0.0.1" "0" || return 1
+    [ "$(cur_default_gw)" = "10.0.0.1" ] || return 1
+
+    # (b2) reconcile_gateway: disabled WANGW must NOT restore route
+    "$REAL_XMLSTARLET" ed -L -s "//gateways/gateway_item[name='WANGW']" -t elem -n "disabled" -v "" "$xml_file" || return 1
+    : > "$MOCK_ROUTES_FILE"; : > "$ROUTE_LOG"
+    pfctx_net_reconcile_gateway "$xml_file" "10.0.0.1" "10.0.0.1" "0" || return 1
+    [ -z "$(cur_default_gw)" ] && ! grep -q '^route add' "$ROUTE_LOG" || return 1
+
+    # (b3) reconcile_gateway: DHCP WAN must NOT restore route
+    "$REAL_XMLSTARLET" ed -L -d "//gateways/gateway_item[name='WANGW']/disabled" \
+        -u "//interfaces/wan/ipaddr" -v "dhcp" "$xml_file" || return 1
+    : > "$MOCK_ROUTES_FILE"; : > "$ROUTE_LOG"
+    pfctx_net_reconcile_gateway "$xml_file" "10.0.0.1" "10.0.0.1" "0" || return 1
+    [ -z "$(cur_default_gw)" ] && ! grep -q '^route add' "$ROUTE_LOG" || return 1
+
+    # (b4) reconcile_gateway: truncated xml sel output (rc=0) must skip safely without route mutation
+    "$REAL_XMLSTARLET" ed -L -u "//interfaces/wan/ipaddr" -v "10.0.0.10" "$xml_file" || return 1
+    : > "$MOCK_ROUTES_FILE"; : > "$ROUTE_LOG"
+    MOCK_XML_SEL_TRUNC_MATCH="count(//interfaces/wan)" MOCK_XML_SEL_TRUNC_OUT="1${_t62_fs}0" \
+        pfctx_net_reconcile_gateway "$xml_file" "10.0.0.1" "10.0.0.1" "0" || return 1
+    [ -z "$(cur_default_gw)" ] && ! grep -q '^route add' "$ROUTE_LOG" || return 1
+
+    # (b5) reconcile_gateway: whitespace-padded raw <ipaddr> must stay rejected (no normalize-space)
+    "$REAL_XMLSTARLET" ed -L -u "//interfaces/wan/ipaddr" -v " 10.0.0.10 " "$xml_file" || return 1
+    : > "$MOCK_ROUTES_FILE"; : > "$ROUTE_LOG"
+    pfctx_net_reconcile_gateway "$xml_file" "10.0.0.1" "10.0.0.1" "0" || return 1
+    [ -z "$(cur_default_gw)" ] && ! grep -q '^route add' "$ROUTE_LOG" || return 1
+
+    # (b6) reconcile_gateway: former delimiter text + newline inside <wan/ipaddr> is ordinary text (not a valid IPv4)
+    # and must NOT spoof WANGW/10.0.0.1 across fields
+    _t62_nl='
+'
+    "$REAL_XMLSTARLET" ed -L -u "//interfaces/wan/ipaddr" -v "10.0.0.10@PFCTX_F@WANGW@PFCTX_F@10.0.0.1${_t62_nl}" \
+        -u "//gateways/defaultgw4" -v "OTHER" "$xml_file" || return 1
+    : > "$MOCK_ROUTES_FILE"; : > "$ROUTE_LOG"
+    pfctx_net_reconcile_gateway "$xml_file" "10.0.0.1" "10.0.0.1" "0" || return 1
+    [ -z "$(cur_default_gw)" ] && ! grep -q '^route add' "$ROUTE_LOG"
 }
+
+# run_case() and skip_case() come from lib_common.sh. The cases share state, so they run one by one.
+# shellcheck disable=SC2034 # Read by run_case() in lib_common.sh.
+PFCTX_CASE_JOBS=1
 
 run_case 1  "Успешное применение сетевой конфигурации" t01
 run_case 2  "Ошибка XML до изменения сети" t02
@@ -2214,6 +2305,7 @@ run_case 58 "D-08: route удерживает run lock после SIGKILL род
 run_case 59 "D-08: чужой default через тот же gateway на другом интерфейсе не удаляется" t59
 run_case 60 "D-08: собственный маршрут с совпадающей идентичностью откатывается" t60
 run_case 61 "D-08: маршрут без журнальной идентичности не удаляется" t61
+run_case 62 "O2 (H4): snapshot_init (DHCP+static+VIP) и reconcile_gateway (active/disabled/dhcp/усечённый xml sel)" t62
 
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]

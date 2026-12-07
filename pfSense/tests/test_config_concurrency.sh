@@ -195,7 +195,8 @@ exec "$REAL_SYNC" "\$@"
 EOF
 cat > "$MOCK_BIN/flock" <<EOF
 #!/bin/sh
-if [ -n "\${MOCK_FLOCK_MARK:-}" ]; then : > "\$MOCK_FLOCK_MARK"; fi
+# Marker for t17: this process (exec keeps the PID) and dev:inode of the lock file it was given on fd 3.
+if [ -n "\${MOCK_FLOCK_MARK:-}" ]; then { echo "\$\$"; stat -L -c '%d:%i' /dev/fd/3 2>/dev/null; } > "\$MOCK_FLOCK_MARK"; fi
 exec "$REAL_FLOCK" "\$@"
 EOF
 chmod +x "$MOCK_BIN"/*
@@ -387,7 +388,9 @@ t09() {
         && [ "$(xsel //system/hostname "$xml_file")" = "ctx-host-09" ] \
         && [ "$(xsel /pfsense/revision/description "$xml_file")" = "password changed" ] \
         && [ "$(xsel /pfsense/revision/time "$xml_file")" = "2000" ] \
-        && [ "$(count_lines "$d/cp_lock.log")" -eq 1 ] && [ ! -f "$PID" ]
+        && [ "$(count_lines "$d/cp_lock.log")" -eq 1 ] \
+        && ! grep -q 'timed out waiting for pfSense config lock' "$LOG" \
+        && lock_free && [ ! -f "$PID" ]
 }
 t10() {
     after_cp_case t10 "'$REAL_XMLSTARLET' ed -L -u //system/hostname -v webgui-hostname \"\$MOCK_XML_FILE\"" 'Host10!Pass'
@@ -468,21 +471,23 @@ t15() {
     [ "$rc" -eq 130 ] && lock_free && [ "$(count_own_tmp "$d")" -eq 0 ] && [ "$before" = "$(file_md5 "$xml_file")" ] \
         && [ "$(ls "$d/tmp" | grep -c pfctx_lock)" -eq 0 ]
 }
-# ---------------------------------------------------------------- 16
-t16() {
-    new_case t16
-    prep_backup "no-deadlock"
-    export MOCK_UPDATE_REVISION=1 MOCK_CP_LOCK_LOG="$d/cp_lock.log"
-    PASSWORD='NoDeadlock16!'
-    . "$PASS_BLOCK"
-    run_sync
-    h=$(admin_hash "$xml_file")
-    [ "$tail_rc" -eq 0 ] && verify_pw 'NoDeadlock16!' "$h" && [ "$(count_lines "$d/cp_lock.log")" -eq 1 ] \
-        && ! grep -q 'lock timeout' "$LOG" && lock_free && [ "$(xsel //system/hostname "$xml_file")" = "no-deadlock" ]
-}
+# Case 16 (no-deadlock with ChangePassTool) merged into t09 to eliminate duplicate scenario;
+# numbering 17..35 preserved for stability.
 # ---------------------------------------------------------------- 17
 t17() {
     new_case t17
+    # Control experiment, independent of the code under test: the sandbox must give exclusive flock(2)
+    # locks at all. If it does not, nothing below proves anything, so the honest result is SKIP.
+    : > "$d/ctl.lock"
+    ( exec 9>"$d/ctl.lock"; "$REAL_FLOCK" -x 9 || exit 1; : > "$d/ctl_held"; exec sleep 30 ) &
+    _t17_ctl=$!
+    _t17_ok=0
+    if wait_for_file "$d/ctl_held" && ! "$REAL_FLOCK" -n "$d/ctl.lock" true; then _t17_ok=1; fi
+    kill "$_t17_ctl" 2>/dev/null; wait "$_t17_ctl" 2>/dev/null
+    if [ "$_t17_ok" -ne 1 ]; then
+        skip_case "flock(2) locks are not exclusive in this sandbox (control experiment failed)"
+        return
+    fi
     prep_backup "writer-A"
     "$REAL_CP" "$backup_xml_file" "$d/backupB.xml"
     sed 's|<hostname>writer-A</hostname>|<hostname>writer-B</hostname>|' "$d/backupB.xml" > "$d/backupB.n" && "$REAL_MV" "$d/backupB.n" "$d/backupB.xml"
@@ -497,14 +502,27 @@ t17() {
         . "$SYNC_CONF"; echo "$XML_SYNC_FAILED" > "$d/B.flag" ) &
     pb=$!
     wait_for_file "$d/B_at_flock" || return 1
-    inode=$(stat -c %i "$PFCTX_CONFIG_LOCK")
-    i=0; blocked=0
-    while [ "$i" -lt 200 ]; do
-        if grep -q -- "-> FLOCK.*:$inode " /proc/locks; then blocked=1; break; fi
-        sleep 0.05; i=$((i + 1))
+    # The mock flock wrote its PID and the dev:inode of the lock file on its fd 3; wait for both lines.
+    i=0; bpid=""; binode=""
+    while [ "$i" -lt 100 ] && [ -z "$binode" ]; do
+        bpid=$(sed -n 1p "$d/B_at_flock"); binode=$(sed -n 2p "$d/B_at_flock")
+        [ -n "$binode" ] || sleep 0.05
+        i=$((i + 1))
     done
-    [ "$blocked" -eq 1 ] || return 1                    # B is provably waiting on the kernel lock held by A
-    [ ! -e "$d/B.flag" ] || return 1
+    [ -n "$bpid" ] && [ "$bpid" != "$pa" ] || return 1
+    [ "$binode" = "$(stat -c %d:%i "$PFCTX_CONFIG_LOCK")" ] || return 1   # B waits on the very lock file A holds
+    # B is waiting on A when, in two probes at least 0.3 s apart, its flock process is alive, a third
+    # process (this shell) is still refused the lock, and B has neither written nor finished.
+    # No /proc/locks and no wchan: only flock(2) itself and the counters of the case.
+    mv0=$(cat "$d/mvB.cnt")
+    probe=0
+    while [ "$probe" -lt 2 ]; do
+        kill -0 "$bpid" 2>/dev/null || return 1
+        ! lock_free || return 1
+        [ ! -e "$d/B.flag" ] && [ "$(cat "$d/mvB.cnt")" = "$mv0" ] || return 1
+        probe=$((probe + 1))
+        [ "$probe" -ge 2 ] || sleep 0.3
+    done
     : > "$d/go"
     wait "$pa"; wait "$pb"
     [ "$(cat "$d/A.flag")" = "NO" ] && [ "$(cat "$d/B.flag")" = "YES" ] \
@@ -885,15 +903,9 @@ EOF
     [ "$XML_SYNC_FAILED" = "YES" ] && [ "$(file_hash "$xml_file")" = "$h1" ] && [ "$(file_hash "$AUTHORIZED_KEYS_FILE")" = "$h2" ]
 }
 
-run_case() {
-    num="$1"; title="$2"; fn="$3"
-    if ( "$fn" ) > "$TMPDIR_ROOT/case_$num.out" 2>&1; then
-        report_case "$num" "$title" "PASS" "ok"
-    else
-        report_case "$num" "$title" "FAIL" "assertion_failed"
-        [ -n "${PFCTX_DEBUG:-}" ] && sed 's/^/    | /' "$TMPDIR_ROOT/case_$num.out"
-    fi
-}
+# run_case() and skip_case() come from lib_common.sh. The cases share state, so they run one by one.
+# shellcheck disable=SC2034 # Read by run_case() in lib_common.sh.
+PFCTX_CASE_JOBS=1
 
 run_case 1 "Сторонняя правка между копированием XML и вычислением контрольной суммы" t01
 run_case 2 "Сторонняя правка во время создания исходной копии" t02
@@ -903,14 +915,13 @@ run_case 5 "Повреждённая исходная конфигурация" 
 run_case 6 "Ошибка подготовки исходной копии не вызывает ifconfig или route" t06
 run_case 7 "Сторонняя правка перед ChangePassTool" t07
 run_case 8 "Сторонняя правка после ChangePassTool" t08
-run_case 9 "Штатная смена пароля без сторонних изменений (hash + revision)" t09
+run_case 9 "Штатная смена пароля без сторонних изменений и взаимной блокировки с ChangePassTool (hash + revision)" t09
 run_case 10 "Смена пароля с одновременным изменением hostname сторонним процессом" t10
 run_case 11 "Смена пароля с одновременным изменением интерфейсов сторонним процессом" t11
 run_case 12 "Получение блокировки конфигурации" t12
 run_case 13 "Таймаут получения блокировки" t13
 run_case 14 "Освобождение блокировки при ошибке" t14
 run_case 15 "Освобождение блокировки при прерывании процесса (KILL/TERM)" t15
-run_case 16 "Отсутствие взаимной блокировки с ChangePassTool" t16
 run_case 17 "Два процесса, пытающихся одновременно сохранить конфигурацию" t17
 run_case 18 "Стороннее изменение непосредственно перед атомарной заменой" t18
 run_case 19 "Ошибка пост-проверки после успешного rename (SAVED_UNVERIFIED)" t19

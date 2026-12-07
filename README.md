@@ -10,7 +10,7 @@ On pfSense CE 2.9.x, as `root`:
 
 ```sh
 pkg install -y xmlstarlet
-pkg add https://github.com/gohostkz/pfcontext/releases/download/v0.5.06/pfcontext-0.5.06-freebsd16.pkg
+pkg add https://github.com/gohostkz/pfcontext/releases/download/v0.5.07/pfcontext-0.5.07-freebsd16.pkg
 ```
 
 Contextualization runs at the next boot; to run it now: `/etc/context.d/ContextOnly`.
@@ -45,13 +45,13 @@ All variables and their values: [pfSense/CONTEXT.md](pfSense/CONTEXT.md).
 
 ## Status
 
-0.5.06 is checked by automated tests only (534 passed); it has not been run on pfSense. What was checked on pfSense CE 2.9.2, and what was not, is in [RELEASE_NOTES.md](RELEASE_NOTES.md#verification) and [pfSense/ROADMAP.md](pfSense/ROADMAP.md).
+0.5.07 is checked by automated tests only (550 passed); it has not been run on pfSense. What was checked on pfSense CE 2.9.2, and what was not, is in [RELEASE_NOTES.md](RELEASE_NOTES.md#verification) and [pfSense/ROADMAP.md](pfSense/ROADMAP.md).
 
 ## Build and test
 
 Build options: `./pfSense/build-package.sh --help`; tests: [pfSense/tests/README.md](pfSense/tests/README.md).
 
-Build for CE 2.9.x with `--target ce29`. The default `--target all` also builds a legacy target; its removal is open in [pfSense/ROADMAP.md](pfSense/ROADMAP.md) (stage 1).
+Build for CE 2.9.x with `--target ce29`. The default `--target all` builds the same target and also writes `SHA256SUMS`.
 
 ```sh
 # Build the package and local repo for CE 2.9.x

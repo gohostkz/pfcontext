@@ -2,6 +2,14 @@
 
 Short history of pfcontext. Versions 0.4.02–0.4.26 were experimental development builds without customer installations; upgrade compatibility is guaranteed only starting from the first published stable release. "Not tested" means no run on a real pfSense system.
 
+## [0.5.07] - 2026-12-07
+- Fewer `xml` calls and `config.xml` reads: `xml sel`/`xml ed` calls are batched inside each stage (`net-state.sh`, `ContextOnly`, `pfctl.sh`). A batched read with a short or long output fails the step; reads after a write stay separate.
+- Logging (`lock.sh`): a one-line message without control characters and without any redaction trigger no longer starts `tr`/`sed`.
+- Measured on mocks with `tests/measure_baseline.sh` (first run / unchanged run / one changed interface), 0.5.06 → 0.5.07: external command calls 569 / 408 / 498 → 378 / 256 / 324; `xml sel` 59 / 47 / 59 → 24 / 16 / 18; live `config.xml` reads 28 / 12 / 18 → 15 / 7 / 13; `config.xml` writes unchanged (1 / 0 / 1).
+- Duplicated code removed: one `ETHx_`/`ETHERNETx_` lookup (`pfctx_ctx_get`), one interface index list (`pfctx_ctx_eth_indices`), one list of protected control variables in `ContextOnly`. A `context.sh` that assigns or unsets that list now stops the run with exit code 2.
+- Tests: assertions that passed by accident or skipped silently are fixed; shared `run_case()`/`skip_case()` and network mocks (`tests/lib_netmock.sh`); `test_config_concurrency` case 17 no longer depends on `/proc/locks`.
+- 550 automated test cases passed in a full run. Not tested on pfSense.
+
 ## [0.5.06] - 2026-12-06
 - Early boot script `iface-remap.sh`: an `optN` role that is a member of a bridge (`bridges/bridged/members`) is no longer removed when its NIC is gone (a dangling bridge member would stay); the whole run changes nothing, like for a VLAN, QinQ, LAGG or PPP entry.
 - `pfctx_net_is_virtual_iface` also treats netgraph `ng`, `ppp`, `pppoe`, `l2tp`, `pptp`, `vxlan`, `epair`, `stf`, `wlan` and `*_wlan` interfaces as virtual, so they are never taken for physical NICs.

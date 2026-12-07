@@ -56,6 +56,7 @@ mkdir -p "$MOCK_BIN"
 # Wrapper for xml (uses real xmlstarlet when installed unless fault-injected; otherwise Python ElementTree subset)
 cat > "$MOCK_BIN/xml" <<'EOF'
 #!/usr/bin/env python3
+import copy
 import os
 import subprocess
 import sys
@@ -102,8 +103,44 @@ def check_faults():
 
 check_faults()
 
+def after_ed(file_path):
+    # Fault injection: side effects of an otherwise successful edit that the post-write verification has to
+    # notice. MOCK_ED_DROP_FLAG=<tag> removes that element from every interface; MOCK_ED_DUP_WAN=1 duplicates wan.
+    if real_mode:
+        return
+    drop = os.environ.get('MOCK_ED_DROP_FLAG', '')
+    dup_wan = os.environ.get('MOCK_ED_DUP_WAN', '') == '1'
+    if not drop and not dup_wan:
+        return
+    tree = ET.parse(file_path)
+    ifaces = tree.getroot().find('interfaces')
+    if drop:
+        for parent in list(ifaces):
+            for child in list(parent):
+                if child.tag == drop:
+                    parent.remove(child)
+    if dup_wan and ifaces.find('wan') is not None:
+        # The copy carries no flag elements: only the count of the target interface itself changes.
+        dup = copy.deepcopy(ifaces.find('wan'))
+        for child in list(dup):
+            if child.tag in ('blockpriv', 'blockbogons'):
+                dup.remove(child)
+        ifaces.append(dup)
+    tree.write(file_path, encoding='utf-8', xml_declaration=True)
+
+def sel_extra(file_path):
+    # Fault injection: MOCK_XML_SEL_EXTRA_LINE_FILE=<file> makes `sel` on that file print a second, bogus line.
+    extra = os.environ.get('MOCK_XML_SEL_EXTRA_LINE_FILE', '')
+    return (not real_mode) and bool(extra) and os.path.abspath(file_path) == os.path.abspath(extra)
+
 if real_bin:
+    if args and args[0] == 'sel' and sel_extra(args[-1]):
+        res = subprocess.run([real_bin] + args, stdout=subprocess.PIPE, universal_newlines=True)
+        sys.stdout.write(res.stdout.rstrip('\n') + '\nBOGUS\n')
+        sys.exit(res.returncode)
     res = subprocess.run([real_bin] + args)
+    if res.returncode == 0 and args and args[0] == 'ed':
+        after_ed(args[-1])
     sys.exit(res.returncode)
 
 def find_nodes(root, xpath):
@@ -129,11 +166,28 @@ if args[0] == 'sel':
     tree = ET.parse(file_path)
     root = tree.getroot()
     if '-v' in args:
-        idx = args.index('-v')
-        expr = args[idx + 1]
-        if expr.startswith('count(') and expr.endswith(')'):
-            xp = expr[len('count('):-1]
-            print(len(find_nodes(root, xp)))
+        # Walk the option list: every -v count(...) adds its number, every -o adds its literal text, so the
+        # batched `-v count(a) -o " " -v count(b) ...` call of pfctl.sh yields "1 0 0" like the real xml sel.
+        out = []
+        counted = False
+        i = 1
+        while i < len(args) - 1:
+            if args[i] == '-v' and args[i + 1].startswith('count(') and args[i + 1].endswith(')'):
+                out.append(str(len(find_nodes(root, args[i + 1][len('count('):-1]))))
+                counted = True
+                i += 2
+            elif args[i] == '-o':
+                out.append(args[i + 1])
+                i += 2
+            elif args[i] == '-v':
+                counted = False
+                break
+            else:
+                i += 1
+        if counted:
+            if sel_extra(file_path):
+                out.append('\nBOGUS')
+            print(''.join(out))
             sys.exit(0)
     if '-c' in args:
         idx = args.index('-c')
@@ -182,6 +236,7 @@ elif args[0] == 'ed':
         else:
             i += 1
     tree.write(file_path, encoding='utf-8', xml_declaration=True)
+    after_ed(file_path)
     sys.exit(0)
 
 sys.exit(1)
@@ -289,6 +344,9 @@ reset_env() {
     export MOCK_FAIL_XML_FO=0
     export MOCK_FAIL_XML_ED_FILE=""
     export MOCK_NOOP_XML_ED_FILE=""
+    export MOCK_ED_DROP_FLAG=""
+    export MOCK_ED_DUP_WAN=""
+    export MOCK_XML_SEL_EXTRA_LINE_FILE=""
     export RESTART_COUNT_FILE=""
     export PFCTL_COUNT_FILE=""
     PASSWORD_SYNC_FAILED="NO"
@@ -814,7 +872,7 @@ MDEOF
     rc_a=$tail_rc
     restarts_a=$(cat "$RESTART_COUNT_FILE")
     [ "$rc_a" -eq 1 ] && [ "${XML_SYNC_FAILED}" = "YES" ] && [ "$restarts_a" -eq 0 ] \
-        && [ -f "$PID" ] && ! grep -q '10.99.0.1' "$xml_file"
+        && [ -f "$PID" ] && ! grep -q '10.99.0.1' "$xml_file" || exit 1
 
     # Step B: Recovery run with retained net.pid
     reset_env; export RESTART_COUNT_FILE="$d/r.cnt"
@@ -827,12 +885,12 @@ MDEOF
     . "$SYNC_CONF"
     . "$RELOAD_IFACE"
     rc_b=0
-    . "$TAIL_BLOCK" || rc_b=$?
+    ( . "$TAIL_BLOCK" ) || rc_b=$?
     restarts_b=$(cat "$RESTART_COUNT_FILE")
     [ "$rc_b" -eq 0 ] && [ "$restarts_b" -eq 1 ] && [ ! -f "$PID" ] \
         && grep -q '10.99.0.1' "$xml_file" \
         && [ "$(xml_count "//interfaces/wan/blockpriv" "$xml_file")" -eq 1 ] \
-        && [ "$(xml_count "//interfaces/wan/blockbogons" "$xml_file")" -eq 1 ]
+        && [ "$(xml_count "//interfaces/wan/blockbogons" "$xml_file")" -eq 1 ] || exit 1
 
     # Step C: Re-run identical context (must not reload interfaces again)
     reset_env; export RESTART_COUNT_FILE="$d/r.cnt"
@@ -844,11 +902,123 @@ MDEOF
     . "$SYNC_CONF"
     . "$RELOAD_IFACE"
     rc_c=0
-    . "$TAIL_BLOCK" || rc_c=$?
+    ( . "$TAIL_BLOCK" ) || rc_c=$?
     restarts_c=$(cat "$RESTART_COUNT_FILE")
     [ "$rc_c" -eq 0 ] && [ "$hash1" = "$hash2" ] && [ "${RC_RELOAD_IFACE}" = "NO" ] \
         && [ "$restarts_c" -eq 1 ] && [ ! -f "$backup_xml_file" ]
 ) && report_case "29" "Сквозной сценарий: частичный отказ -> восстановление по net.pid -> идемпотентный повтор" "PASS" "partial_fail_recover_idempotent" || report_case "29" "Сквозной сценарий: частичный отказ -> восстановление по net.pid -> идемпотентный повтор" "FAIL" "e2e_recovery_failed"
+
+# 30: O2 TDD — simultaneous blockpriv dedup + blockbogons delete, mixed UNCHANGED/CHANGED logs, and post-verify on no-op
+(
+    # (a) Simultaneous dedup of blockpriv (2->1) and delete of blockbogons (2->0) with separate logs
+    d="$TMPDIR_ROOT/c30a"; mkdir -p "$d"
+    xml_file="$d/config.xml"; backup_xml_file="$d/backup.xml"; LOG="$d/ctx.log"; PID="$d/net.pid"
+    : > "$LOG"; echo add > "$PID"
+    build_iface_xml "$xml_file" "wan,lan" 2 2
+    cp "$xml_file" "$backup_xml_file"
+    reset_env; export RESTART_COUNT_FILE="$d/r.cnt"; echo 0 > "$RESTART_COUNT_FILE"
+    BLOCK_PRIVATE_NETWORKS="YES"; BLOCK_BOGON_NETWORKS="NO"
+    run_pipeline
+    [ "$tail_rc" -eq 0 ] \
+        && [ "$(xml_count "//interfaces/wan/blockpriv" "$xml_file")" -eq 1 ] \
+        && [ "$(xml_count "//interfaces/wan/blockbogons" "$xml_file")" -eq 0 ] \
+        && [ "${RC_RELOAD_IFACE}" = "YES" ] && [ "$(cat "$RESTART_COUNT_FILE")" -eq 1 ] \
+        && grep -q '\[pfctl\.sh\] \[RES:CHANGED\] \[RC:0\] BLOCK_PRIVATE_NETWORKS (YES) applied to wan (count=1)' "$LOG" \
+        && grep -q '\[pfctl\.sh\] \[RES:CHANGED\] \[RC:0\] No BLOCK_BOGON_NETWORKS (NO), removed <blockbogons/> from wan' "$LOG" || exit 1
+
+    # (b) Mixed UNCHANGED (blockpriv=1, YES) + CHANGED (blockbogons=1 -> 0, NO) keeps both separate logs
+    d="$TMPDIR_ROOT/c30b"; mkdir -p "$d"
+    xml_file="$d/config.xml"; backup_xml_file="$d/backup.xml"; LOG="$d/ctx.log"; PID="$d/net.pid"
+    : > "$LOG"; echo add > "$PID"
+    build_iface_xml "$xml_file" "wan,lan" 1 1
+    cp "$xml_file" "$backup_xml_file"
+    reset_env; export RESTART_COUNT_FILE="$d/r.cnt"; echo 0 > "$RESTART_COUNT_FILE"
+    BLOCK_PRIVATE_NETWORKS="YES"; BLOCK_BOGON_NETWORKS="NO"
+    run_pipeline
+    [ "$tail_rc" -eq 0 ] \
+        && [ "$(xml_count "//interfaces/wan/blockpriv" "$xml_file")" -eq 1 ] \
+        && [ "$(xml_count "//interfaces/wan/blockbogons" "$xml_file")" -eq 0 ] \
+        && grep -q '\[pfctl\.sh\] \[RES:UNCHANGED\] \[RC:0\] BLOCK_PRIVATE_NETWORKS (YES) already configured as single <blockpriv/> on wan' "$LOG" \
+        && grep -q '\[pfctl\.sh\] \[RES:CHANGED\] \[RC:0\] No BLOCK_BOGON_NETWORKS (NO), removed <blockbogons/> from wan' "$LOG" || exit 1
+
+    # (c) MOCK_NOOP_XML_ED_FILE on second flag delete (blockpriv already matches, blockbogons delete no-ops)
+    d="$TMPDIR_ROOT/c30c"; mkdir -p "$d"
+    xml_file="$d/config.xml"; backup_xml_file="$d/backup.xml"; LOG="$d/ctx.log"; PID="$d/net.pid"
+    : > "$LOG"; echo add > "$PID"
+    build_iface_xml "$xml_file" "wan,lan" 1 1
+    cp "$xml_file" "$backup_xml_file"
+    reset_env; export RESTART_COUNT_FILE="$d/r.cnt"; echo 0 > "$RESTART_COUNT_FILE"
+    export MOCK_NOOP_XML_ED_FILE="$backup_xml_file"
+    BLOCK_PRIVATE_NETWORKS="YES"; BLOCK_BOGON_NETWORKS="NO"
+    run_pipeline
+    [ "$tail_rc" -eq 1 ] && [ "${XML_SYNC_FAILED}" = "YES" ] && [ "${CONTEXT_ERROR}" = "YES" ] \
+        && [ "${RC_RELOAD_IFACE}" = "NO" ] && [ "$(cat "$RESTART_COUNT_FILE")" -eq 0 ] \
+        && [ "$(xml_count "//interfaces/wan/blockbogons" "$xml_file")" -eq 1 ] \
+        && grep -q 'post-delete verification failed for <blockbogons/>' "$LOG" || exit 1
+
+    # (d) MOCK_NOOP_XML_ED_FILE when both flags require edits (2,2 -> YES,NO)
+    d="$TMPDIR_ROOT/c30d"; mkdir -p "$d"
+    xml_file="$d/config.xml"; backup_xml_file="$d/backup.xml"; LOG="$d/ctx.log"; PID="$d/net.pid"
+    : > "$LOG"; echo add > "$PID"
+    build_iface_xml "$xml_file" "wan,lan" 2 2
+    cp "$xml_file" "$backup_xml_file"
+    reset_env; export RESTART_COUNT_FILE="$d/r.cnt"; echo 0 > "$RESTART_COUNT_FILE"
+    export MOCK_NOOP_XML_ED_FILE="$backup_xml_file"
+    BLOCK_PRIVATE_NETWORKS="YES"; BLOCK_BOGON_NETWORKS="NO"
+    run_pipeline
+    [ "$tail_rc" -eq 1 ] && [ "${XML_SYNC_FAILED}" = "YES" ] && [ "${CONTEXT_ERROR}" = "YES" ] \
+        && [ "${RC_RELOAD_IFACE}" = "NO" ] && [ "$(cat "$RESTART_COUNT_FILE")" -eq 0 ] \
+        && grep -q 'post-write verification failed for <blockpriv/>' "$LOG"
+) && report_case "30" "O2: одновременная дедупликация blockpriv и удаление blockbogons, раздельные логи и post-verify при no-op" "PASS" "dedup_del_logs_and_noop_ok" || report_case "30" "O2: одновременная дедупликация blockpriv и удаление blockbogons, раздельные логи и post-verify при no-op" "FAIL" "batch_flag_contract_failed"
+
+# 31: O2: the batched post-write verification checks all three counts, not only the edited flags
+(
+    # (a) blockbogons is deleted (CHANGED); the edit also loses blockpriv, which must stay at 1 (UNCHANGED flag)
+    d="$TMPDIR_ROOT/c31a"; mkdir -p "$d"
+    xml_file="$d/config.xml"; backup_xml_file="$d/backup.xml"; LOG="$d/ctx.log"; PID="$d/net.pid"
+    : > "$LOG"; echo add > "$PID"
+    build_iface_xml "$xml_file" "wan,lan" 1 1
+    cp "$xml_file" "$backup_xml_file"
+    reset_env; export RESTART_COUNT_FILE="$d/r.cnt"; echo 0 > "$RESTART_COUNT_FILE"
+    export MOCK_ED_DROP_FLAG="blockpriv"
+    BLOCK_PRIVATE_NETWORKS="YES"; BLOCK_BOGON_NETWORKS="NO"
+    run_pipeline
+    [ "$tail_rc" -eq 1 ] && [ "${XML_SYNC_FAILED}" = "YES" ] && [ "${CONTEXT_ERROR}" = "YES" ] \
+        && [ "${RC_RELOAD_IFACE}" = "NO" ] && [ "$(cat "$RESTART_COUNT_FILE")" -eq 0 ] \
+        && [ "$(xml_count "//interfaces/wan/blockpriv" "$xml_file")" -eq 1 ] \
+        && grep -q 'post-write verification failed for <blockpriv/> on wan (count=0)' "$LOG" || exit 1
+
+    # (b) the edit leaves two wan interfaces: the target interface must stay unique
+    d="$TMPDIR_ROOT/c31b"; mkdir -p "$d"
+    xml_file="$d/config.xml"; backup_xml_file="$d/backup.xml"; LOG="$d/ctx.log"; PID="$d/net.pid"
+    : > "$LOG"; echo add > "$PID"
+    build_iface_xml "$xml_file" "wan,lan" 1 1
+    cp "$xml_file" "$backup_xml_file"
+    reset_env; export RESTART_COUNT_FILE="$d/r.cnt"; echo 0 > "$RESTART_COUNT_FILE"
+    export MOCK_ED_DUP_WAN="1"
+    BLOCK_PRIVATE_NETWORKS="YES"; BLOCK_BOGON_NETWORKS="NO"
+    run_pipeline
+    [ "$tail_rc" -eq 1 ] && [ "${XML_SYNC_FAILED}" = "YES" ] && [ "${CONTEXT_ERROR}" = "YES" ] \
+        && [ "${RC_RELOAD_IFACE}" = "NO" ] && [ "$(cat "$RESTART_COUNT_FILE")" -eq 0 ] \
+        && grep -q 'post-write verification failed for target interface wan (count=2)' "$LOG"
+) && report_case "31" "O2: post-verify проверяет все три счётчика: неизменяемый флаг и уникальность wan" "PASS" "post_verify_all_counts" || report_case "31" "O2: post-verify проверяет все три счётчика: неизменяемый флаг и уникальность wan" "FAIL" "post_verify_incomplete"
+
+# 32: O2: a multi-line count output ("1 0 1" plus a stray line) is rejected, not read as its first line
+(
+    d="$TMPDIR_ROOT/c32"; mkdir -p "$d"
+    xml_file="$d/config.xml"; backup_xml_file="$d/backup.xml"; LOG="$d/ctx.log"; PID="$d/net.pid"
+    : > "$LOG"; echo add > "$PID"
+    build_iface_xml "$xml_file" "wan,lan" 0 1
+    cp "$xml_file" "$backup_xml_file"
+    reset_env; export RESTART_COUNT_FILE="$d/r.cnt"; echo 0 > "$RESTART_COUNT_FILE"
+    export MOCK_XML_SEL_EXTRA_LINE_FILE="$backup_xml_file"
+    BLOCK_PRIVATE_NETWORKS="YES"; BLOCK_BOGON_NETWORKS="YES"
+    run_pipeline
+    [ "$tail_rc" -eq 1 ] && [ "${XML_SYNC_FAILED}" = "YES" ] && [ "${CONTEXT_ERROR}" = "YES" ] \
+        && [ "${RC_RELOAD_IFACE}" = "NO" ] && [ "$(cat "$RESTART_COUNT_FILE")" -eq 0 ] \
+        && [ "$(xml_count "//interfaces/wan/blockpriv" "$backup_xml_file")" -eq 0 ] \
+        && grep -q 'failed to verify target interface wan' "$LOG"
+) && report_case "32" "O2: многострочный вывод счётчиков отвергается, а не читается по первой строке" "PASS" "multiline_counts_rejected" || report_case "32" "O2: многострочный вывод счётчиков отвергается, а не читается по первой строке" "FAIL" "multiline_counts_accepted"
 
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]

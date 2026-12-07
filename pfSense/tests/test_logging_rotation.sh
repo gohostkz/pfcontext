@@ -278,10 +278,10 @@ t01() {
     ! grep -rnE '(echo|printf)[[:space:]].*\$\(date\).*>>[[:space:]]*"\$LOG"' \
         "$SRC_DIR/etc/context.d" "$SRC_DIR/usr/local/etc/rc.d/pfcontext.sh" || return 1
 
-    # Exclude unified pfctx_log / pre-lock emergency unified lines (which write structured records with "2>/dev/null || true")
+    # Exclude only the exact pre-lock emergency unified fallback lines (which write structured records with "2>/dev/null || true")
     _raw_redirs=$(grep -rnE '(2>>|>>)[[:space:]]*"?\$\{?LOG' \
         "$SRC_DIR/etc/context.d" "$SRC_DIR/usr/local/etc/rc.d/pfcontext.sh" \
-        | grep -Ev 'lock\.sh:[0-9]+:.*>> "\$_pl_target" 2>/dev/null \|\| true$|_pfs_msg.*2>/dev/null \|\| true|_pfs_src.*2>/dev/null \|\| true|>> "\$LOG" 2>/dev/null \|\| true$' || true)
+        | grep -Ev '"(\$\{PFCTX_RUN_ID\}|init\.\$\$)" "\$_pfs_src" >> "\$LOG" 2>/dev/null \|\| true$' || true)
     [ -z "$_raw_redirs" ] || { printf 'Unexpected raw LOG redirects:\n%s\n' "$_raw_redirs" >&2; return 1; }
 
     _pflog_defs=$(grep -rn 'pfctx_log()' "$SRC_DIR/etc/context.d" "$SRC_DIR/usr/local/etc/rc.d/pfcontext.sh" "$SRC_DIR/pkg" || true)
@@ -522,10 +522,11 @@ EOF
         && ! grep -Fq "$_secret_blob" "$LOG" || return 1
 
     # Also test failing xml ed path in addsshkey.sh (inject error echoing args if called)
-    rm -f "$BIN/xml"
+    rm -f "$BIN/xml" "$d/xml_ed.called"
     cat > "$BIN/xml" <<EOF
 #!/bin/sh
 if [ "\${1:-}" = "ed" ]; then
+    : > "$d/xml_ed.called"
     echo "xml ed simulated failure args: \$*" >&2
     exit 1
 fi
@@ -534,18 +535,26 @@ EOF
     chmod +x "$BIN/xml"
     : > "$LOG"
     : > "$d/root_ssh/authorized_keys"
+    cp "$XML" "$d/bak.xml"
     _blob2='AAAAC3NzaC1lZDI1NTE5AAAAISecondSentinelBlob71FailurePath'
     PATH="$BIN:$PATH" LOG="$LOG" SSH_PUBLIC_KEY="ssh-rsa $_blob2 fail@stage71" \
-        xml_file="$XML" XML_SYNC_FAILED="NO" PASSWORD_SYNC_FAILED="NO" CONTEXT_ERROR="NO" \
+        xml_file="$XML" backup_xml_file="$d/bak.xml" \
+        XML_SYNC_FAILED="NO" PASSWORD_SYNC_FAILED="NO" CONTEXT_ERROR="NO" \
         sh -c ". '$MODDIR/lock.sh'; . '$MODDIR/sync-conf.sh'; . '$MODDIR/addsshkey.sh'" || true
 
-    ! grep -Fq "$_blob2" "$LOG" && assert_all_lines_unified "$LOG" && grep -q '\[ERROR\].*\[addsshkey.sh\]' "$LOG"
+    [ -f "$d/xml_ed.called" ] \
+        && ! grep -Fq "$_blob2" "$LOG" \
+        && ! grep -Fq "xml ed simulated failure" "$LOG" \
+        && assert_all_lines_unified "$LOG" \
+        && grep -q '\[ERROR\].*\[addsshkey\.sh\] \[RES:ERROR\] \[RC:1\]' "$LOG"
 }
 
 # ---------------------------------------------------------------- 8
-# RED/GREEN ResizeZfs: ZFS zpool failure logs ERROR/RC=1 and exits 1 (never "successfully expanded")
+# RED/GREEN ResizeZfs: ZFS zpool failure logs ERROR/RC=1 and exits 1 (never RES:CHANGED or "ZFS root pool ... expanded")
 t08() {
     setup_ctx_sandbox t08
+    printf '0\n' > "$d/rz_resized"
+    rm -f "$d/zpool_online.called"
     cat > "$BIN/mount" <<'EOF'
 #!/bin/sh
 if [ "${1:-}" = "-p" ]; then
@@ -554,23 +563,32 @@ if [ "${1:-}" = "-p" ]; then
 fi
 exit 0
 EOF
-    cat > "$BIN/gpart" <<'EOF'
+    cat > "$BIN/gpart" <<EOF
 #!/bin/sh
-if [ "${1:-}" = "show" ] && [ "${2:-}" = "vtbd0" ]; then
-    echo "=>      40  62914560  vtbd0  GPT  (30G)"
-    echo "     411240  41531760     4  freebsd-zfs  (20G)"
-    echo "   41943000  20971600     - free -  (10G)"
+if [ "\${1:-}" = "show" ] && [ "\${2:-}" = "vtbd0" ]; then
+    if [ "\$(cat "$d/rz_resized")" = "1" ]; then
+        echo "=>      40  62914560  vtbd0  GPT  (30G)"
+        echo "     411240  62503360     4  freebsd-zfs  (30G)"
+    else
+        echo "=>      40  62914560  vtbd0  GPT  (30G)"
+        echo "     411240  41531760     4  freebsd-zfs  (20G)"
+        echo "   41943000  20971600     - free -  (10G)"
+    fi
+    exit 0
+fi
+if [ "\${1:-}" = "resize" ]; then
+    printf '1\n' > "$d/rz_resized"
     exit 0
 fi
 exit 0
 EOF
-    cat > "$BIN/zpool" <<'EOF'
+    cat > "$BIN/zpool" <<EOF
 #!/bin/sh
-if [ "${1:-}" = "list" ]; then
+if [ "\${1:-}" = "list" ]; then
     printf 'zroot\tONLINE\t20000000000\t-\n'
     exit 0
 fi
-if [ "${1:-}" = "status" ]; then
+if [ "\${1:-}" = "status" ]; then
     cat <<'ZEOF'
   pool: zroot
  state: ONLINE
@@ -584,7 +602,8 @@ errors: No known data errors
 ZEOF
     exit 0
 fi
-if [ "${1:-}" = "online" ]; then
+if [ "\${1:-}" = "online" ]; then
+    : > "$d/zpool_online.called"
     exit 1
 fi
 exit 0
@@ -594,10 +613,11 @@ EOF
     _rc=0
     PATH="$BIN:$PATH" sh "$MODDIR/ResizeZfs" || _rc=$?
     [ "$_rc" -eq 1 ] \
+        && [ -f "$d/zpool_online.called" ] \
         && assert_all_lines_unified "$LOG" \
-        && ! grep -qi 'successfully expanded' "$LOG" \
-        && ! grep -q 'expanded$' "$LOG" \
-        && grep -q '\[ERROR\].*\[ResizeZfs\] \[RES:ERROR\] \[RC:1\]' "$LOG"
+        && ! grep -q '\[ResizeZfs\] \[RES:CHANGED\]' "$LOG" \
+        && ! grep -qE 'ZFS root pool .* expanded' "$LOG" \
+        && grep -q '\[ERROR\].*\[ResizeZfs\] \[RES:ERROR\] \[RC:1\] ERROR: zpool online -e' "$LOG"
 }
 
 # ---------------------------------------------------------------- 9
@@ -671,14 +691,16 @@ EOF
     PATH="$BIN:$PATH" MOCK_GPART_RESIZE_RC=1 sh "$MODDIR/ResizeZfs" || return 1
     assert_all_lines_unified "$LOG" \
         && grep -q '\[ResizeZfs\] \[RES:UNCHANGED\] \[RC:0\]' "$LOG" \
-        && ! grep -q 'successfully expanded' "$LOG" \
+        && ! grep -qE 'ZFS root pool .* expanded' "$LOG" \
         && ! grep -q '\[RES:CHANGED\]' "$LOG" || return 1
 
     : > "$LOG"
     printf '0\n' > "$d/rz_resized"
     rm -f "$d/rz_pool_grew"
     PATH="$BIN:$PATH" MOCK_GPART_RESIZE_RC=0 sh "$MODDIR/ResizeZfs" || return 1
-    assert_all_lines_unified "$LOG" && grep -q '\[ResizeZfs\] \[RES:CHANGED\] \[RC:0\]' "$LOG"
+    assert_all_lines_unified "$LOG" \
+        && grep -q '\[ResizeZfs\] \[RES:CHANGED\] \[RC:0\]' "$LOG" \
+        && grep -qE 'ZFS root pool .* expanded' "$LOG"
 }
 
 # ---------------------------------------------------------------- 10
@@ -839,7 +861,10 @@ t12() {
 # ---------------------------------------------------------------- 13
 # Packaging integration: newsyslog config in .pkg, upgrade/delete keep logs & rotated archives & backups
 t13() {
-    [ -n "$PKG_REAL" ] && "$PKG_REAL" help create >/dev/null 2>&1 || return 77
+    if [ -z "$PKG_REAL" ] || ! "$PKG_REAL" help create >/dev/null 2>&1; then
+        skip_case "pkg create is not available"
+        return
+    fi
     _d="$TMPDIR_ROOT/t13"
     mkdir -p "$_d/out" "$_d/repo" "$_d/repos" "$_d/root/var/db/pkg" "$_d/root/var/cache/pkg" \
         "$_d/root/cf/conf/backup" "$_d/root/var/log" "$_d/root/var/run" \
@@ -1110,19 +1135,118 @@ EOF
         && grep -q 'Refusing symlink or directory' "$LOG"
 }
 
-run_case() {
-    num="$1"; title="$2"; fn="$3"
-    _rc_case=0
-    ( "$fn" ) > "$TMPDIR_ROOT/case_$num.out" 2>&1 || _rc_case=$?
-    if [ "$_rc_case" -eq 0 ]; then
-        report_case "$num" "$title" "PASS" "ok"
-    elif [ "$_rc_case" -eq 77 ]; then
-        report_case "$num" "$title" "SKIP" "dependency_missing"
-    else
-        report_case "$num" "$title" "FAIL" "assertion_failed"
-        [ -n "${PFCTX_DEBUG:-}" ] && sed 's/^/    | /' "$TMPDIR_ROOT/case_$num.out"
-    fi
+# ---------------------------------------------------------------- 17
+# Differential test for pfctx_log_sanitize & pfctx_log SRC fast-path vs reference tr+sed implementation
+_t17_ref_sanitize() {
+    _r_in=$(printf '%s' "${1:-}" | tr '\r\n' '  ')
+    [ -n "$_r_in" ] || return 0
+    # shellcheck disable=SC2016 # sed needs literal dollar signs in the bcrypt pattern.
+    printf '%s\n' "$_r_in" | sed -E \
+        -e 's/\$2[abyx]\$[0-9][0-9]\$[A-Za-z0-9.\/]{10,}/[REDACTED_HASH]/g' \
+        -e 's/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*-----END [A-Z0-9 ]*PRIVATE KEY-----/[REDACTED_PRIVATE_KEY]/g' \
+        -e 's/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*/[REDACTED_PRIVATE_KEY]/g' \
+        -e 's/((ssh-|ecdsa-sha2-|sk-)[A-Za-z0-9@._-]+)[[:space:]]+[A-Za-z0-9+\/=]{16,}/\1 [REDACTED_SSH_KEY]/g' \
+        -e 's/(^|[[:space:](,;:])(PASSWORD|PASSWORD_ROOT|bcrypt-hash|authorizedkeys)="[^"]*"/\1\2="[REDACTED]"/g' \
+        -e "s/(^|[[:space:](,;:])(PASSWORD|PASSWORD_ROOT|bcrypt-hash|authorizedkeys)='[^']*'/\\1\\2='[REDACTED]'/g" \
+        -e 's/(^|[[:space:](,;:])(PASSWORD|PASSWORD_ROOT|bcrypt-hash|authorizedkeys)=[^"'"'"'[:space:],;)]+/\1\2=[REDACTED]/g' \
+        -e 's/<bcrypt-hash>[^<]*<\/bcrypt-hash>/<bcrypt-hash>[REDACTED]<\/bcrypt-hash>/g' \
+        -e 's/<authorizedkeys>[^<]*<\/authorizedkeys>/<authorizedkeys>[REDACTED]<\/authorizedkeys>/g'
 }
+
+t17() {
+    setup_ctx_sandbox t17
+    _t17_tab=$(printf '\t')
+    _t17_cr=$(printf '\r')
+    _t17_nl='
+'
+    (
+        # shellcheck source=/dev/null
+        . "$LOCK_MOD"
+        _t17_chk() {
+            _t17_ref_sanitize "$1" > "$d/ref.out"
+            pfctx_log_sanitize "$1" > "$d/got.out"
+            cmp -s "$d/ref.out" "$d/got.out" || exit 1
+        }
+        # Clean, empty, special chars, whitespace, CR, LF, TAB
+        _t17_chk ""
+        _t17_chk "Updated gateway WANGW (10.0.0.1) on wan"
+        _t17_chk "trailing spaces   "
+        # shellcheck disable=SC2016 # Literal special characters must pass through verbatim
+        _t17_chk '-n -e -- %s \n * ? [a-z] '\''q'\'' "dq" $(id) `id`'
+        _t17_chk "line1${_t17_nl}line2${_t17_nl}"
+        _t17_chk "line1${_t17_cr}line2${_t17_cr}"
+        _t17_chk "col1${_t17_tab}col2"
+        # Regex 1: bcrypt ($2a/$2b/$2x/$2y) + decoy $2
+        # shellcheck disable=SC2016 # Literal bcrypt $2... test fixtures must not expand
+        _t17_chk 'hash=$2y$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy ok'
+        # shellcheck disable=SC2016 # Literal bcrypt $2... test fixture must not expand
+        _t17_chk 'word$2a$12$abcdefghij1234tail'
+        # shellcheck disable=SC2016 # Literal bcrypt $2... test fixture must not expand
+        _t17_chk '$2b$08$0123456789./'
+        # shellcheck disable=SC2016 # Literal bcrypt $2... test fixture must not expand
+        _t17_chk '$2x$04$xyz0123456789'
+        # shellcheck disable=SC2016 # Literal $2 decoy test fixture must not expand
+        _t17_chk 'cost $200 total'
+        # Regex 2 & 3: full and truncated PRIVATE KEY + lowercase decoy
+        _t17_chk '-----BEGIN OPENSSH PRIVATE KEY----- b3BlbnNzaC1r -----END OPENSSH PRIVATE KEY----- after'
+        _t17_chk 'err: -----BEGIN RSA PRIVATE KEY----- MIIEowIBAAKCAQEA'
+        _t17_chk '-----begin rsa private key----- lower'
+        # Regex 4: ssh-/ecdsa-sha2-/sk- (space, TAB, substring inside word, mixed case)
+        _t17_chk 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIUniqueBlob12345678 user@h'
+        _t17_chk "ssh-rsa${_t17_tab}AAAAB3NzaC1yc2EAAAADAQABAAABAQ123456"
+        _t17_chk 'ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTY='
+        _t17_chk 'sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29t'
+        _t17_chk 'sk-ecdsa-sha2-nistp256@openssh.com AAAAGnNrLWVjZHNhLXNoYTItbmlzdHAyNTY='
+        _t17_chk 'sk-fido2@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29t'
+        _t17_chk 'prefix_ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIUniqueBlob12345678'
+        _t17_chk 'SSH-RSA AAAAB3NzaC1yc2EAAAADAQABAAABAQ123456'
+        # Regex 5, 6, 7: PASSWORD / PASSWORD_ROOT / bcrypt-hash / authorizedkeys (=, ", ', boundaries, TAB, case)
+        _t17_chk 'PASSWORD="Sec ret!"'
+        _t17_chk 'foo(PASSWORD_ROOT="Root!1")'
+        _t17_chk 'x,bcrypt-hash="abc" y;authorizedkeys="def"'
+        _t17_chk "z:PASSWORD='Single Secret'${_t17_tab}PASSWORD_ROOT='Root2'"
+        _t17_chk "bcrypt-hash='b1' authorizedkeys='a1'"
+        _t17_chk 'PASSWORD=TopSecret123 PASSWORD_ROOT=Root99 bcrypt-hash=h1 authorizedkeys=k1'
+        _t17_chk 'PASSWORD_SYNC_FAILED=NO MYPASSWORD=visible password="lower"'
+        # Regex 8 & 9: XML tags <bcrypt-hash> and <authorizedkeys> + mixed case
+        # shellcheck disable=SC2016 # Literal bcrypt $2... test fixture must not expand
+        _t17_chk '<user><bcrypt-hash>$2y$10$short</bcrypt-hash></user>'
+        _t17_chk '<user><bcrypt-hash>rawval</bcrypt-hash><BCRYPT-HASH>UP</BCRYPT-HASH></user>'
+        _t17_chk '<user><authorizedkeys>c3NoLWVkMjU1MTk=</authorizedkeys><AUTHORIZEDKEYS>UP</AUTHORIZEDKEYS></user>'
+
+        # Differential check of pfctx_log SRC normalization
+        for _ev in "" "manual" "boot" "early-boot" "queue_runner" "_lead" "trail_" "a__b" "bad/src:1" "two words"; do
+            : > "$LOG"
+            _want_src=$(printf '%s' "${_ev:-manual}" | tr -cs 'A-Za-z0-9_.-' '_' | sed -e 's/^_//' -e 's/_$//')
+            [ -n "$_want_src" ] || _want_src="manual"
+            LOG="$LOG" PFCTX_VERSION="0.5.04" PFCTX_EVENT_TYPE="$_ev" pfctx_log "INFO" "unit" "OK" 0 "clean msg"
+            grep -Fq "[SRC:${_want_src}]" "$LOG" || exit 1
+        done
+
+        # Verify fast-path avoids tr/sed forks on clean single-line messages and clean PFCTX_EVENT_TYPE
+        mkdir -p "$d/cnt_bin"
+        _real_tr=$(command -v tr)
+        _real_sed=$(command -v sed)
+        printf '#!/bin/sh\necho x >> "%s/tr.cnt"\nexec "%s" "$@"\n' "$d" "$_real_tr" > "$d/cnt_bin/tr"
+        printf '#!/bin/sh\necho x >> "%s/sed.cnt"\nexec "%s" "$@"\n' "$d" "$_real_sed" > "$d/cnt_bin/sed"
+        chmod +x "$d/cnt_bin/tr" "$d/cnt_bin/sed"
+        : > "$d/tr.cnt"; : > "$d/sed.cnt"; : > "$LOG"
+        PATH="$d/cnt_bin:$PATH" LOG="$LOG" PFCTX_VERSION="0.5.04" PFCTX_EVENT_TYPE="boot" \
+            pfctx_log "INFO" "unit" "OK" 0 "Clean single-line status message"
+        [ ! -s "$d/tr.cnt" ] && [ ! -s "$d/sed.cnt" ] \
+            && grep -Fq '[SRC:boot] [unit] [RES:OK] [RC:0] Clean single-line status message' "$LOG" || exit 1
+
+        # Secret message MUST still take slow path and redact
+        : > "$LOG"
+        PATH="$d/cnt_bin:$PATH" LOG="$LOG" PFCTX_VERSION="0.5.04" PFCTX_EVENT_TYPE="boot" \
+            pfctx_log "INFO" "unit" "OK" 0 "PASSWORD=MustHide99"
+        [ -s "$d/sed.cnt" ] && grep -Fq 'PASSWORD=[REDACTED]' "$LOG" && ! grep -Fq 'MustHide99' "$LOG"
+    )
+}
+
+# run_case() and skip_case() come from lib_common.sh. The cases share state, so they run one by one.
+# shellcheck disable=SC2034 # Read by run_case() in lib_common.sh.
+PFCTX_CASE_JOBS=1
 
 run_case 1  "Аудит кода: отсутствие дублей _ctx_diag/_pfctx_net_log/_svc_log и сырых echo в \$LOG" t01
 run_case 2  "Единый формат лога в автономных модулях (ResizeZfs, queue-runner, pfctl_off, rc.d)" t02
@@ -1140,6 +1264,7 @@ run_case 13 "Упаковка и жизненный цикл pkg: включен
 run_case 14 "Контракт INSTALL и README: нет массового удаления логов/бэкапов, актуальная диагностика и ротация" t14
 run_case 15 "RED/GREEN ResizeZfs: ошибки gpart show/recover/resize (без вызова zpool/growfs) и FreeBSD 15/16 growfs" t15
 run_case 16 "Интеграция newsyslog для pfSense CE 2.8/2.9: boot-синхронизация /var/etc и защита от симлинков" t16
+run_case 17 "Дифференциальный тест быстрого пути pfctx_log_sanitize и pfctx_log SRC (9 триггеров, CR/LF/TAB, 0 форков tr/sed)" t17
 
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]

@@ -102,6 +102,7 @@ resolve_php_binary_from() {
 }
 
 # Run one test case: `run_case <num> <title> <function>`; needs TMPDIR_ROOT.
+# The case function passes with exit code 0, skips with skip_case (77 plus marker), and fails otherwise.
 # With PFCTX_CASE_JOBS > 1 the case runs in the background (at most that many
 # at once) and its result is printed by run_cases_wait, in submission order.
 # Only for suites whose cases use separate sandboxes and share no state.
@@ -115,19 +116,47 @@ _rc_gone() {
     return 1
 }
 
+# Mark the running case as skipped: print the skip marker and return 77. A case function uses it as
+# `skip_case "reason"; return` (a bare `return` keeps the 77). Only this marker plus exit code 77 is a SKIP;
+# a 77 without the marker (a stray exit code of some command) stays a FAIL, so a failure cannot hide as a skip.
+# Args: $* - reason, shown in the SKIP row. Output: the marker line on stdout. Returns: 77.
+skip_case() {
+    printf 'PFCTX_SKIP: %s\n' "$*"
+    return 77
+}
+
+# Report one finished case. Args: $1 - number, $2 - title, $3 - exit code of the case function,
+# $4 - file with its output. Exit code 0 is PASS; 77 with the skip marker in the output is SKIP (the reason
+# is the marker text); anything else, including an empty or non-numeric code of a killed worker, is FAIL.
+# Output: one result row via report_case (and the case output when PFCTX_DEBUG is set for a FAIL).
+_rc_report() {
+    case "$3" in
+        0)
+            report_case "$1" "$2" "PASS" "ok"
+            return 0
+            ;;
+        77)
+            if grep -q '^PFCTX_SKIP: ' "$4" 2>/dev/null; then
+                report_case "$1" "$2" "SKIP" "$(sed -n 's/^PFCTX_SKIP: //p' "$4" | tail -n 1 | tr '\t' ' ')"
+                return 0
+            fi
+            ;;
+    esac
+    report_case "$1" "$2" "FAIL" "assertion_failed"
+    if [ -n "${PFCTX_DEBUG:-}" ] && [ -f "$4" ]; then
+        sed 's/^/    | /' "$4"
+    fi
+    return 0
+}
+
 run_case() {
     _rc_num="$1"; _rc_title="$2"; _rc_fn="$3"
     _rc_jobs="${PFCTX_CASE_JOBS:-1}"
     case "$_rc_jobs" in ''|*[!0-9]*|0) _rc_jobs=1 ;; esac
     if [ "$_rc_jobs" -le 1 ]; then
-        if ( "$_rc_fn" ) > "$TMPDIR_ROOT/case_$_rc_num.out" 2>&1; then
-            report_case "$_rc_num" "$_rc_title" "PASS" "ok"
-        else
-            report_case "$_rc_num" "$_rc_title" "FAIL" "assertion_failed"
-            if [ -n "${PFCTX_DEBUG:-}" ] && [ -f "$TMPDIR_ROOT/case_$_rc_num.out" ]; then
-                sed 's/^/    | /' "$TMPDIR_ROOT/case_$_rc_num.out"
-            fi
-        fi
+        _rc_code=0
+        ( "$_rc_fn" ) > "$TMPDIR_ROOT/case_$_rc_num.out" 2>&1 || _rc_code=$?
+        _rc_report "$_rc_num" "$_rc_title" "$_rc_code" "$TMPDIR_ROOT/case_$_rc_num.out"
         return 0
     fi
     # A repeated number would share its result files with the first case.
@@ -162,8 +191,9 @@ run_case() {
         sleep 0.05
     done
     (
-        _rc_st=1
-        if ( "$_rc_fn" ) > "$TMPDIR_ROOT/case_$_rc_num.out" 2>&1; then _rc_st=0; fi
+        # The raw exit code is kept: run_cases_wait tells PASS (0) and SKIP (77 + marker) from FAIL.
+        _rc_st=0
+        ( "$_rc_fn" ) > "$TMPDIR_ROOT/case_$_rc_num.out" 2>&1 || _rc_st=$?
         printf '%s\n' "$_rc_st" > "$TMPDIR_ROOT/case_$_rc_num.tmp"
         mv "$TMPDIR_ROOT/case_$_rc_num.tmp" "$TMPDIR_ROOT/case_$_rc_num.rc"
     ) &
@@ -178,14 +208,9 @@ run_cases_wait() {
     [ -f "$TMPDIR_ROOT/case_order" ] || return 0
     while IFS= read -r _rc_num; do
         _rc_title=$(cat "$TMPDIR_ROOT/case_$_rc_num.title")
-        if [ "$(cat "$TMPDIR_ROOT/case_$_rc_num.rc" 2>/dev/null)" = "0" ]; then
-            report_case "$_rc_num" "$_rc_title" "PASS" "ok"
-        else
-            report_case "$_rc_num" "$_rc_title" "FAIL" "assertion_failed"
-            if [ -n "${PFCTX_DEBUG:-}" ] && [ -f "$TMPDIR_ROOT/case_$_rc_num.out" ]; then
-                sed 's/^/    | /' "$TMPDIR_ROOT/case_$_rc_num.out"
-            fi
-        fi
+        _rc_code=$(cat "$TMPDIR_ROOT/case_$_rc_num.rc" 2>/dev/null)
+        case "$_rc_code" in ''|*[!0-9]*) _rc_code=1 ;; esac
+        _rc_report "$_rc_num" "$_rc_title" "$_rc_code" "$TMPDIR_ROOT/case_$_rc_num.out"
     done < "$TMPDIR_ROOT/case_order"
     rm -f "$TMPDIR_ROOT/case_order"
 }
