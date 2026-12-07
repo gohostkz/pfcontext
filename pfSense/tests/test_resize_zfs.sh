@@ -2,7 +2,7 @@
 # Stage 7.2 (0.4.20): Root-device-based ResizeZfs audit for FreeBSD 15/16 (ZFS & UFS),
 # ambiguity safety refusals, strict idempotency, before/after size verification,
 # partial-expansion & SIGKILL recovery, concurrent GEOM coalescing, pkg deferral &
-# automatic DEFERRED/rc=75 reprocessing without new external events (20 cases).
+# automatic DEFERRED/rc=75 reprocessing without new external events (40 cases).
 set -u
 
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
@@ -1997,6 +1997,86 @@ t39() {
     grep -q '\[ResizeZfs\] \[RES:UNCHANGED\] \[RC:0\]' "$LOG" && [ "$(ev_count -name 'resize.*')" -eq 0 ]
 }
 
+# ---------------------------------------------------------------- 40
+# Overwrite $BIN/growfs with a mock that gives fixed replies and logs each call to cmds.log.
+# Args: $1/$2 - exit code and stderr of growfs -N, $3/$4 - of growfs -y (empty text prints
+# nothing). Returns: the status of chmod.
+growfs_reply() {
+    cat > "$BIN/growfs" <<EOF
+#!/bin/sh
+echo "growfs \$*" >> "$d/cmds.log"
+case " \$* " in
+    *" -N "*) [ -z "$2" ] || printf '%s\n' "$2" >&2; exit $1 ;;
+esac
+[ -z "$4" ] || printf '%s\n' "$4" >&2
+exit $3
+EOF
+    chmod +x "$BIN/growfs"
+}
+
+# growfs replies as the FreeBSD base of CE 2.9.2 prints them (sbin/growfs/growfs.c at
+# 4bdcff554368): "not enough new space" exits 3, "is equal to the current" exits 0.
+t40() {
+    _t40_nes='growfs: no room to allocate last cylinder group; leaving 1.0MB unused
+growfs: not enough new space'
+    _t40_eq='growfs: requested size 9.5GB is equal to the current filesystem size 9.5GB'
+
+    # (a) GPT unchanged, growfs -N / rc=3 "not enough new space" -> UNCHANGED, no mutating calls
+    setup_sandbox t40a
+    init_ufs_single nda0 2 0 0 10000000 10000000 "/dev/nda0p2"
+    growfs_reply 3 "$_t40_nes" 0 ""
+    PATH="$BIN:$PATH" sh "$MODDIR/ResizeZfs" || return 1
+    assert_all_lines_unified "$LOG" \
+        && [ "$(mutating_calls_count)" -eq 0 ] \
+        && grep -q '^growfs -N /$' "$d/cmds.log" \
+        && grep -q '\[ResizeZfs\] \[RES:UNCHANGED\] \[RC:0\]' "$LOG" || return 1
+
+    # (b) small GPT growth (512 sectors < 1 MiB), growfs -y / rc=3 "not enough new space"
+    # -> UNCHANGED after one growfs -y, without the probe
+    setup_sandbox t40b
+    init_ufs_single nda0 2 512 0 10000000 10000000 "/dev/nda0p2"
+    growfs_reply 0 "" 3 "$_t40_nes"
+    PATH="$BIN:$PATH" sh "$MODDIR/ResizeZfs" || return 1
+    assert_all_lines_unified "$LOG" \
+        && grep -q '^gpart resize -i 2 nda0$' "$d/cmds.log" \
+        && ! grep -q '^growfs -N' "$d/cmds.log" \
+        && [ "$(grep -c '^growfs -y /$' "$d/cmds.log")" -eq 1 ] \
+        && grep -q '\[ResizeZfs\] \[RES:UNCHANGED\] \[RC:0\]' "$LOG" \
+        && ! grep -q '\[ERROR\]' "$LOG" || return 1
+
+    # (c) like t22b: 4096-sector (2 MiB) GPT growth, growfs -y / rc=3 "not enough new space"
+    # twice -> exactly two growfs -y calls, a growfs_failed error (rc=1) and one transient
+    # resize.retry.* record, no resize.failed.*
+    setup_sandbox t40c
+    init_ufs_single nda0 2 4096 0 10000000 10000000 "/dev/nda0p2"
+    growfs_reply 0 "" 3 "$_t40_nes"
+    _rc40=0; PATH="$BIN:$PATH" sh "$MODDIR/ResizeZfs" || _rc40=$?
+    [ "$_rc40" -eq 1 ] && assert_all_lines_unified "$LOG" \
+        && grep -q '^gpart resize -i 2 nda0$' "$d/cmds.log" \
+        && [ "$(grep -c '^growfs -y /$' "$d/cmds.log")" -eq 2 ] \
+        && grep -q '\[ERROR\].*\[ResizeZfs\] \[RES:ERROR\] \[RC:3\].*growfs -y /' "$LOG" \
+        && grep -q '(growfs_failed)' "$LOG" \
+        && ! grep -q '\[RES:UNCHANGED\]' "$LOG" \
+        && [ "$(ev_count -name 'resize.retry.*')" -eq 1 ] \
+        && [ "$(ev_count -name 'resize.failed.*')" -eq 0 ] \
+        && grep -q '^last_error_reason=growfs_failed$' "$PFCTX_EVENT_DIR"/resize.retry.* || return 1
+
+    # (d) GPT unchanged, the probe sees room, growfs -y / rc=0 "is equal to the current"
+    # and df -k / unchanged -> UNCHANGED after one growfs -y; df -k / is read again after it
+    setup_sandbox t40d
+    init_ufs_single nda0 2 0 0 10000000 10000000 "/dev/nda0p2"
+    growfs_reply 0 "" 0 "$_t40_eq"
+    PATH="$BIN:$PATH" sh "$MODDIR/ResizeZfs" || return 1
+    assert_all_lines_unified "$LOG" \
+        && [ "$(grep -c '^growfs -N /$' "$d/cmds.log")" -eq 1 ] \
+        && [ "$(grep -c '^growfs -y /$' "$d/cmds.log")" -eq 1 ] \
+        && [ "$(grep -c '^df -k /$' "$d/cmds.log")" -eq 2 ] \
+        && sed -n '/^growfs -y \/$/,$p' "$d/cmds.log" | grep -q '^df -k /$' \
+        && ! grep -qE '^gpart (recover|resize)' "$d/cmds.log" \
+        && grep -q '\[ResizeZfs\] \[RES:UNCHANGED\] \[RC:0\]' "$LOG" \
+        && ! grep -q '\[ERROR\]' "$LOG"
+}
+
 run_case 1  "Многодисковый ZFS: расширение только корневого диска vtbd1p4 и пула pfSense" t01
 run_case 2  "Многодисковый UFS с GEOM-метками (/dev/gpt, /dev/ufsid, /dev/diskid)" t02
 run_case 3  "Отказ при неоднозначности и неподдерживаемых топологиях (mirror/stripe/DEGRADED/GELI/glabel/MBR)" t03
@@ -2036,6 +2116,7 @@ run_case 36 "D-15: ошибка ACK inflight не выдаётся за успе
 run_case 37 "SIGTERM до записи отметки ставит работу в очередь без команд над диском" t37
 run_case 38 "Нерасширяемый корень: SKIPPED без команд, прежняя отметка закрывается" t38
 run_case 39 "Возобновлённый прогон: отставание пула -> повтор из очереди, полный пул -> UNCHANGED" t39
+run_case 40 "Ответы growfs базы CE 2.9.2: not enough new space (rc=3) в пробе и после -y, is equal (rc=0) только на -y" t40
 
 run_cases_wait
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
