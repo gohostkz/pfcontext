@@ -1,6 +1,8 @@
-# pfcontext 0.5.07
+# pfcontext 0.5.08
 
 ## Behaviour changes since 0.4.29
+- **0.5.07 does not work on pfSense CE 2.9.2 (fixed in 0.5.08).** Reading the interface roles from `config.xml` failed, so the run ended with an error, wrote nothing to `config.xml` and queued a retry. Upgrade to 0.5.08.
+- **Upgrade with `env PKG_UPGRADE=true pkg add -f`.** Without the variable the package treats the command as a new installation: the next boot replaces the SSH host keys and a `GUI default` web GUI certificate; a VM without `dhcp.cleanup.done` can also get the first-installation DHCP cleanup.
 - **Fewer processes and `config.xml` reads (0.5.07).** `xml` calls are batched and one-line log messages without control characters and redaction triggers are written without `tr`/`sed`. The network behaviour is intended to be the same. A `context.sh` that assigns or unsets the internal list of protected variables now stops the run with exit code 2.
 - **An `optN` role in a bridge is not removed at boot (0.5.06).** If the NIC of an `optN` role is gone but the role is listed in `bridges/bridged/members`, the early script changes nothing (like for a VLAN, QinQ, LAGG or PPP entry), so the bridge keeps no dangling member. Netgraph (`ng`), `ppp`, `pppoe`, `l2tp`, `pptp`, `vxlan`, `epair`, `stf` and `wlan` interfaces are never taken for physical NICs.
 - **The context variable `FIRST_BOOT` is removed (0.5.05).** It did nothing but write a log line; a value in `context.sh` is ignored. The first-boot marker `/etc/context.d/firstboot` is unchanged.
@@ -29,7 +31,9 @@
 - After a NIC is removed or renamed by the OS, the boot no longer stops at the interface assignment prompt in the verified cases (0.4.35–0.4.36).
 
 ## Verification
-- Automated tests on 0.5.07: 550 passed, 0 failed, 0 skipped. 0.5.07 is not checked on pfSense.
+- Automated tests on 0.5.08: 552 passed, 0 failed, 0 skipped.
+- pfSense CE 2.9.2 with 0.5.08 (one clone, upgraded from 0.5.04): repeated runs changed nothing; a DNS server and the LAN description changed by hand in `config.xml` were restored from the context (the latter with an interface restart); after a reboot there were no errors, the configuration and the SSH host keys stayed. Not checked: the first start of a fresh clone, an address or gateway change, a NIC added.
+- Automated tests on 0.5.07: 550 passed, 0 failed, 0 skipped; they did not show the failure on pfSense.
 - Automated tests on 0.5.06: 534 passed, 0 failed, 0 skipped. 0.5.06 is not checked on pfSense; it differs from 0.5.05 by the bridge-member guard of the early script, the list of virtual interfaces, a digit check of interface indices, the removal of the `ce28` build target and ShellCheck fixes.
 - Automated tests on 0.5.05: 533 passed, 0 failed, 0 skipped.
 - Automated tests on 0.5.04: 533 passed, 0 failed, 0 skipped. The role conflicts (0.5.03) are verified only by automated tests.
@@ -42,6 +46,7 @@
 - Covered by automated tests only: `TYPE` validation, shared-MAC virtual interfaces, duplicated roles.
 
 ## Known limitations
+- `pkg add -f` over an installed package without `PKG_UPGRADE=true` is treated as a new installation: the next boot replaces the SSH host keys and a `GUI default` web GUI certificate; a VM without `dhcp.cleanup.done` can also get the first-installation DHCP cleanup. This also applies to a rollback to an older package.
 - A different `PASSWORD` from the context can be written by the boot service even when a network step was refused (for example by `ignored_<role>_if_conflict` or `role_nic_conflict`); the password is never rolled back.
 - A wrong `WAN_IF`/`LAN_IF` is ignored and the role follows `TYPE` or `config.xml`; on an image the roles keep their `<if>`, so a NIC still gets its address from `ETHx_IP`.
 - Not covered in the early step: several inherited gateways with an automatic default gateway; the delivery of a signal during the mount has no test.
@@ -53,4 +58,4 @@
 - It is not tested whether `/etc/rc.custom_boot_early` survives a pfSense upgrade.
 
 ## Files
-In [`packages/`](packages/): `pfcontext-0.5.07-freebsd16.pkg` (CE 2.9.x), `SHA256SUMS`. Full history: `pfSense/CHANGELOG.md`.
+In [`packages/`](packages/): `pfcontext-0.5.08-freebsd16.pkg` (CE 2.9.x), `SHA256SUMS`. Full history: `pfSense/CHANGELOG.md`.

@@ -2,13 +2,21 @@
 
 Short history of pfcontext. Versions 0.4.02–0.4.26 were experimental development builds without customer installations; upgrade compatibility is guaranteed only starting from the first published stable release. "Not tested" means no run on a real pfSense system.
 
+## [0.5.08] - 2026-12-07
+- Fixes 0.5.07, where runs on pfSense CE 2.9.2 failed (`Failed reading interface roles`, nothing written to `config.xml`, retry queued): its xmlstarlet uses libxml2 2.15.3, which prints `&#xFFFD;` instead of a control character used as a separator. The separators of the batched reads are now printable tokens with a random part per run; without it the scripts change nothing.
+- The early boot script `iface-remap.sh` leaves `config.xml` unchanged if a module fails to load.
+- Two more external command calls per run than in 0.5.07 (mocked baseline 380 / 258 / 326); `xml` calls unchanged.
+- `INSTALL.md`: upgrade, reinstall and rollback use `env PKG_UPGRADE=true pkg add -f`. Without the variable the package acts as a new installation: the next boot replaces the SSH host keys and a `GUI default` web GUI certificate; a VM without `dhcp.cleanup.done` can also get the first-installation DHCP cleanup (open in ROADMAP).
+- 552 automated test cases passed in a full run. On pfSense CE 2.9.2 (one clone, upgraded from 0.5.04): repeated runs changed nothing, a DNS server and the LAN description changed by hand in `config.xml` were restored from the context, a reboot was clean. Not tested: the first start of a fresh clone, an address or gateway change, a NIC added.
+
 ## [0.5.07] - 2026-12-07
+- **Do not use: fails on pfSense CE 2.9.2 while reading `config.xml`. Use 0.5.08.**
 - Fewer `xml` calls and `config.xml` reads: `xml sel`/`xml ed` calls are batched inside each stage (`net-state.sh`, `ContextOnly`, `pfctl.sh`). A batched read with a short or long output fails the step; reads after a write stay separate.
 - Logging (`lock.sh`): a one-line message without control characters and without any redaction trigger no longer starts `tr`/`sed`.
 - Measured on mocks with `tests/measure_baseline.sh` (first run / unchanged run / one changed interface), 0.5.06 → 0.5.07: external command calls 569 / 408 / 498 → 378 / 256 / 324; `xml sel` 59 / 47 / 59 → 24 / 16 / 18; live `config.xml` reads 28 / 12 / 18 → 15 / 7 / 13; `config.xml` writes unchanged (1 / 0 / 1).
 - Duplicated code removed: one `ETHx_`/`ETHERNETx_` lookup (`pfctx_ctx_get`), one interface index list (`pfctx_ctx_eth_indices`), one list of protected control variables in `ContextOnly`. A `context.sh` that assigns or unsets that list now stops the run with exit code 2.
 - Tests: assertions that passed by accident or skipped silently are fixed; shared `run_case()`/`skip_case()` and network mocks (`tests/lib_netmock.sh`); `test_config_concurrency` case 17 no longer depends on `/proc/locks`.
-- 550 automated test cases passed in a full run. Not tested on pfSense.
+- 550 automated test cases passed in a full run. The tests did not show the failure on pfSense.
 
 ## [0.5.06] - 2026-12-06
 - Early boot script `iface-remap.sh`: an `optN` role that is a member of a bridge (`bridges/bridged/members`) is no longer removed when its NIC is gone (a dangling bridge member would stay); the whole run changes nothing, like for a VLAN, QinQ, LAGG or PPP entry.

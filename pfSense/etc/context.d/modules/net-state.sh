@@ -16,11 +16,13 @@
 #   Exports PFCTX_NET_SNAPSHOT_DIR, PFCTX_NET_JOURNAL, PFCTX_RECOVERY_STATE
 #   (NONE | RECOVERED | PARTIAL | FAILED | SKIPPED_UNKNOWN | SKIPPED_SAVED_UNVERIFIED);
 #   sets PFCTX_DNS_LIST, PFCTX_DNS_COUNT, PFCTX_DNS_INVALID_TOKEN,
-#   PFCTX_CTX_VAL, PFCTX_CTX_SRC, PFCTX_FS (\037), PFCTX_RS (\036).
+#   PFCTX_CTX_VAL, PFCTX_CTX_SRC, PFCTX_FS and PFCTX_RS (random xml sel delimiters);
+#   loading returns 1 when no random nonce can be read for them.
 # Dependencies:
 #   etc/context.d/modules/lock.sh (pfctx_log, pfctx_file_hash, pfctx_validate_xml,
 #   pfctx_xml_count, pfctx_file_mode, pfctx_event_write_atomic),
-#   ifconfig, route, netstat, uname, xml (xmlstarlet), awk, sed, grep, tr, mktemp, cp, mv, rm, chmod, fsync.
+#   ifconfig, route, netstat, uname, xml (xmlstarlet), awk, sed, grep, tr, od (/dev/urandom), mktemp, cp, mv, rm,
+#   chmod, fsync.
 # Modified system files:
 #   Live interface addresses/descriptions/MACs (ifconfig), default route (route),
 #   hostname, /etc/resolv.conf, /var/run/pfcontext.dns.pending; temp snapshot dir ${TMPDIR:-/tmp}/pfctx_net.*.
@@ -68,11 +70,26 @@ if ! command -v pfctx_log >/dev/null 2>&1; then
 fi
 
 # Internal xml sel field/record delimiters (SSOT for net-state.sh and ContextOnly H1/H2 batching).
-# ASCII control characters US (\037) and RS (\036) cannot occur in XML 1.0 text, so a config.xml value
-# can neither contain nor glue into a delimiter; "<delim>END" marks the end of a pack (truncation check).
-# Not IFS whitespace; defined on every load so context.sh cannot influence them.
-PFCTX_FS=$(printf '\037')
-PFCTX_RS=$(printf '\036')
+# Printable tokens "@PFCTXF<nonce>" and "@PFCTXR<nonce>" with 16 random hex digits per load: xmlstarlet
+# with libxml2 2.15 (pfSense CE 2.9.2) prints "&#xFFFD;" for a control character in -o text, so control
+# characters cannot be used. A config.xml value cannot guess the nonce, and "@" occurs only at the start
+# of a token, so a value cannot glue into one either. Letters, digits and "@" are no glob or ERE
+# metacharacters (consumers split with shell patterns and awk -F). "<delim>END" marks the end of a pack
+# (truncation check). Defined on every load so context.sh cannot influence them; without a nonce the
+# module is not loaded (fail closed).
+_pfctx_xml_nonce=$(od -An -N8 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n') || _pfctx_xml_nonce=""
+case "$_pfctx_xml_nonce" in
+    *[!0-9a-f]*|'') _pfctx_xml_nonce="" ;;
+esac
+if [ "${#_pfctx_xml_nonce}" -ne 16 ]; then
+    PFCTX_FS=""
+    PFCTX_RS=""
+    pfctx_log "ERROR" "net-state.sh" "ERROR" 1 "Cannot read a random nonce for the xml sel delimiters from /dev/urandom"
+    # shellcheck disable=SC2317 # 'return' fails when executed, not sourced; 'exit' is then the fallback.
+    return 1 2>/dev/null || exit 1
+fi
+PFCTX_FS="@PFCTXF${_pfctx_xml_nonce}"
+PFCTX_RS="@PFCTXR${_pfctx_xml_nonce}"
 
 # Sanitize pipe characters in journal/snapshot values so pipe-delimited parsing never shifts fields.
 # Args: $1 - arbitrary text. Output: sanitized text on stdout. Returns: 0.

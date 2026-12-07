@@ -71,7 +71,8 @@ if [ "${1:-}" = "--early" ]; then
 fi
 
 # Locate and source a module from modules/<name> if sentinel function <cmd> is not yet defined.
-# Args: $1 - module filename, $2 - sentinel function name. Returns: 0 if loaded, 1 if not found.
+# Args: $1 - module filename, $2 - sentinel function name. Returns: 0 if <cmd> is defined afterwards,
+# 1 if the module is missing or stopped while loading.
 _ctx_load_module() {
     _clm_name="$1"
     _clm_cmd="$2"
@@ -83,10 +84,11 @@ _ctx_load_module() {
         if [ -r "$_cl_cand" ]; then
             # shellcheck source=/dev/null
             . "$_cl_cand"
-            return 0
+            break
         fi
     done
-    return 1
+    # A module that stopped while loading (net-state.sh without its delimiters) does not count.
+    command -v "$_clm_cmd" >/dev/null 2>&1
 }
 
 if ! _ctx_load_module "lock.sh" "pfctx_flock_acquire"; then

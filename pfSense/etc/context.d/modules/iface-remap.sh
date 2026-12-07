@@ -35,8 +35,14 @@ PFCTX_EVENT_TYPE="early-boot"
 for _ir_mod in lock.sh net-state.sh sync-conf.sh; do
     [ -r "$(dirname -- "$0")/${_ir_mod}" ] || exit 0
     # sync-conf.sh only defines its commit helpers when sourced by this script.
+    # A module that stops while loading (net-state.sh without its xml sel delimiters) leaves
+    # config.xml as it is; the boot goes on.
     # shellcheck source=/dev/null
-    . "$(dirname -- "$0")/${_ir_mod}"
+    if ! . "$(dirname -- "$0")/${_ir_mod}"; then
+        command -v pfctx_log >/dev/null 2>&1 \
+            && pfctx_log "WARN" "iface-remap" "SKIPPED" 0 "config.xml left unchanged: cannot load ${_ir_mod}"
+        exit 0
+    fi
 done
 # shellcheck disable=SC2034
 PFCTX_VERSION=$(pfctx_read_version "$(dirname -- "$0")/..")

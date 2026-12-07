@@ -2,7 +2,7 @@
 # Stage 5.3 (0.4.12): ContextOnly idempotency, zero redundant rebuilds/restarts/writes,
 # ETHx/ETHERNETx deduplication, MAC-based multi-driver matching, runtime<->XML drift
 # detection without net.pid, SIGKILL recovery without net.pid, and third-party/DHCP/VIP
-# preservation (78 cases).
+# preservation (79 cases).
 set -u
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -65,6 +65,7 @@ mkdir -p "$MOCK_BIN" "$INC_DIR"
 REAL_MV=$(command -v mv)
 REAL_MKTEMP=$(command -v mktemp)
 REAL_SED=$(command -v sed)
+REAL_OD=$(command -v od)
 
 # ---- pfSense include mocks for ChangePassTool ----
 cat > "$INC_DIR/config.inc" <<'EOF'
@@ -153,7 +154,8 @@ if [ "\${1:-}" = "sel" ] && [ -n "\${MOCK_XML_SEL_TRUNC_MATCH:-}" ]; then
     for _xa in "\$@"; do
         case "\$_xa" in
             *"\$MOCK_XML_SEL_TRUNC_MATCH"*)
-                printf '%s' "\${MOCK_XML_SEL_TRUNC_OUT:-}"
+                . "$SCRIPT_DIR/lib_xmlmock.sh"
+                xmlmock_trunc_out "\$@"
                 exit 0
                 ;;
         esac
@@ -161,6 +163,18 @@ if [ "\${1:-}" = "sel" ] && [ -n "\${MOCK_XML_SEL_TRUNC_MATCH:-}" ]; then
 fi
 if [ "\${1:-}" = "ed" ] && [ -n "\${XML_ED_LOG:-}" ]; then
     echo "xml \$*" >> "\$XML_ED_LOG"
+fi
+# MOCK_XML_LIBXML215=1: xmlstarlet 1.6.1 with libxml2 2.15 (pfSense CE 2.9.2) prints the text
+# "&#xFFFD;" for a control character other than TAB/LF/CR in xml sel output. Each such call
+# is logged to XML_SEL_LOG.
+if [ "\${1:-}" = "sel" ] && [ "\${MOCK_XML_LIBXML215:-0}" = "1" ]; then
+    [ -z "\${XML_SEL_LOG:-}" ] || echo "xml \$*" >> "\$XML_SEL_LOG"
+    _xo=\$("$REAL_MKTEMP") || exit 1
+    _xrc=0; "$REAL_XMLSTARLET" "\$@" > "\$_xo" || _xrc=\$?
+    _xcc=\$(printf '[\001-\010\013\014\016-\037]')
+    LC_ALL=C "$REAL_SED" "s/\$_xcc/\\&#xFFFD;/g" "\$_xo"
+    rm -f "\$_xo"
+    exit "\$_xrc"
 fi
 exec "$REAL_XMLSTARLET" "\$@"
 EOF
@@ -229,6 +243,13 @@ cat > "$MOCK_BIN/rc.reload_all" <<'EOF'
 #!/bin/sh
 [ -n "${RELOAD_ALL_COUNT_FILE:-}" ] && echo 1 >> "$RELOAD_ALL_COUNT_FILE"
 exit 0
+EOF
+
+# MOCK_OD_FAIL=1: od(1) fails, so net-state.sh cannot draw its random xml sel delimiters.
+cat > "$MOCK_BIN/od" <<EOF
+#!/bin/sh
+[ "\${MOCK_OD_FAIL:-0}" = "1" ] && exit 1
+exec "$REAL_OD" "\$@"
 EOF
 
 chmod +x "$MOCK_BIN"/*
@@ -346,8 +367,9 @@ SSH_TEST_KEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockStage53TestKey00000000000
 
 # ---------------------------------------------------------------- 1
 # Full end-to-end idempotency on repeated unchanged context (all subsystems)
+# Args: $1 - sandbox name (default t01).
 t01() {
-    setup_sandbox t01
+    setup_sandbox "${1:-t01}"
     add_iface vtnet0 "02:00:00:00:4f:83" UP "" "10.0.0.10" "255.255.255.0"
     add_iface vtnet1 "02:00:00:00:c9:0f" UP "" "192.168.10.1" "255.255.255.0"
     echo "add" > "$PID"
@@ -1757,7 +1779,17 @@ t38() {
     printf 'MAC=02:00:00:00:00:cc\nHW=02:00:00:00:00:bb\nFLAGS=UP\n' > "$d/net/ifaces/re0"
     printf 'MAC=02:00:00:00:00:bb\nHW=02:00:00:00:00:cc\nFLAGS=UP\n' > "$d/net/ifaces/re1"
     t38_run || return 1
-    [ "$(file_md5 "$xml_file")" = "$xml_md5" ]
+    [ "$(file_md5 "$xml_file")" = "$xml_md5" ] || return 1
+    # od fails, so net-state.sh is not loaded: rc=0, no XML write, config.xml and backups unchanged.
+    t38_setup t38b || return 1
+    t38_xml re1 re2
+    xml_md5=$(file_md5 "$xml_file")
+    reset_counters
+    MOCK_OD_FAIL=1 t38_run || return 1
+    [ "$(count_lines "$XML_ED_LOG")" -eq 0 ] && [ "$(count_lines "$MV_COUNT_FILE")" -eq 0 ] \
+        && [ "$(file_md5 "$xml_file")" = "$xml_md5" ] \
+        && [ -z "$(find "$d/backup" -name 'config.xml.*')" ] \
+        && grep -q '\[iface-remap\] \[RES:SKIPPED\].*cannot load net-state.sh' "$LOG"
 }
 
 # ---------------------------------------------------------------- 39
@@ -3056,7 +3088,6 @@ T77EOF
 }
 
 t78() {
-    _t78_fs=$(printf '\037')
     _t78_nl='
 '
     # O2 TDD (H1): batched inventory and per-interface XML update deduplicate repeated child tags,
@@ -3223,7 +3254,7 @@ EOF
     : > "$LOG"
     _t78a2_rc=0
     MOCK_XML_SEL_TRUNC_MATCH="count(//interfaces/*)" \
-        MOCK_XML_SEL_TRUNC_OUT="2${_t78_nl}wan${_t78_fs}vtnet0${_t78_fs}02:00:00:00:00:11${_t78_fs}END" \
+        MOCK_XML_SEL_TRUNC_OUT="2${_t78_nl}wan{FS}vtnet0{FS}02:00:00:00:00:11{FS}END" \
         run_sandbox || _t78a2_rc=$?
     [ "$_t78a2_rc" -eq 1 ] && [ "$(file_md5 "$xml_file")" = "$_t78a_md5" ] \
         && [ "$(count_lines "$IFACE_LOG")" -eq 0 ] \
@@ -3266,7 +3297,7 @@ EOF
         && [ "$(file_md5 "$xml_file")" = "$_t78b_md5" ] \
         && grep -q "Unexpected XML interface count (err) for lan" "$LOG" || return 1
 
-    # Former delimiter text is ordinary XML text now (internal delimiter is control char \037):
+    # Former delimiter text is ordinary XML text now (internal delimiters are per-load random tokens):
     # unmanaged <opt5><if>vtnet0@PFCTX_F</if></opt5> must stay untouched (not split to "vtnet0" and deleted).
     setup_sandbox t78h1adelim
     add_iface vtnet0 "02:00:00:00:00:11" UP "WAN" "10.0.0.10" "255.255.255.0"
@@ -3301,7 +3332,7 @@ EOF
     _t78x_md5=$(file_md5 "$xml_file")
     _t78x_rc=0
     MOCK_XML_SEL_TRUNC_MATCH="count(//interfaces/*)" \
-        MOCK_XML_SEL_TRUNC_OUT="1${_t78_nl}opt5${_t78_fs}vtnet0${_t78_fs}${_t78_fs}extra${_t78_fs}END" \
+        MOCK_XML_SEL_TRUNC_OUT="1${_t78_nl}opt5{FS}vtnet0{FS}{FS}extra{FS}END" \
         run_sandbox || _t78x_rc=$?
     [ "$_t78x_rc" -eq 1 ] && [ "$(xcount '//interfaces/opt5' "$xml_file")" -eq 1 ] \
         && [ "$(file_md5 "$xml_file")" = "$_t78x_md5" ] \
@@ -3349,10 +3380,45 @@ EOF
     _t78h1be_md5=$(file_md5 "$xml_file")
     _t78h1be_rc=0
     MOCK_XML_SEL_TRUNC_MATCH="count(//interfaces/lan)" \
-        MOCK_XML_SEL_TRUNC_OUT="1${_t78_fs}1${_t78_fs}1${_t78_fs}1${_t78_fs}1${_t78_fs}1${_t78_fs}1${_t78_fs}vtnet1${_t78_fs}02:00:00:00:00:22${_t78_fs}10.201.0.25${_t78_fs}24${_t78_fs}LAN${_t78_fs}extra${_t78_fs}END" \
+        MOCK_XML_SEL_TRUNC_OUT="1{FS}1{FS}1{FS}1{FS}1{FS}1{FS}1{FS}vtnet1{FS}02:00:00:00:00:22{FS}10.201.0.25{FS}24{FS}LAN{FS}extra{FS}END" \
         run_sandbox || _t78h1be_rc=$?
     [ "$_t78h1be_rc" -eq 1 ] && [ "$(file_md5 "$xml_file")" = "$_t78h1be_md5" ] \
         && grep -q "Unexpected XML interface count (err) for lan" "$LOG"
+}
+
+# ---------------------------------------------------------------- 79
+# xmlstarlet 1.6.1 with libxml2 2.15 (pfSense CE 2.9.2) prints "&#xFFFD;" for a control character
+# in xml sel output: the full run of t01 must still read roles, interfaces, gateway, DNS and pf
+# flags through every batched xml sel; without random delimiters ContextOnly stops before changes.
+t79() {
+    export MOCK_XML_LIBXML215=1 XML_SEL_LOG="$TMPDIR_ROOT/t79.sel.log"
+    : > "$XML_SEL_LOG"
+    t01 t79 || return 1
+    ! grep -q '\[ERROR\]' "$LOG" || return 1
+    for _t79_xp in "normalize-space(spoofmac[1])" "count(//interfaces/lan/spoofmac)" \
+        "normalize-space(//interfaces/wan/if[1])" "count(//pfsense/gateways)" \
+        "count(//interfaces/*)" "count(//gateways/gateway_item[name='WANGW']/disabled)" \
+        "count(//system/dnsallowoverride)" "-m //system/dnsserver" "count(//interfaces/wan/blockpriv)"; do
+        grep -Fq -- "$_t79_xp" "$XML_SEL_LOG" || { echo "batched read not reached: $_t79_xp" >&2; return 1; }
+    done
+
+    # (b) od fails -> no delimiters -> net-state.sh is not loaded, nothing is changed
+    unset MOCK_XML_LIBXML215
+    setup_sandbox t79b
+    add_iface vtnet0 "02:00:00:00:4f:83" UP "" "10.0.0.10" "255.255.255.0"
+    echo "add" > "$PID"
+    cat > "$d/mnt/context.sh" <<EOF
+ETH0_MAC="02:00:00:00:4f:83"
+ETH0_IP="198.18.79.131"
+ETH0_MASK="255.255.255.0"
+EOF
+    _t79_md5=$(file_md5 "$xml_file")
+    _t79_rc=0; MOCK_OD_FAIL=1 run_sandbox || _t79_rc=$?
+    [ "$_t79_rc" -ne 0 ] \
+        && grep -q 'unable to load modules/net-state.sh' "$LOG" \
+        && [ "$(count_lines "$IFACE_LOG")" -eq 0 ] \
+        && [ "$(count_lines "$XML_ED_LOG")" -eq 0 ] \
+        && [ "$(file_md5 "$xml_file")" = "$_t79_md5" ]
 }
 
 run_case 1  "Полная идемпотентность повторного неизменённого контекста" t01
@@ -3433,6 +3499,7 @@ run_case 75 "0.5.03: две роли на одной NIC (в том числе �
 run_case 76 "Список служебных переменных ContextOnly: один readonly-список для сохранения и восстановления; IFS и подмена списка в context.sh не ломают защиту" t76
 run_case 77 "Повторный запуск сбрасывает ETHx_*/ETHERNETx_* и WAN_IF/LAN_IF/WAN_GATEWAY, чужие имена не трогает" t77
 run_case 78 "O2 (H1): пакетное обновление NIC с дублями тегов, спецсимволами descr, сохранением VLAN и отказом на дубле ролей" t78
+run_case 79 "libxml2 2.15: управляющий символ в выводе xml sel заменён на &#xFFFD;, все пакетные чтения работают; без случайных разделителей отказ до изменений" t79
 
 run_cases_wait
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"

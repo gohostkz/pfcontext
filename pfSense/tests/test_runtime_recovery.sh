@@ -149,7 +149,8 @@ if [ "\${1:-}" = "sel" ] && [ -n "\${MOCK_XML_SEL_TRUNC_MATCH:-}" ]; then
     for _xa in "\$@"; do
         case "\$_xa" in
             *"\$MOCK_XML_SEL_TRUNC_MATCH"*)
-                printf '%s' "\${MOCK_XML_SEL_TRUNC_OUT:-}"
+                . "$SCRIPT_DIR/lib_xmlmock.sh"
+                xmlmock_trunc_out "\$@"
                 exit 0
                 ;;
         esac
@@ -2158,8 +2159,6 @@ t61() {
 # O2 TDD (H4): snapshot_init (mixed DHCP + static + VIP-first NIC) and reconcile_gateway
 # (active static WANGW, disabled WANGW, DHCP WAN, and truncated xml sel output).
 t62() {
-    _t62_fs=$(printf '\037')
-    _t62_rs=$(printf '\036')
     # (a) snapshot_init: re0 is dhcp (flag=1), em0 has VIP before XML static primary 192.168.10.1 (flag=0)
     setup_sandbox t62a
     add_iface re0 "02:00:00:00:00:11" UP WAN "192.0.2.50" "255.255.255.0"
@@ -2175,7 +2174,7 @@ t62() {
     pfctx_net_snapshot_cleanup
 
     # (a2) snapshot_init: truncated xml sel output (rc=0, missing RS+END marker) must NOT accept partial XML record
-    MOCK_XML_SEL_TRUNC_MATCH="count(//interfaces/*)" MOCK_XML_SEL_TRUNC_OUT="2${_t62_rs}re0${_t62_fs}dhcp" \
+    MOCK_XML_SEL_TRUNC_MATCH="count(//interfaces/*)" MOCK_XML_SEL_TRUNC_OUT="2{RS}re0{FS}dhcp" \
         pfctx_net_snapshot_init "$xml_file" "$d/resolv.conf" || return 1
     grep -Fxq "re0|02:00:00:00:00:11|UP|WAN|192.0.2.50|255.255.255.0|0" "$PFCTX_NET_SNAPSHOT_DIR/ifaces.snap" \
         && grep -Fxq "em0|02:00:00:00:00:22|UP|LAN|192.168.10.254|255.255.255.0|0" "$PFCTX_NET_SNAPSHOT_DIR/ifaces.snap" || return 1
@@ -2219,7 +2218,7 @@ t62() {
     # (b4) reconcile_gateway: truncated xml sel output (rc=0) must skip safely without route mutation
     "$REAL_XMLSTARLET" ed -L -u "//interfaces/wan/ipaddr" -v "10.0.0.10" "$xml_file" || return 1
     : > "$MOCK_ROUTES_FILE"; : > "$ROUTE_LOG"
-    MOCK_XML_SEL_TRUNC_MATCH="count(//interfaces/wan)" MOCK_XML_SEL_TRUNC_OUT="1${_t62_fs}0" \
+    MOCK_XML_SEL_TRUNC_MATCH="count(//interfaces/wan)" MOCK_XML_SEL_TRUNC_OUT="1{FS}0" \
         pfctx_net_reconcile_gateway "$xml_file" "10.0.0.1" "10.0.0.1" "0" || return 1
     [ -z "$(cur_default_gw)" ] && ! grep -q '^route add' "$ROUTE_LOG" || return 1
 

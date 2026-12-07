@@ -12,16 +12,20 @@ Ready packages are in [`packages/`](../packages/) and in the GitHub release asse
 
 ```sh
 pkg install -y xmlstarlet
-VERSION=0.5.07   # the version to install
+VERSION=0.5.08   # the version to install
 pkg add "https://github.com/gohostkz/pfcontext/releases/download/v${VERSION}/pfcontext-${VERSION}-freebsd16.pkg"
 ```
 
 | Action | Command on pfSense (`root`) |
 | --- | --- |
 | Install | `pkg add` of the release package (above) |
-| Upgrade, reinstall (restores the 22 files) | `pkg add -f "https://github.com/gohostkz/pfcontext/releases/download/v${VERSION}/pfcontext-${VERSION}-freebsd16.pkg"` |
+| Upgrade, reinstall (restores the 22 files) | `env PKG_UPGRADE=true pkg add -f "https://github.com/gohostkz/pfcontext/releases/download/v${VERSION}/pfcontext-${VERSION}-freebsd16.pkg"` |
 | Remove | `pkg delete -y pfcontext` |
-| Rollback (same ABI) | `pkg add -f <path-or-url of pfcontext-<OLD_VERSION>-freebsd16.pkg>` |
+| Rollback (same ABI) | `env PKG_UPGRADE=true pkg add -f "$OLD_PKG"` |
+
+`OLD_PKG` is the path or URL of the older `pfcontext-<version>-freebsd16.pkg`.
+
+Keep `PKG_UPGRADE=true` in these two commands: without it `pkg add -f` acts as a new installation: the next boot replaces the SSH host keys and a `GUI default` web GUI certificate; a VM without `dhcp.cleanup.done` can also get the first-installation DHCP cleanup. Do not set it for the first installation.
 
 After an install, upgrade or rollback: `pkg info pfcontext && cat /etc/context.d/VERSION`.
 
@@ -34,7 +38,7 @@ Two steps on the template VM, as `root`. Do **not** reboot the template between 
 ```sh
 pkg delete -y pfcontext     # skip if not installed
 pkg install -y xmlstarlet
-VERSION=0.5.07   # the version to install
+VERSION=0.5.08   # the version to install
 pkg add "https://github.com/gohostkz/pfcontext/releases/download/v${VERSION}/pfcontext-${VERSION}-freebsd16.pkg"
 ```
 

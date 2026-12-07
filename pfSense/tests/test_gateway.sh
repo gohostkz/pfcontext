@@ -67,7 +67,12 @@ if not real_mode and args:
             sys.exit(1)
         trunc_match = os.environ.get('MOCK_XML_SEL_TRUNC_MATCH', '')
         if trunc_match and any(trunc_match in a for a in args):
-            sys.stdout.write(os.environ.get('MOCK_XML_SEL_TRUNC_OUT', ''))
+            # {FS}/{RS} stand for the per-load delimiters "@PFCTXF<nonce>"/"@PFCTXR<nonce>" of this
+            # call (same rule as xmlmock_trunc_out in tests/lib_xmlmock.sh).
+            out = os.environ.get('MOCK_XML_SEL_TRUNC_OUT', '')
+            nonce = next((a[7:23] for a in args if a.startswith(('@PFCTXF', '@PFCTXR'))), '')
+            out = out.replace('{FS}', '@PFCTXF' + nonce).replace('{RS}', '@PFCTXR' + nonce)
+            sys.stdout.write(out)
             sys.exit(0)
     elif subcmd == 'ed':
         fail_ed = os.environ.get('MOCK_FAIL_XML_ED_FILE', '')
@@ -922,7 +927,6 @@ EOF
         && grep -q "post-write verification failed for gateway WANGW" "$LOG" || exit 1
 
     # (c) Truncated H2 xml sel output with only 11 counts + FS END (missing 5 value fields) must fail closed.
-    _g_fs=$(printf '\037')
     d="$TMPDIR_ROOT/g21c"; mkdir -p "$d"
     xml_file="$d/config.xml"; backup_xml_file="$d/backup.xml"; LOG="$d/ctx.log"; PID="$d/net.pid"
     : > "$LOG"; echo add > "$PID"
@@ -947,7 +951,7 @@ EOF
     # shellcheck disable=SC2030,SC2031 # Exports are intentionally scoped to this isolated test subshell
     export MOCK_XML_SEL_TRUNC_MATCH="count(//pfsense/gateways)"
     # shellcheck disable=SC2030,SC2031 # Exports are intentionally scoped to this isolated test subshell
-    export MOCK_XML_SEL_TRUNC_OUT="1${_g_fs}1${_g_fs}1${_g_fs}1${_g_fs}0${_g_fs}1${_g_fs}1${_g_fs}1${_g_fs}1${_g_fs}1${_g_fs}1${_g_fs}END"
+    export MOCK_XML_SEL_TRUNC_OUT="1{FS}1{FS}1{FS}1{FS}0{FS}1{FS}1{FS}1{FS}1{FS}1{FS}1{FS}END"
     : > "$ROUTE_LOG"; echo 0 > "$RESTART_COUNT_FILE"
     WAN_GATEWAY="10.0.20.1"
     run_gw_pipeline

@@ -336,7 +336,7 @@ build_wrappers_and_mocks() {
     done
 
     for _cmd in basename chmod chown cut date dirname env expr find id ls mkdir mkfifo \
-                mktemp printf readlink rm rmdir sort stat sync test touch tr; do
+                mktemp od printf readlink rm rmdir sort stat sync test touch tr; do
         _real=$(resolve_sys_bin "$_cmd" || true)
         [ -n "$_real" ] && make_wrapper "$_cmd" "$_real" plain
     done

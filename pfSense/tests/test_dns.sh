@@ -209,7 +209,8 @@ if [ "\${1:-}" = "sel" ] && [ -n "\${MOCK_XML_SEL_TRUNC_MATCH:-}" ]; then
     for _xa in "\$@"; do
         case "\$_xa" in
             *"\$MOCK_XML_SEL_TRUNC_MATCH"*)
-                printf '%s' "\${MOCK_XML_SEL_TRUNC_OUT:-}"
+                . "$SCRIPT_DIR/lib_xmlmock.sh"
+                xmlmock_trunc_out "\$@"
                 exit 0
                 ;;
         esac
@@ -1081,7 +1082,8 @@ if [ "\${1:-}" = "sel" ] && [ -n "\${MOCK_XML_SEL_TRUNC_MATCH:-}" ]; then
     for _xa in "\$@"; do
         case "\$_xa" in
             *"\$MOCK_XML_SEL_TRUNC_MATCH"*)
-                printf '%s' "\${MOCK_XML_SEL_TRUNC_OUT:-}"
+                . "$SCRIPT_DIR/lib_xmlmock.sh"
+                xmlmock_trunc_out "\$@"
                 exit 0
                 ;;
         esac
@@ -1138,7 +1140,8 @@ if [ "\${1:-}" = "sel" ] && [ -n "\${MOCK_XML_SEL_TRUNC_MATCH:-}" ]; then
     for _xa in "\$@"; do
         case "\$_xa" in
             *"\$MOCK_XML_SEL_TRUNC_MATCH"*)
-                printf '%s' "\${MOCK_XML_SEL_TRUNC_OUT:-}"
+                . "$SCRIPT_DIR/lib_xmlmock.sh"
+                xmlmock_trunc_out "\$@"
                 exit 0
                 ;;
         esac
@@ -1847,8 +1850,6 @@ _t33_ns_trunc() {
 }
 
 t33() {
-    _t33_fs=$(printf '\037')
-    _t33_rs=$(printf '\036')
     # (a) Empty <dnsserver/> + padded/newline <dnsserver> and <domain>
     setup_sandbox t33a
     _t33_nl='
@@ -1911,7 +1912,7 @@ EOF
 
     # (c) Truncated xml sel output (rc=0) fails closed in render_resolvconf, xml_read_servers, xml_update_servers.
     _t33_r1=0
-    _t33_ns_trunc "dnsallowoverride" "0${_t33_fs}0" \
+    _t33_ns_trunc "dnsallowoverride" "0{FS}0" \
         pfctx_dns_render_resolvconf "$xml_file" "9.9.9.9" "$d/var_etc" >/dev/null || _t33_r1=$?
     [ "$_t33_r1" -eq 1 ] || return 1
 
@@ -1927,11 +1928,11 @@ EOF
 
     # Sentinel present, but record count (1) mismatches declared count (2) -> fail closed
     _t33_r4=0
-    _t33_ns_trunc "dnsserver" "1 2${_t33_rs}9.9.9.9${_t33_rs}END" \
+    _t33_ns_trunc "dnsserver" "1 2{RS}9.9.9.9{RS}END" \
         pfctx_dns_xml_read_servers "$xml_file" >/dev/null || _t33_r4=$?
     [ "$_t33_r4" -eq 1 ] || return 1
 
-    # Former delimiter text is ordinary XML text now (delimiter is control char \037): port "53@PFCTX_F@lo0"
+    # Former delimiter text is ordinary XML text now (delimiters are per-load random tokens): port "53@PFCTX_F@lo0"
     # is simply not 53, so no loopback; render succeeds and fields never shift.
     "$REAL_XMLSTARLET" ed -L -u "//dnsmasq/interface" -v "lan" \
         -u "//dnsmasq/port" -v "53@PFCTX_F@lo0" "$xml_file" || return 1
@@ -1947,7 +1948,7 @@ EOF
 
     # Extra FS delimiter in mocked policy output (11 FS instead of 10) must fail closed
     _t33_r6=0
-    _t33_ns_trunc "dnsallowoverride" "0${_t33_fs}1${_t33_fs}0${_t33_fs}0${_t33_fs}${_t33_fs}53${_t33_fs}lo0${_t33_fs}lan${_t33_fs}${_t33_fs}${_t33_fs}dom${_t33_fs}END" \
+    _t33_ns_trunc "dnsallowoverride" "0{FS}1{FS}0{FS}0{FS}{FS}53{FS}lo0{FS}lan{FS}{FS}{FS}dom{FS}END" \
         pfctx_dns_render_resolvconf "$xml_file" "9.9.9.9" "$d/var_etc" >/dev/null || _t33_r6=$?
     [ "$_t33_r6" -eq 1 ]
 }
