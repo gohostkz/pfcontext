@@ -32,7 +32,8 @@
 
 ## Verification
 - Automated tests on 0.5.08: 552 passed, 0 failed, 0 skipped.
-- pfSense CE 2.9.2 with 0.5.08 (one clone, upgraded from 0.5.04): repeated runs changed nothing; a DNS server and the LAN description changed by hand in `config.xml` were restored from the context (the latter with an interface restart); after a reboot there were no errors, the configuration and the SSH host keys stayed. Not checked: the first start of a fresh clone, an address or gateway change, a NIC added.
+- pfSense CE 2.9.2 with 0.5.08 (one clone, upgraded from 0.5.04): repeated runs changed nothing; a DNS server and the LAN description changed by hand in `config.xml` were restored from the context (the latter with an interface restart); after a reboot there were no errors, the configuration and the SSH host keys stayed.
+- pfSense CE 2.9.2 with 0.5.08, template and one clone: after `pfcontext-golden-image --all --clean-backups` the first start wrote the interfaces, gateway and DNS from the context and applied the password and SSH key, without errors or warnings; the web GUI certificate and SSH host keys were replaced (`sshd` served the new keys), `--verify-clone` passed; a repeated run and a second boot changed nothing. The clone got the same LAN address and WAN MAC as the template VM. Not checked: an address or gateway change, a NIC added.
 - Automated tests on 0.5.07: 550 passed, 0 failed, 0 skipped; they did not show the failure on pfSense.
 - Automated tests on 0.5.06: 534 passed, 0 failed, 0 skipped. 0.5.06 is not checked on pfSense; it differs from 0.5.05 by the bridge-member guard of the early script, the list of virtual interfaces, a digit check of interface indices, the removal of the `ce28` build target and ShellCheck fixes.
 - Automated tests on 0.5.05: 533 passed, 0 failed, 0 skipped.

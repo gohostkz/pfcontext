@@ -7,7 +7,7 @@ Short history of pfcontext. Versions 0.4.02–0.4.26 were experimental developme
 - The early boot script `iface-remap.sh` leaves `config.xml` unchanged if a module fails to load.
 - Two more external command calls per run than in 0.5.07 (mocked baseline 380 / 258 / 326); `xml` calls unchanged.
 - `INSTALL.md`: upgrade, reinstall and rollback use `env PKG_UPGRADE=true pkg add -f`. Without the variable the package acts as a new installation: the next boot replaces the SSH host keys and a `GUI default` web GUI certificate; a VM without `dhcp.cleanup.done` can also get the first-installation DHCP cleanup (open in ROADMAP).
-- 552 automated test cases passed in a full run. On pfSense CE 2.9.2 (one clone, upgraded from 0.5.04): repeated runs changed nothing, a DNS server and the LAN description changed by hand in `config.xml` were restored from the context, a reboot was clean. Not tested: the first start of a fresh clone, an address or gateway change, a NIC added.
+- 552 automated test cases passed in a full run. On pfSense CE 2.9.2 (one clone, upgraded from 0.5.04): repeated runs changed nothing, a DNS server and the LAN description changed by hand in `config.xml` were restored from the context, a reboot was clean. Also checked: a template prepared with `pfcontext-golden-image --all --clean-backups` and the first and second start of one clone (same LAN address and WAN MAC as the template VM). Not tested: an address or gateway change, a NIC added.
 
 ## [0.5.07] - 2026-12-07
 - **Do not use: fails on pfSense CE 2.9.2 while reading `config.xml`. Use 0.5.08.**

@@ -45,7 +45,7 @@ All variables and their values: [pfSense/CONTEXT.md](pfSense/CONTEXT.md).
 
 ## Status
 
-0.5.08 passes 552 automated tests; upgrade, repeated runs and a reboot were checked on one pfSense CE 2.9.2 clone, the first start of a fresh clone was not. What was checked on pfSense CE 2.9.2, and what was not, is in [RELEASE_NOTES.md](RELEASE_NOTES.md#verification) and [pfSense/ROADMAP.md](pfSense/ROADMAP.md).
+0.5.08 passes 552 automated tests; upgrade, repeated runs and reboots, and the first start of a clone from a template prepared with it were checked on pfSense CE 2.9.2. What was checked on pfSense CE 2.9.2, and what was not, is in [RELEASE_NOTES.md](RELEASE_NOTES.md#verification) and [pfSense/ROADMAP.md](pfSense/ROADMAP.md).
 
 ## Build and test
 
