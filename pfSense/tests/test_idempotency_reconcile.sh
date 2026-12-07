@@ -2119,6 +2119,10 @@ t41() {
     t40_xml OPT2 '<vlans><vlan><if>re2</if><tag>5</tag></vlan></vlans>'
     t40_ctx 11 22 13 17
     t39_unchanged || return 1
+    # A bridge that lists the removed role as a member blocks every change too.
+    t40_xml OPT2 '<bridges><bridged><members>opt2,lan</members><bridgeif>bridge0</bridgeif></bridged></bridges>'
+    t40_ctx 11 22 13 17
+    t39_unchanged || return 1
     # WAN, LAN and roles without spoofmac stay even when their NIC is gone.
     t40_xml; t40_ctx 11 22 13 17
     "$REAL_XMLSTARLET" ed -L -u '//interfaces/lan/spoofmac' -v '02:00:00:00:00:99' \

@@ -61,6 +61,7 @@ if ! command -v pfctx_log >/dev/null 2>&1; then
     done
     if ! command -v pfctx_log >/dev/null 2>&1; then
         printf 'pfcontext: ERROR: unable to load modules/lock.sh for pfctx_log\n' >&2
+        # shellcheck disable=SC2317 # 'return' fails when executed, not sourced; 'exit' is then the fallback.
         return 1 2>/dev/null || exit 1
     fi
 fi
@@ -72,10 +73,10 @@ _pfctx_net_safe_field() {
 }
 
 # Check whether interface $1 is a virtual/cloned interface rather than a physical NIC.
-# Args: $1 - interface name. Returns: 0 if virtual/cloned (lo, vlan, bridge, wg, ovpn, etc.), 1 if physical.
+# Args: $1 - interface name. Returns: 0 if virtual/cloned (lo, vlan, bridge, wg, ovpn, netgraph ng/ppp/pppoe/l2tp/pptp, vxlan, epair, stf, *_wlan), 1 if physical.
 pfctx_net_is_virtual_iface() {
     case "${1:-}" in
-        lo[0-9]*|pflog[0-9]*|pfsync[0-9]*|enc[0-9]*|bridge[0-9]*|vlan[0-9]*|gif[0-9]*|gre[0-9]*|lagg[0-9]*|tap[0-9]*|tun[0-9]*|ovpn*|wg*|ipsec*|*.*)
+        lo[0-9]*|pflog[0-9]*|pfsync[0-9]*|enc[0-9]*|bridge[0-9]*|vlan[0-9]*|gif[0-9]*|gre[0-9]*|lagg[0-9]*|tap[0-9]*|tun[0-9]*|ovpn*|wg*|ipsec*|ng[0-9]*|ppp[0-9]*|pppoe[0-9]*|l2tp[0-9]*|pptp[0-9]*|vxlan[0-9]*|epair[0-9]*|stf[0-9]*|wlan[0-9]*|*_wlan*|*.*)
             return 0
             ;;
         *)
@@ -1199,6 +1200,8 @@ pfctx_dns_collect() {
     _pdc_wan_idxs=""
     _pdc_other_idxs=""
     for _pdc_i in $_pdc_indices; do
+        # The index goes into eval below: accept digits only.
+        case "$_pdc_i" in ''|*[!0-9]*) continue ;; esac
         _pdc_type=""
         eval "_pdc_t1=\${ETH${_pdc_i}_TYPE:-}"
         eval "_pdc_t2=\${ETHERNET${_pdc_i}_TYPE:-}"
@@ -1554,6 +1557,7 @@ pfctx_dns_xml_update_servers() {
 
     _pxu_cur_cnt=$(pfctx_xml_count "//system/dnsserver" "$_pxu_xml") || return 1
 
+    # shellcheck disable=SC2086 # Intentional word splitting of a list of validated addresses.
     set -- $_pxu_list
     _pxu_want_cnt=$#
     _pxu_match=0

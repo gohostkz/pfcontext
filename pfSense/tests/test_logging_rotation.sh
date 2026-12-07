@@ -845,9 +845,9 @@ t13() {
         "$_d/root/cf/conf/backup" "$_d/root/var/log" "$_d/root/var/run" \
         "$_d/root/etc/context.d" "$_d/root/usr/local/etc/newsyslog.conf.d"
 
-    PFCTX_PKG_BIN="$PKG_REAL" sh "$BUILD_SCRIPT" --src-dir "$SRC_DIR" --out-dir "$_d/out" --target ce28 >/dev/null 2>&1 || return 1
+    PFCTX_PKG_BIN="$PKG_REAL" sh "$BUILD_SCRIPT" --src-dir "$SRC_DIR" --out-dir "$_d/out" --target ce29 >/dev/null 2>&1 || return 1
     _ver=$(tr -d '[:space:]' < "$SRC_DIR/etc/context.d/VERSION")
-    _pkg="$_d/out/pfsense-2.8-freebsd15/pfcontext-${_ver}.pkg"
+    _pkg="$_d/out/pfsense-2.9-freebsd16/pfcontext-${_ver}.pkg"
     "$PKG_REAL" info -l -F "$_pkg" | grep -qx '[[:space:]]*/usr/local/etc/newsyslog.conf.d/pfcontext.conf' || return 1
 
     # Prepare stub xmlstarlet + target root with existing logs, rotated archive, and XML backups
@@ -856,11 +856,11 @@ t13() {
     printf '#!/bin/sh\nexit 0\n' > "$_d/xstub/root/usr/local/bin/xml"
     chmod 0755 "$_d/xstub/root/usr/local/bin/xml"
     cat > "$_d/xstub/meta/+MANIFEST" <<'EOF'
-{"name":"xmlstarlet","version":"1.6.1","origin":"textproc/xmlstarlet","comment":"stub","desc":"stub","maintainer":"t@local","www":"https://example.invalid","prefix":"/usr/local","abi":"FreeBSD:15:amd64","licenselogic":"single","categories":["textproc"]}
+{"name":"xmlstarlet","version":"1.6.1","origin":"textproc/xmlstarlet","comment":"stub","desc":"stub","maintainer":"t@local","www":"https://example.invalid","prefix":"/usr/local","abi":"FreeBSD:16:amd64","licenselogic":"single","categories":["textproc"]}
 EOF
     printf '@(root,wheel,0755) /usr/local/bin/xml\n' > "$_d/xstub/plist"
-    "$PKG_REAL" -o ABI=FreeBSD:15:amd64 -o OSVERSION=1500029 create -m "$_d/xstub/meta" -p "$_d/xstub/plist" -r "$_d/xstub/root" -o "$_d/repo" >/dev/null
-    "$PKG_REAL" -o ABI=FreeBSD:15:amd64 -o OSVERSION=1500029 repo "$_d/repo" >/dev/null
+    "$PKG_REAL" -o ABI=FreeBSD:16:amd64 -o OSVERSION=1600018 create -m "$_d/xstub/meta" -p "$_d/xstub/plist" -r "$_d/xstub/root" -o "$_d/repo" >/dev/null
+    "$PKG_REAL" -o ABI=FreeBSD:16:amd64 -o OSVERSION=1600018 repo "$_d/repo" >/dev/null
     printf 'pfcontext-local: { url: "file://%s/repo", enabled: yes, mirror_type: "none" }\n' "$_d" > "$_d/repos/local.conf"
     cp "$FIXTURE_XML" "$_d/root/cf/conf/config.xml"
     printf '# stock newsyslog rule\n' > "$_d/root/usr/local/etc/newsyslog.conf.d/system_base_keep.conf"
@@ -868,17 +868,17 @@ EOF
     printf 'keep-rot\n' > "$_d/root/var/log/context.log.0.bz2"
     printf 'keep-bak\n' > "$_d/root/cf/conf/backup/config.xml.1"
 
-    PFCTX_PKG_NO_SERVICE_RELOAD=1 "$PKG_REAL" -r "$_d/root" -o ABI=FreeBSD:15:amd64 -o OSVERSION=1500029 \
+    PFCTX_PKG_NO_SERVICE_RELOAD=1 "$PKG_REAL" -r "$_d/root" -o ABI=FreeBSD:16:amd64 -o OSVERSION=1600018 \
         -o PKG_DBDIR="$_d/root/var/db/pkg" -o PKG_CACHEDIR="$_d/root/var/cache/pkg" -o REPOS_DIR="$_d/repos" \
         -o INSTALL_AS_USER=yes -o RUN_SCRIPTS=yes update -f >/dev/null 2>&1 || return 1
-    PFCTX_PKG_NO_SERVICE_RELOAD=1 "$PKG_REAL" -r "$_d/root" -o ABI=FreeBSD:15:amd64 -o OSVERSION=1500029 \
+    PFCTX_PKG_NO_SERVICE_RELOAD=1 "$PKG_REAL" -r "$_d/root" -o ABI=FreeBSD:16:amd64 -o OSVERSION=1600018 \
         -o PKG_DBDIR="$_d/root/var/db/pkg" -o PKG_CACHEDIR="$_d/root/var/cache/pkg" -o REPOS_DIR="$_d/repos" \
         -o INSTALL_AS_USER=yes -o RUN_SCRIPTS=yes install -y pfcontext >/dev/null 2>&1 || return 1
 
     [ -f "$_d/root/usr/local/etc/newsyslog.conf.d/pfcontext.conf" ] \
         && grep -q '^/var/log/context.log' "$_d/root/usr/local/etc/newsyslog.conf.d/pfcontext.conf" || return 1
 
-    PFCTX_PKG_NO_SERVICE_RELOAD=1 "$PKG_REAL" -r "$_d/root" -o ABI=FreeBSD:15:amd64 -o OSVERSION=1500029 \
+    PFCTX_PKG_NO_SERVICE_RELOAD=1 "$PKG_REAL" -r "$_d/root" -o ABI=FreeBSD:16:amd64 -o OSVERSION=1600018 \
         -o PKG_DBDIR="$_d/root/var/db/pkg" -o PKG_CACHEDIR="$_d/root/var/cache/pkg" -o REPOS_DIR="$_d/repos" \
         -o INSTALL_AS_USER=yes -o RUN_SCRIPTS=yes delete -y pfcontext >/dev/null 2>&1 || return 1
 

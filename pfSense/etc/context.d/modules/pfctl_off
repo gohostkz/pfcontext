@@ -86,6 +86,7 @@ fi
 
 # Release run lock and terminate cleanly when interrupted by SIGINT/SIGTERM.
 # Args: $1 - signal name. Side effects: releases fd 9, clears traps, logs WARN, exits 130/143.
+# shellcheck disable=SC2329 # Called by the INT/TERM traps.
 _pfctl_off_on_signal() {
     _pos_sig="${1:-TERM}"
     _pos_rc=143

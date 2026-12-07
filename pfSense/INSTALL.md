@@ -12,7 +12,7 @@ Ready packages are in [`packages/`](../packages/) and in the GitHub release asse
 
 ```sh
 pkg install -y xmlstarlet
-VERSION=0.5.05   # the version to install
+VERSION=0.5.06   # the version to install
 pkg add "https://github.com/gohostkz/pfcontext/releases/download/v${VERSION}/pfcontext-${VERSION}-freebsd16.pkg"
 ```
 
@@ -34,7 +34,7 @@ Two steps on the template VM, as `root`. Do **not** reboot the template between 
 ```sh
 pkg delete -y pfcontext     # skip if not installed
 pkg install -y xmlstarlet
-VERSION=0.5.05   # the version to install
+VERSION=0.5.06   # the version to install
 pkg add "https://github.com/gohostkz/pfcontext/releases/download/v${VERSION}/pfcontext-${VERSION}-freebsd16.pkg"
 ```
 
@@ -81,8 +81,6 @@ Take the image after the power-off.
 ### Logs and backups
 
 - **Logs are emptied (truncated, not deleted) as the last step:** `/var/log/context.log`, every `/var/log/*.log`, `/var/log/nginx/*.log`, `userlog`, `utx.log` and `utx.lastlogin`; rotated copies (`name.N`, `name.NN`, `name.NNN` with an optional `.bz2`, `.gz`, `.xz` or `.zst`) of these logs are deleted, also when the log itself is missing; other names stay. Other logs and rotated copies that are symlinks or have several hard links (and a symlinked `context.log`) are skipped with a warning; a hard-linked `context.log` is refused beforehand. `dmesg.boot` is not touched.
-- **Configuration backups stay by default.** `/cf/conf/backup/` holds older `config.xml` revisions, including the copy that step 2 (`ChangePassTool`) makes with the template's old admin password hash, and old addresses and keys. Use `--clean-backups` to delete them; subdirectories are skipped. pfSense creates new backups as soon as the clone's configuration changes.
-- **What stays in a clone anyway:** entries written after the log emptying (the shutdown lines of `system.log` and `auth.log`, the shutdown record of `utx.log`, daemon output in between); `golden-image.manifest` (needed by `--verify-clone`); `dhcp.cleanup.done`; the package install date; the dates of the pool and boot environment (`zpool history`, `bectl list`) and the timestamps of the installed files. Left untouched in the stopped image and cleared or rewritten on the clone's first boot: `webgui.cert.installed`, `sshkeys.installed`, `/var/run/pfcontext.cert.hold`, the lock files and `/var/log/dmesg.boot`. If the image must have no such log entries, empty the logs again on the stopped image.
 
 ### Exit codes and checking a clone
 

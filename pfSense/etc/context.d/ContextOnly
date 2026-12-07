@@ -860,6 +860,8 @@ if [ -f "$CONTEXT_FILE" ] && [ ! -L "$CONTEXT_FILE" ]; then
         idx="$1"
         suffix="$2"
         val=""
+        # The index goes into eval below: accept digits only.
+        case "$idx" in ''|*[!0-9]*) return 0 ;; esac
         eval "val=\${ETH${idx}_${suffix}:-}"
         if [ -z "${val:-}" ]; then
             eval "val=\${ETHERNET${idx}_${suffix}:-}"
@@ -1893,6 +1895,7 @@ if ! command -v pfctx_log >/dev/null 2>&1 || ! command -v pfctx_file_hash >/dev/
     done
     if ! command -v pfctx_log >/dev/null 2>&1 || ! command -v pfctx_file_hash >/dev/null 2>&1; then
         printf 'pfcontext: ERROR: unable to load modules/lock.sh for pfctx_log/pfctx_file_hash\n' >&2
+        # shellcheck disable=SC2317 # Return when sourced, otherwise exit on a missing lock helper.
         return 1 2>/dev/null || exit 1
     fi
 fi
@@ -2049,6 +2052,7 @@ HYXSL
 # Args: $1 - stored bcrypt hash, $2 - plaintext password.
 # Returns: 0 match, 1 mismatch, 2 empty/missing input, 3 invalid hash format, 4 password > 72 bytes.
 verify_bcrypt_hash() {
+    # shellcheck disable=SC2016 # PHP expands its own variables.
     printf '%s\n%s' "$1" "$2" | php -r '
 $in = stream_get_contents(STDIN);
 if ($in === false) { exit(2); }
@@ -2274,6 +2278,7 @@ if ! command -v pfctx_log >/dev/null 2>&1 || ! command -v pfctx_xml_count >/dev/
     done
     if ! command -v pfctx_log >/dev/null 2>&1 || ! command -v pfctx_xml_count >/dev/null 2>&1; then
         printf 'pfcontext: ERROR: unable to load modules/lock.sh for pfctx_log/pfctx_xml_count\n' >&2
+        # shellcheck disable=SC2317 # Return when sourced, otherwise exit on a missing lock helper.
         return 1 2>/dev/null || exit 1
     fi
 fi
@@ -2287,6 +2292,7 @@ if ! command -v pfctx_net_valid_ipv4 >/dev/null 2>&1; then
     done
     if ! command -v pfctx_net_valid_ipv4 >/dev/null 2>&1; then
         printf 'pfcontext: ERROR: unable to load modules/net-state.sh for pfctx_net_valid_ipv4\n' >&2
+        # shellcheck disable=SC2317 # Return when sourced, otherwise exit on a missing network helper.
         return 1 2>/dev/null || exit 1
     fi
 fi
@@ -2316,6 +2322,7 @@ for ifeth in $(ifconfig -l 2>/dev/null); do
         pfctx_log "INFO" "ContextOnly" "OK" 0 "Found WAN interface $ifeth (MAC=$eth_mac)"
         _gw_mac_lc=$(printf '%s' "$eth_mac" | tr '[:upper:]' '[:lower:]')
         for _gw_idx in $_gw_indices; do
+            # _gw_indices comes from _ctx_eth_indices (digits only), so eval below is safe.
             eval "_gw_ctx_mac=\${ETH${_gw_idx}_MAC:-}"
             _gw_src="ETH${_gw_idx}"
             if [ -z "$_gw_ctx_mac" ]; then
@@ -2700,6 +2707,7 @@ fi
 # shellcheck disable=SC1091
 . /etc/context.d/modules/sync-conf.sh
 _ctx_reload_config_hash=""
+# shellcheck disable=SC2154 # The sourced sync-conf.sh sets _cc_src_hash before reporting SAVED.
 case "${XML_COMMIT_STATE:-}" in
     SAVED) _ctx_network_committed=1; _ctx_reload_config_hash="$_cc_src_hash" ;;
     UNCHANGED) _ctx_network_committed=1; _ctx_reload_config_hash="$_PFCTX_COMMIT_BASELINE_HASH" ;;
@@ -2885,6 +2893,7 @@ if ! command -v pfctx_log >/dev/null 2>&1; then
     done
     if ! command -v pfctx_log >/dev/null 2>&1; then
         printf 'pfcontext: ERROR: unable to load modules/lock.sh for pfctx_log\n' >&2
+        # shellcheck disable=SC2317 # Return when sourced, otherwise exit on a missing lock helper.
         return 1 2>/dev/null || exit 1
     fi
 fi

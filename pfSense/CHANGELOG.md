@@ -2,6 +2,15 @@
 
 Short history of pfcontext. Versions 0.4.02–0.4.26 were experimental development builds without customer installations; upgrade compatibility is guaranteed only starting from the first published stable release. "Not tested" means no run on a real pfSense system.
 
+## [0.5.06] - 2026-12-06
+- Early boot script `iface-remap.sh`: an `optN` role that is a member of a bridge (`bridges/bridged/members`) is no longer removed when its NIC is gone (a dangling bridge member would stay); the whole run changes nothing, like for a VLAN, QinQ, LAGG or PPP entry.
+- `pfctx_net_is_virtual_iface` also treats netgraph `ng`, `ppp`, `pppoe`, `l2tp`, `pptp`, `vxlan`, `epair`, `stf`, `wlan` and `*_wlan` interfaces as virtual, so they are never taken for physical NICs.
+- `eval` in context lookups: the interface index is accepted only if it consists of digits (`get_ctx_var`, `pfctx_dns_collect`); a value passed to `pfctx_dns_collect` was executed before.
+- The legacy `ce28` (FreeBSD 15, CE 2.8) build target is removed from `build-package.sh`; `--target ce28` is refused. The test that compared two targets is removed, the other package tests run on FreeBSD 16.
+- ShellCheck (CODE-9): 33 findings fixed or justified in place, 0 left with `shellcheck --format=json build-package.sh etc/context.d/ContextOnly etc/context.d/modules/* pkg/pkg-* tests/{lib_common,run}.sh usr/local/etc/rc.d/pfcontext.sh usr/local/sbin/pfcontext-golden-image` (ShellCheck 0.11.0). The retention of failed-event diagnostics in `lock.sh` no longer parses `ls`; the result is the same (the 5 newest stay).
+- Tests: the suites run in parallel (`PFCTX_TEST_JOBS`), the cases of three large suites too (`PFCTX_CASE_JOBS`); the full run takes about 6 minutes instead of about 19. The mock cron/devd cases no longer depend on the terminal width or on a `nohup` start. `test_context_concurrency` case 11 (SIGTERM) failed in about 8% of runs on a loaded machine because it checked the lock and the temporary files before the held child command had ended; it now waits for them for a bounded time.
+- 534 automated test cases passed in a full run (3 new, 1 removed). Not tested on pfSense.
+
 ## [0.5.05] - 2026-12-06
 - Removed the context variable `FIRST_BOOT`: it only forced an empty first-boot block and wrote a log line. A value in `context.sh` is now ignored. The marker `/etc/context.d/firstboot` is written as before after the first run without errors, and `pfcontext-golden-image` still uses it. The log line of a repeated run is now "Not first boot (… exists), skipping first boot modules".
 - `pkg-pre-install`: the warning about legacy `/etc/rc.initial` hooks no longer refers to a section of `INSTALL.md` that does not exist.

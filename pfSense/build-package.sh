@@ -3,24 +3,22 @@
 # Script: build-package.sh
 # Purpose: Build genuine FreeBSD/pfSense pkg(8) installation packages, SHA256
 #   checksums, and local pkg(8) repositories (`pkg create` + `pkg repo`)
-#   separately for pfSense CE 2.8.x (FreeBSD 15 amd64) and pfSense CE 2.9.x
-#   (FreeBSD 16 amd64). Refuses to imitate package building if a compatible
-#   `pkg` binary is missing.
+#   for pfSense CE 2.9.x (FreeBSD 16 amd64). Refuses to imitate package
+#   building if a compatible `pkg` binary is missing.
 # Inputs:
 #   CLI flags:
 #     --src-dir <dir>   Source root containing etc/, usr/, pkg/ (default: script dir)
 #     --out-dir <dir>   Output directory (default: <src-dir>/dist)
-#     --target <mode>   all (default: ce28+ce29), ce28, ce29, or custom
+#     --target <mode>   all (default: ce29 with SHA256SUMS), ce29, or custom
 #     --no-repo         Build .pkg and .sha256 only without running `pkg repo`
 #     -h, --help        Print usage and exit 0
 #   Env overrides:
 #     PFCTX_PKG_BIN             Explicit path/name of FreeBSD pkg / pkg-static
 #     PFCTX_SRC_DIR             Source root override
 #     PFCTX_OUT_DIR             Output dir override
-#     PFCTX_PKG_TARGET          Target selector (all|ce28|ce29|custom)
+#     PFCTX_PKG_TARGET          Target selector (all|ce29|custom)
 #     PFCTX_PKG_ABI             Custom ABI (used when --target custom or alone)
 #     PFCTX_PKG_OSVERSION       Custom OSVERSION (used with custom ABI)
-#     PFCTX_CE28_OSVERSION      CE 2.8 / FreeBSD 15 OSVERSION (default: 1500029)
 #     PFCTX_CE29_OSVERSION      CE 2.9 / FreeBSD 16 OSVERSION (default: 1600018)
 #     PFCTX_XMLSTARLET_VERSION  Dependency version (default: 1.6.1)
 #     PFCTX_BUILD_REPO          1 (default) or 0 (skip pkg repo)
@@ -35,15 +33,13 @@
 #   mktemp, install, cp, rm, grep, awk, tr, sha256sum or sha256.
 # Modified system files:
 #   Writes artifacts under $OUT_DIR:
-#     pfsense-2.8-freebsd15/pfcontext-<VERSION>.pkg(.sha256) + repo/
 #     pfsense-2.9-freebsd16/pfcontext-<VERSION>.pkg(.sha256) + repo/
 #     SHA256SUMS (when --target all).
 # Side effects:
 #   Stages files in a temporary 0700 directory cleaned up on EXIT/INT/TERM.
 # FreeBSD / pfSense specifics:
-#   Builds separate ABI packages for pfSense CE 2.8.x (FreeBSD:15:amd64,
-#   OSVERSION 1500029) and pfSense CE 2.9.x (FreeBSD:16:amd64, OSVERSION
-#   1600018); depends on textproc/xmlstarlet; never packages /etc/rc.initial
+#   Builds for pfSense CE 2.9.x (FreeBSD:16:amd64, OSVERSION 1600018).
+#   Depends on textproc/xmlstarlet, never packages /etc/rc.initial
 #   and never owns system directories (/etc, /etc/cron.d, /etc/devd, /usr/local/etc/rc.d, /usr/local/etc/newsyslog.conf.d).
 # =============================================================================
 
@@ -58,8 +54,9 @@ CUSTOM_ABI_SET=0
 if [ -n "${PFCTX_PKG_ABI:-}" ]; then
     CUSTOM_ABI_SET=1
 fi
-PKG_ABI="${PFCTX_PKG_ABI:-FreeBSD:15:amd64}"
-PKG_OSVERSION="${PFCTX_PKG_OSVERSION:-1500029}"
+CE29_OSVERSION="${PFCTX_CE29_OSVERSION:-1600018}"
+PKG_ABI="${PFCTX_PKG_ABI:-FreeBSD:16:amd64}"
+PKG_OSVERSION="${PFCTX_PKG_OSVERSION:-$CE29_OSVERSION}"
 XMLSTARLET_VERSION="${PFCTX_XMLSTARLET_VERSION:-1.6.1}"
 REPO_KEEP_OLD="${PFCTX_REPO_KEEP_OLD:-0}"
 STAGE_WORK=""
@@ -68,10 +65,10 @@ STAGE_WORK=""
 # Args: none. Returns: 0.
 _bp_usage() {
     cat <<'EOF'
-Usage: build-package.sh [--src-dir DIR] [--out-dir DIR] [--target all|ce28|ce29|custom] [--no-repo] [-h|--help]
+Usage: build-package.sh [--src-dir DIR] [--out-dir DIR] [--target all|ce29|custom] [--no-repo] [-h|--help]
 
-Builds separate FreeBSD pkg(8) packages and local repos for pfSense CE 2.8.x (FreeBSD:15:amd64)
-and pfSense CE 2.9.x (FreeBSD:16:amd64) under dist/.
+Builds FreeBSD pkg(8) packages and local repos for pfSense CE 2.9.x
+(FreeBSD:16:amd64) under dist/. The default also writes SHA256SUMS.
 EOF
 }
 
@@ -84,6 +81,7 @@ _bp_die() {
 
 # Clean up temporary 0700 staging directory on exit or signal.
 # Args: none. Returns: 0.
+# shellcheck disable=SC2329 # Called by the EXIT/INT/TERM traps.
 _bp_cleanup() {
     if [ -n "${STAGE_WORK:-}" ] && [ -d "$STAGE_WORK" ]; then
         rm -rf "$STAGE_WORK" 2>/dev/null || true
@@ -133,7 +131,7 @@ if [ -z "$TARGET" ]; then
 fi
 
 case "$TARGET" in
-    all|ce28|ce29|custom) ;;
+    all|ce29|custom) ;;
     *)
         printf 'build-package.sh: invalid target: %s\n' "$TARGET" >&2
         _bp_usage >&2
@@ -220,10 +218,11 @@ _bp_stage_tree() {
 
     [ ! -e "$_bst_src/etc/rc.initial" ] || _bp_die "Refusing to package deprecated etc/rc.initial"
 
-    : > "$_bst_plist"
-    printf '@owner root\n@group wheel\n' >> "$_bst_plist"
-    printf '@dir(root,wheel,0755) /etc/context.d\n' >> "$_bst_plist"
-    printf '@dir(root,wheel,0755) /etc/context.d/modules\n' >> "$_bst_plist"
+    {
+        printf '@owner root\n@group wheel\n'
+        printf '@dir(root,wheel,0755) /etc/context.d\n'
+        printf '@dir(root,wheel,0755) /etc/context.d/modules\n'
+    } > "$_bst_plist"
 
     # Mode 0755 executables
     for _bst_rel in \
@@ -399,6 +398,7 @@ _bp_build_target() {
         if command -v bsdtar >/dev/null 2>&1; then
             _bbt_ps_yaml=$(bsdtar -xOf "${_bbt_stage_repo}/packagesite.pkg" packagesite.yaml 2>/dev/null || true)
             _bbt_ps_sz=$(wc -c < "$_bbt_stage_pkg" | tr -d '[:space:]')
+            # shellcheck disable=SC2015 # Abort if any catalogue field fails verification.
             printf '%s\n' "$_bbt_ps_yaml" | grep -q "\"name\":\"pfcontext\"" \
                 && printf '%s\n' "$_bbt_ps_yaml" | grep -q "\"version\":\"${VERSION}\"" \
                 && printf '%s\n' "$_bbt_ps_yaml" | grep -q "\"abi\":\"${_bbt_abi}\"" \
@@ -461,29 +461,17 @@ _bp_stage_tree "$SRC_DIR" "$STAGE_ROOT" "$PLIST_FILE"
 mkdir -p "$OUT_DIR"
 OUT_DIR=$(CDPATH='' cd -- "$OUT_DIR" && pwd)
 
-CE28_OSVERSION="${PFCTX_CE28_OSVERSION:-1500029}"
-CE29_OSVERSION="${PFCTX_CE29_OSVERSION:-1600018}"
-
 case "$TARGET" in
-    all)
-        _sums_stage="${STAGE_WORK}/SHA256SUMS"
-        : > "$_sums_stage"
-        _bp_build_target "${OUT_DIR}/pfsense-2.8-freebsd15" "FreeBSD:15:amd64" "$CE28_OSVERSION" "pfSense CE 2.8.x / FreeBSD 15" "pfsense-2.8-freebsd15/"
-        printf '%s  %s\n' "$_bp_last_sha256" "$_bp_last_pkg_rel" >> "$_sums_stage"
-
+    all|ce29)
         _bp_build_target "${OUT_DIR}/pfsense-2.9-freebsd16" "FreeBSD:16:amd64" "$CE29_OSVERSION" "pfSense CE 2.9.x / FreeBSD 16" "pfsense-2.9-freebsd16/"
-        printf '%s  %s\n' "$_bp_last_sha256" "$_bp_last_pkg_rel" >> "$_sums_stage"
-
-        cp "$_sums_stage" "${OUT_DIR}/.SHA256SUMS.tmp.$$" && mv -f "${OUT_DIR}/.SHA256SUMS.tmp.$$" "${OUT_DIR}/SHA256SUMS"
-        # Clean any stale flat root artifacts only after both target builds succeed.
-        rm -f "$OUT_DIR"/pfcontext-*.pkg "$OUT_DIR"/pfcontext-*.pkg.sha256 2>/dev/null || true
-        rm -rf "$OUT_DIR/repo" 2>/dev/null || true
-        ;;
-    ce28)
-        _bp_build_target "${OUT_DIR}/pfsense-2.8-freebsd15" "FreeBSD:15:amd64" "$CE28_OSVERSION" "pfSense CE 2.8.x / FreeBSD 15" "pfsense-2.8-freebsd15/"
-        ;;
-    ce29)
-        _bp_build_target "${OUT_DIR}/pfsense-2.9-freebsd16" "FreeBSD:16:amd64" "$CE29_OSVERSION" "pfSense CE 2.9.x / FreeBSD 16" "pfsense-2.9-freebsd16/"
+        if [ "$TARGET" = "all" ]; then
+            _sums_stage="${STAGE_WORK}/SHA256SUMS"
+            printf '%s  %s\n' "$_bp_last_sha256" "$_bp_last_pkg_rel" > "$_sums_stage"
+            cp "$_sums_stage" "${OUT_DIR}/.SHA256SUMS.tmp.$$" && mv -f "${OUT_DIR}/.SHA256SUMS.tmp.$$" "${OUT_DIR}/SHA256SUMS"
+            # Clean stale flat root artifacts only after the CE 2.9 build succeeds.
+            rm -f "$OUT_DIR"/pfcontext-*.pkg "$OUT_DIR"/pfcontext-*.pkg.sha256 2>/dev/null || true
+            rm -rf "$OUT_DIR/repo" 2>/dev/null || true
+        fi
         ;;
     custom)
         _bp_build_target "${OUT_DIR}" "$PKG_ABI" "$PKG_OSVERSION" "pfSense (${PKG_ABI})" ""
