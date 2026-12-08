@@ -14,7 +14,7 @@
 #        pfcontext-golden-image --verify-clone (read-only, run on a deployed VM)
 # Inputs (optional overrides for tests): PFCTX_MODULES_DIR, PFCTX_STATE_DIR,
 #   PFCTX_XML_FILE, PFCTX_RUN_LOCK, PFCTX_RESIZE_LOCK, PFCTX_CONFIG_LOCK,
-#   PFCTX_EVENT_DIR, PFCTX_FIRSTBOOT_FLAG, PFCTX_PKG_BUSY_FILE, PFCTX_CERT_HOLD,
+#   PFCTX_EVENT_DIR, PFCTX_FIRSTBOOT_FLAG, PFCTX_LOGLEVEL_FILE, PFCTX_PKG_BUSY_FILE, PFCTX_CERT_HOLD,
 #   PFCTX_CERT_STATE, PFCTX_SSHKEY_STATE, PFCTX_SSH_DIR, PFCTX_APPLY_PENDING_FILE,
 #   PFCTX_DNS_PENDING_FILE, PFCTX_CHANGEPASS, PFCTX_ROOT_HOME, PFCTX_LOG, PFCTX_LOG_DIR,
 #   PFCTX_GI_ALLOW_NONROOT=1, PFCTX_GI_ASSUME_TTY=1.
@@ -59,6 +59,7 @@ PFCTX_RESIZE_LOCK="${PFCTX_RESIZE_LOCK:-/var/run/pfcontext.resize.lock}"
 PFCTX_EVENT_DIR="${PFCTX_EVENT_DIR:-/var/run/pfcontext.events}"
 PFCTX_PKG_BUSY_FILE="${PFCTX_PKG_BUSY_FILE:-/var/run/pfcontext.pkg.busy}"
 _gi_firstboot="${PFCTX_FIRSTBOOT_FLAG:-${_gi_state_dir}/firstboot}"
+_gi_loglevel="${PFCTX_LOGLEVEL_FILE:-${_gi_state_dir}/loglevel}"
 _gi_apply_pending="${PFCTX_APPLY_PENDING_FILE:-/var/run/pfcontext.apply.pending}"
 _gi_dns_pending="${PFCTX_DNS_PENDING_FILE:-/var/run/pfcontext.dns.pending}"
 export PFCTX_RUN_LOCK PFCTX_RESIZE_LOCK PFCTX_EVENT_DIR PFCTX_PKG_BUSY_FILE
@@ -499,10 +500,25 @@ gi_edit_config() {
 }
 
 # Remove pfcontext one-time state, root history and the pkg cache.
-# Args: none. Returns: 0.
+# Fails (returns 1) if the loglevel path remains (non-regular target or removal failure).
+# Args: none. Returns: 0 on success, 1 if loglevel remains.
 gi_clean_state() {
     gi_rm_file "${_gi_root_home}/.ssh/authorized_keys"
     gi_rm_file "$_gi_firstboot"
+    if [ -L "$_gi_loglevel" ]; then
+        gi_res FAIL "$_gi_loglevel is a symlink and was not removed"
+        return 1
+    elif [ -f "$_gi_loglevel" ]; then
+        if rm -f "$_gi_loglevel" 2>/dev/null && [ ! -e "$_gi_loglevel" ] && [ ! -L "$_gi_loglevel" ]; then
+            printf '[ OK ] removed %s\n' "$_gi_loglevel"
+        else
+            gi_res FAIL "cannot remove $_gi_loglevel"
+            return 1
+        fi
+    elif [ -e "$_gi_loglevel" ]; then
+        gi_res FAIL "$_gi_loglevel is not a regular file and was not removed"
+        return 1
+    fi
     gi_rm_file "${_gi_state_dir}/net.pid"
     gi_rm_file "$_gi_apply_pending"
     gi_rm_file "$_gi_dns_pending"
@@ -757,7 +773,7 @@ gi_run_all() {
         gi_reset_admin_password || gi_die "admin password replacement failed; config.xml was not changed"
     fi
     gi_edit_config || gi_die "config.xml update failed"
-    gi_clean_state
+    gi_clean_state || gi_die "cannot remove $_gi_loglevel; the VM was NOT powered off"
     gi_write_manifest || gi_die "cannot write $_gi_manifest"
     gi_res OK "manifest written: $_gi_manifest"
     gi_log "INFO" "golden-image" "OK" 0 "Golden image prepared (admin_password_reset=$([ "$K_PASS" -eq 1 ] && echo no || echo yes), poweroff=$([ "$K_NOPOWER" -eq 1 ] && echo no || echo yes))"

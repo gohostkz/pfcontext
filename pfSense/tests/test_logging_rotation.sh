@@ -262,6 +262,7 @@ EOF
     export PFCTX_LOG="$LOG" PFCTX_MODULES_DIR="$MODDIR" PFCTX_RUN_LOCK="$d/var/run/pfcontext.lock" \
         PFCTX_EVENT_DIR="$d/var/run/pfcontext.events" PFCTX_RESIZE_LOCK="$d/var/run/pfcontext.resize.lock" \
         PFCTX_PKG_BUSY_FILE="$d/var/run/pfcontext.pkg.busy" PFCTX_FIRSTBOOT_FLAG="$d/etc_ctx/firstboot" \
+        PFCTX_LOGLEVEL_FILE="$d/etc_ctx/loglevel" \
         PFCTX_CONFIG_LOCK="$d/var/run/config.lock" PFCTX_CONFIG_CACHE="$d/var/run/config.cache" \
         PFCTX_PF_PID_FILE="$d/var/run/pfctlcontext.pid" PFCTX_RESOLV_CONF="$d/resolv.conf" \
         PFCTX_VAR_ETC_DIR="$d/etc_var" PFCTX_DNS_PENDING_FILE="$d/var/run/pfcontext.dns.pending" \

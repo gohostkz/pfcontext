@@ -14,7 +14,7 @@
 #   context disk (also an empty drive: no /dev/iso9660/CONTEXT) the repair by MAC (1.) still runs.
 # Inputs: /etc/rc.custom_boot_early (no arguments); env overrides PFCTX_CONFIG_XML,
 #   PFCTX_BACKUP_DIR, PFCTX_CONTEXT_DEV, PFCTX_CONTEXT_LABEL, PFCTX_CONFIG_LOCK, PFCTX_CONFIG_CACHE,
-#   PFCTX_LOG.
+#   PFCTX_LOG, PFCTX_LOG_DEBUG, PFCTX_LOGLEVEL_FILE.
 # Outputs / Exit codes: always 0 - a failure or an ambiguous case leaves config.xml
 #   unchanged (logged) and must never interrupt the boot.
 # Dependencies: lock.sh (also pfctx_ctx_policy: context.sh via tar, PF_CONTEXT from a run of it in
@@ -59,10 +59,14 @@ _ir_skip() {
 }
 
 [ -f "$xml_file" ] || exit 0
-# PF_CONTEXT: read context.sh once; the same text serves the check of removed NICs below. Only a
-# missing context disk (no device, or an empty drive) keeps the repair by MAC as before; NO (a deliberate setting: INFO), an
-# invalid value or a disk that cannot be read (WARN) leave config.xml as it is.
-if ! pfctx_ctx_policy iso "$_ir_ctx_dev"; then
+# PF_CONTEXT & PF_CONTEXT_LOG_LEVEL: read context.sh once; the same text serves the check of
+# removed NICs below. Apply the log level class to this process only (never writes /etc/context.d/loglevel).
+# Only a missing context disk (no device, or an empty drive) keeps the repair by MAC as before;
+# NO (a deliberate setting: INFO), an invalid value or a disk that cannot be read (WARN) leave config.xml as it is.
+if pfctx_ctx_policy iso "$_ir_ctx_dev"; then
+    pfctx_loglevel_apply_inproc "$PFCTX_CTX_POLICY" "$PFCTX_CTX_LOG_LEVEL"
+else
+    pfctx_loglevel_apply_inproc "$PFCTX_CTX_POLICY" "$PFCTX_CTX_LOG_LEVEL"
     case "$PFCTX_CTX_POLICY" in
         absent) ;;
         disabled) _ir_skip "PF_CONTEXT=NO" INFO ;;

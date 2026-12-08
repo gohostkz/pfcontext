@@ -147,7 +147,7 @@ sandbox() {
     printf 'default\t10.0.0.1\tvtnet0\n' > "$d/net/routes"
     echo "Enabled" > "$d/pfctl.state"
     netmock_add_iface "$d/net" vtnet0 "02:00:00:00:00:11" UP "" "10.0.0.10" "255.255.255.0"
-    export TMPDIR="$d/tmp" PFCTX_LOG="$LOG" PFCTX_CONFIG_LOCK="$d/config.lock" PFCTX_CONFIG_CACHE="$d/config.cache" \
+    export TMPDIR="$d/tmp" PFCTX_LOG="$LOG" PFCTX_LOGLEVEL_FILE="$d/loglevel" PFCTX_CONFIG_LOCK="$d/config.lock" PFCTX_CONFIG_CACHE="$d/config.cache" \
         PFCTX_RUN_LOCK="$d/pfcontext.lock" PFCTX_EVENT_DIR="$d/events" PFCTX_LOCK_TIMEOUT=5 \
         PFCTX_MODULES_DIR="$d/modules" PFCTX_CONTEXT_BIN="$d/ContextOnly" PFCTX_RESIZE_BIN="$d/ResizeZfs" \
         PFCTX_FIRSTBOOT_FLAG="$d/firstboot" PFCTX_RESIZE_LOCK="$d/resize.lock" PFCTX_PKG_BUSY_FILE="$d/pkg.busy" \

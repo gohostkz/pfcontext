@@ -23,7 +23,8 @@
 #   PFCTX_RESIZE_LOCK,
 #   PFCTX_RESOLV_CONF, PFCTX_VAR_ETC_DIR, PFCTX_MAX_DNS_SERVERS,
 #   PFCTX_PFSENSE_INC_DIR, PFCTX_DNS_RELOAD_CMD, PFCTX_DNS_PHP_BIN,
-#   PFCTX_DNS_PENDING_FILE, PFCTX_REQUIRE_DNS_RELOAD, PFCTX_SSHD_PID, PFCTX_LOG, PFCTX_LOG_DEBUG.
+#   PFCTX_DNS_PENDING_FILE, PFCTX_REQUIRE_DNS_RELOAD, PFCTX_SSHD_PID, PFCTX_LOG, PFCTX_LOG_DEBUG,
+#   PFCTX_LOGLEVEL_FILE.
 # Outputs / Exit codes:
 #   0  - contextualization finished cleanly, or PF_CONTEXT=NO (nothing applied)
 #   1  - snapshot/validation/lock/CD-ROM/missing context.sh/invalid PF_CONTEXT/XML/sync/reload/recovery error
@@ -37,8 +38,9 @@
 # Modified system files:
 #   /cf/conf/config.xml (via sync-conf.sh/addsshkey.sh under /tmp/config.lock),
 #   /cf/conf/backup/config.xml.*, /etc/resolv.conf, /var/run/pfcontext.dns.pending,
-#   /etc/context.d/net.pid, /etc/context.d/firstboot, /var/run/pfctlcontext.pid,
-#   /var/log/context.log, /var/run/pfcontext.lock, /var/run/pfcontext.events/.
+#   /etc/context.d/net.pid, /etc/context.d/firstboot, /etc/context.d/loglevel,
+#   /var/run/pfctlcontext.pid, /var/log/context.log, /var/run/pfcontext.lock,
+#   /var/run/pfcontext.events/.
 # Side effects:
 #   Acquires /var/run/pfcontext.lock (fd 9) for the full run; mounts/unmounts
 #   /mnt/context; modifies live interfaces, default route, hostname, DNS,
@@ -106,6 +108,125 @@ if ! _ctx_load_module "net-state.sh" "pfctx_net_snapshot_init"; then
     pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "ERROR: unable to load modules/net-state.sh; aborting before any changes"
     exit 1
 fi
+
+# Clear deferred-logging state at startup (never inherited or exported). Defer the three
+# startup INFO records until log-level acceptance only when no valid saved level file exists.
+unset _ctx_defer_on _ctx_defer_lock _ctx_defer_start _ctx_defer_src _ctx_in_signal _ctx_traps_set
+_ctx_defer_on=0
+_ctx_defer_lock=""
+_ctx_defer_start=""
+_ctx_defer_src=""
+_ctx_in_signal=0
+_ctx_traps_set=0
+if ! _pfctx_loglevel_read; then
+    _ctx_defer_on=1
+fi
+
+# Hold one of the three startup INFO records while deferral is active, or emit immediately.
+# Args: $1 - slot variable name (_ctx_defer_lock|_ctx_defer_start|_ctx_defer_src), $2 - message.
+# Returns: 0. Side effects: assigns slot variable or calls pfctx_log.
+_ctx_defer_or_log() {
+    if [ "${_ctx_defer_on:-0}" -eq 1 ]; then
+        eval "$1=\$2"
+    else
+        pfctx_log "INFO" "ContextOnly" "OK" 0 "$2"
+    fi
+}
+
+# Flush any reached deferred startup INFO records in order without losing or duplicating lines
+# if INT/TERM arrives mid-flush (records the signal and invokes _ctx_on_signal after flushing).
+# Before log-level acceptance (_pfctx_log_level unset), emits at the default threshold even if
+# another process wrote OFF to the loglevel file after startup. Args: none. Returns: 0.
+_ctx_flush_deferred() {
+    if [ -z "${_ctx_defer_lock:-}" ] && [ -z "${_ctx_defer_start:-}" ] && [ -z "${_ctx_defer_src:-}" ]; then
+        _ctx_defer_on=0
+        return 0
+    fi
+    _cfd_sig=""
+    _cfd_trapped=0
+    if [ "${_ctx_in_signal:-0}" -eq 0 ] && [ "${_ctx_traps_set:-0}" -eq 1 ]; then
+        _cfd_trapped=1
+        trap '_cfd_sig=INT' INT
+        trap '_cfd_sig=TERM' TERM
+    fi
+    _cfd_forced_def=0
+    if [ -z "${_pfctx_log_level:-}" ]; then
+        _pfctx_log_level="DEFAULT"
+        _cfd_forced_def=1
+    fi
+    if [ -n "${_ctx_defer_lock:-}" ]; then
+        _cfd_msg="$_ctx_defer_lock"
+        _ctx_defer_lock=""
+        pfctx_log "INFO" "ContextOnly" "OK" 0 "$_cfd_msg"
+    fi
+    if [ -n "${_ctx_defer_start:-}" ]; then
+        _cfd_msg="$_ctx_defer_start"
+        _ctx_defer_start=""
+        pfctx_log "INFO" "ContextOnly" "OK" 0 "$_cfd_msg"
+    fi
+    if [ -n "${_ctx_defer_src:-}" ]; then
+        _cfd_msg="$_ctx_defer_src"
+        _ctx_defer_src=""
+        pfctx_log "INFO" "ContextOnly" "OK" 0 "$_cfd_msg"
+    fi
+    if [ "$_cfd_forced_def" -eq 1 ]; then
+        unset _pfctx_log_level
+    fi
+    _ctx_defer_on=0
+    unset _cfd_msg _cfd_forced_def
+    if [ "$_cfd_trapped" -eq 1 ]; then
+        trap '_ctx_on_signal INT' INT
+        trap '_ctx_on_signal TERM' TERM
+        if [ -n "$_cfd_sig" ]; then
+            _cfd_pending="$_cfd_sig"
+            unset _cfd_sig _cfd_trapped
+            _ctx_on_signal "$_cfd_pending"
+        fi
+    fi
+    unset _cfd_sig _cfd_trapped
+    return 0
+}
+
+# Accept and persist/remove the log level after the post-source PF_CONTEXT re-check (under run lock).
+# Emits one unfiltered WARN if saving/removing the file fails, without failing the run.
+# Args: none (reads PFCTX_CTX_POLICY and PFCTX_CTX_LOG_LEVEL). Returns: 0.
+_ctx_accept_log_level() {
+    pfctx_loglevel_apply_inproc "$PFCTX_CTX_POLICY" "$PFCTX_CTX_LOG_LEVEL"
+    _ctx_flush_deferred
+    _call_llf="${PFCTX_LOGLEVEL_FILE:-/etc/context.d/loglevel}"
+    case "$PFCTX_CTX_POLICY" in
+        enabled)
+            case "$PFCTX_CTX_LOG_LEVEL" in
+                off|error|warn|info|debug)
+                    # shellcheck disable=SC2154 # Set by pfctx_loglevel_apply_inproc in lock.sh.
+                    if ! pfctx_loglevel_save "$_pfctx_log_level"; then
+                        _pfctx_log_emit "WARN" "ContextOnly" "ERROR" 1 "Failed saving log level $_pfctx_log_level to $_call_llf; continuing with in-process level while other processes may use the previous level"
+                    fi
+                    ;;
+                unset)
+                    if ! pfctx_loglevel_remove; then
+                        _pfctx_log_emit "WARN" "ContextOnly" "ERROR" 1 "Failed removing log level file $_call_llf; continuing with default level while other processes may use the previous level"
+                    fi
+                    ;;
+                *)
+                    if ! pfctx_loglevel_remove; then
+                        _pfctx_log_emit "WARN" "ContextOnly" "ERROR" 1 "Failed removing log level file $_call_llf; continuing with INFO while other processes may use the previous level"
+                    fi
+                    pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "Invalid PF_CONTEXT_LOG_LEVEL in context (allowed: OFF, ERROR, WARN, INFO, DEBUG); using INFO"
+                    ;;
+            esac
+            ;;
+        disabled)
+            if ! pfctx_loglevel_remove; then
+                _pfctx_log_emit "WARN" "ContextOnly" "ERROR" 1 "Failed removing log level file $_call_llf; continuing with default level while other processes may use the previous level"
+            fi
+            ;;
+        *)
+            ;;
+    esac
+    unset _call_llf
+    return 0
+}
 
 PFCTX_RUN_LOCK="${PFCTX_RUN_LOCK:-/var/run/pfcontext.lock}"
 PFCTX_EVENT_DIR="${PFCTX_EVENT_DIR:-/var/run/pfcontext.events}"
@@ -182,9 +303,28 @@ _ctx_early_umount() {
     return 0
 }
 
+# Unset each named variable only if it is set and writable (probes in a subshell with zero
+# external commands so a readonly variable from context.sh never aborts the shell).
+# Args: $@ - variable names. Returns: 0.
+_ctx_safe_unset() {
+    for _csu_v in "$@"; do
+        eval "[ \"\${${_csu_v}+set}\" = set ]" || continue
+        if ( unset "$_csu_v" ) 2>/dev/null; then
+            unset "$_csu_v"
+        fi
+    done
+    unset _csu_v
+    return 0
+}
+
 # Clean up temporary snapshot/staging/lock resources on normal exit or fatal error.
 # Args: none. Side effects: removes XML_BASELINE_FILE, network snapshot dir, and module temps; releases fd 9.
 _ctx_on_exit() {
+    set +a
+    _ctx_safe_unset _pfctx_pw _pfctx_pw_root _ctx_target_pw PASSWORD PASSWORD_ROOT PF_CONTEXT_LOG_LEVEL
+    if command -v _ctx_flush_deferred >/dev/null 2>&1; then
+        _ctx_flush_deferred
+    fi
     if command -v _sync_cleanup_own_tmp >/dev/null 2>&1; then
         _sync_cleanup_own_tmp
     fi
@@ -228,8 +368,13 @@ _ctx_cancel_unsaved_apply() {
 # Args: $1 - signal name. Side effects: compensates uncommitted runtime changes, removes temps/snapshot, releases run lock, exits 130.
 _ctx_on_signal() {
     trap '' INT TERM
+    set +a
+    _ctx_safe_unset _pfctx_pw _pfctx_pw_root _ctx_target_pw PASSWORD PASSWORD_ROOT PF_CONTEXT_LOG_LEVEL
+    _ctx_in_signal=1
+    if command -v _ctx_flush_deferred >/dev/null 2>&1; then
+        _ctx_flush_deferred
+    fi
     pfctx_log "WARN" "ContextOnly" "SKIPPED" 130 "Interrupted by signal ${1:-TERM}; releasing run lock and cleaning snapshot"
-    unset _pfctx_pw _pfctx_pw_root _ctx_target_pw PASSWORD PASSWORD_ROOT 2>/dev/null || true
     # Compensate already-applied runtime network changes ONLY when config.xml was NOT committed (D-08).
     _ctx_signal_recovery_failed=0
     if [ "${_ctx_network_committed:-0}" -eq 1 ]; then
@@ -329,6 +474,9 @@ _ctx_ack_claimed_events() {
 # Side effects: increments PFCTX_RERUN_COUNT, clears context variables, resets traps, replaces process image.
 _ctx_exec_rerun() {
     _cer_type="$1"
+    if command -v _ctx_flush_deferred >/dev/null 2>&1; then
+        _ctx_flush_deferred
+    fi
     if [ "${_ctx_keep_snapshot:-0}" -eq 0 ] && command -v pfctx_net_snapshot_cleanup >/dev/null 2>&1; then
         pfctx_net_snapshot_cleanup
     fi
@@ -345,6 +493,9 @@ _ctx_exec_rerun() {
                    _ctx_pre_pw_xml_err _ctx_pre_pw_ctx_err _ctx_gw_pre_block _ctx_gw_changed_in_block _ctx_gw_pre_reload; do
         unset "$_cer_v" 2>/dev/null || true
     done
+    if [ "${PF_CONTEXT_LOG_LEVEL+set}" = set ] && ( unset PF_CONTEXT_LOG_LEVEL ) 2>/dev/null; then
+        unset PF_CONTEXT_LOG_LEVEL
+    fi
     for _cer_v in $(set | sed -n -e 's/^\(ETH[0-9][0-9]*_[A-Za-z0-9_]*\)=.*/\1/p' -e 's/^\(ETHERNET[0-9][0-9]*_[A-Za-z0-9_]*\)=.*/\1/p'); do
         unset "$_cer_v" 2>/dev/null || true
     done
@@ -537,7 +688,7 @@ if [ "${_ctx_early:-0}" -eq 1 ]; then
         pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "Early context skipped: run lock $PFCTX_RUN_LOCK not available (rc=$_ctx_lrc)"
         exit 0
     fi
-    pfctx_log "INFO" "ContextOnly" "OK" 0 "Acquired run lock $PFCTX_RUN_LOCK (event=${PFCTX_EVENT_TYPE})"
+    _ctx_defer_or_log _ctx_defer_lock "Acquired run lock $PFCTX_RUN_LOCK (event=${PFCTX_EVENT_TYPE})"
 elif [ "${PFCTX_LOCK_INHERITED:-}" = "$$" ] && [ -n "${_pfctx_rl_dir:-}" ]; then
     pfctx_log "INFO" "ContextOnly" "OK" 0 "Re-running ContextOnly for deferred event (rerun=${PFCTX_RERUN_COUNT}/${PFCTX_MAX_RERUNS}, event=${PFCTX_EVENT_TYPE})"
 else
@@ -604,7 +755,7 @@ else
                     fi
                 fi
             fi
-            pfctx_log "INFO" "ContextOnly" "OK" 0 "Acquired run lock $PFCTX_RUN_LOCK after conflict re-check (event=${PFCTX_EVENT_TYPE})"
+            _ctx_defer_or_log _ctx_defer_lock "Acquired run lock $PFCTX_RUN_LOCK after conflict re-check (event=${PFCTX_EVENT_TYPE})"
         elif [ "$_ctx_lrc2" -eq 2 ]; then
             pfctx_log "INFO" "ContextOnly" "DEFERRED" 75 "Run lock $PFCTX_RUN_LOCK busy; deferring to active instance (exit_code=75)"
             exit 75
@@ -638,7 +789,7 @@ else
                 pfctx_log "INFO" "ContextOnly" "OK" 0 "Startup claimed queued/orphaned event(s) (type=${PFCTX_EVENT_TYPE}) for single-pass processing"
             fi
         fi
-        pfctx_log "INFO" "ContextOnly" "OK" 0 "Acquired run lock $PFCTX_RUN_LOCK (event=${PFCTX_EVENT_TYPE})"
+        _ctx_defer_or_log _ctx_defer_lock "Acquired run lock $PFCTX_RUN_LOCK (event=${PFCTX_EVENT_TYPE})"
     fi
 fi
 
@@ -655,6 +806,7 @@ if [ "${_ctx_early:-0}" -eq 0 ] && pfctx_apply_pending_delayed "$PFCTX_APPLY_PEN
         if [ -z "${PFCTX_CLAIMED_EVENTS:-}" ] && [ "${PFCTX_NO_ENQUEUE_ON_BUSY:-0}" != "1" ]; then
             pfctx_enqueue_event "$PFCTX_EVENT_DIR" "$PFCTX_EVENT_TYPE" "$$" >/dev/null 2>&1 || true
         fi
+        _ctx_flush_deferred
         pfctx_log "INFO" "ContextOnly" "DEFERRED" 75 "An earlier configuration apply is under backoff; preserving queued work"
         pfctx_flock_release 9 _pfctx_rl
         exit 75
@@ -674,6 +826,7 @@ export _PFCTX_PARENT_EXIT_TRAP _PFCTX_PARENT_INT_TRAP _PFCTX_PARENT_TERM_TRAP
 trap '_ctx_on_exit' EXIT
 trap '_ctx_on_signal INT' INT
 trap '_ctx_on_signal TERM' TERM
+_ctx_traps_set=1
 
 # A surviving apply intent can indicate a SIGKILL after XML rename and before
 # cache invalidation. Clear that cache under config.lock before any pfSense PHP
@@ -770,7 +923,7 @@ RC_RELOAD_DNS="NO" # set to YES only when //system/dnsserver actually changes
 : "${CONTEXT_ERROR:=NO}" # set to YES on critical errors during contextualization
 
 
-pfctx_log "INFO" "ContextOnly" "OK" 0 "=== START ContextOnly ==="
+_ctx_defer_or_log _ctx_defer_start "=== START ContextOnly ==="
 # D-12: Validate mountpoint is not a symlink and track mount ownership.
 if [ -L "$CONTEXT_MOUNT" ]; then
     rm -f "$backup_xml_file" "${XML_BASELINE_FILE:-}" 2>/dev/null || true
@@ -812,9 +965,13 @@ fi
 # sourced here. After sourcing the value the shell holds is checked again. The decision is taken before the control variables are saved, so the restore
 # after sourcing keeps it (PFCTX_CTX_POLICY is protected), and acted on after the unmount below.
 PFCTX_CTX_POLICY="unreadable"
+PFCTX_CTX_LOG_LEVEL=""
 if [ -f "$CONTEXT_FILE" ] && [ ! -L "$CONTEXT_FILE" ]; then
     pfctx_ctx_policy file "$CONTEXT_FILE" || true
     unset PFCTX_CTX_TEXT
+fi
+if [ -f "$CONTEXT_FILE" ] && [ ! -L "$CONTEXT_FILE" ] && [ "$PFCTX_CTX_POLICY" = "enabled" ]; then
+    _ctx_defer_or_log _ctx_defer_src "Found $CONTEXT_FILE — sourcing"
 fi
 
 # Mount the CD-ROM if it is not mounted yet
@@ -832,7 +989,7 @@ fi
 readonly _pfctx_ctl_vars="
   PATH TMPDIR CONTEXT_MOUNT CONTEXT_DEV CONTEXT_FILE xml_file backup_xml_file XML_BASELINE_FILE
   XML_BASELINE_HASH XML_BASELINE_TRACKED PASSWORD_SYNC_FAILED XML_SYNC_FAILED CONTEXT_ERROR XML_COMMIT_STATE
-  LOG PFCTX_LOG PFCTX_LOG_DEBUG PID PFCTX_CONFIG_LOCK PFCTX_LOCK_TIMEOUT PFCTX_CONFIG_CACHE PFCTX_FORCE_CHOWN
+  LOG PFCTX_LOG PFCTX_LOG_DEBUG PFCTX_LOGLEVEL_FILE PID PFCTX_CONFIG_LOCK PFCTX_LOCK_TIMEOUT PFCTX_CONFIG_CACHE PFCTX_FORCE_CHOWN
   AUTHORIZED_KEYS_FILE PFCTX_PF_PID_FILE PFCTX_SSHD_PID PFCTX_FIRSTBOOT_FLAG FIRSTBOOT_FLAG PFCTX_BOOT_ID
   PFCTX_PKG_BUSY_FILE PFCTX_BOOTING_FILE PFCTX_RESIZE_LOCK PFCTX_RESOLV_CONF PFCTX_VAR_ETC_DIR
   PFCTX_MAX_DNS_SERVERS PFCTX_PFSENSE_INC_DIR PFCTX_DNS_RELOAD_CMD PFCTX_DNS_PHP_BIN PFCTX_DNS_PENDING_FILE
@@ -842,7 +999,8 @@ readonly _pfctx_ctl_vars="
   PFCTX_NO_ENQUEUE_ON_BUSY PFCTX_ERROR_CLASS PFCTX_ERROR_REASON PFCTX_VERSION PFCTX_LOCK_INHERITED
   PFCTX_MODULES_DIR PFCTX_CLAIMED_EVENTS PFCTX_CLAIM_GEN PFCTX_NET_SNAPSHOT_DIR PFCTX_NET_JOURNAL
   PFCTX_RECOVERY_STATE PFCTX_FS PFCTX_RS _ctx_network_committed _ctx_primary_sync _ctx_keep_snapshot _ctx_direct_apply_retry
-  PFCTX_CTX_POLICY _pfctx_rl_dir _pfctx_rl_pid _ctx_did_mount _ctx_early _ctx_pid_fp_start _ctx_if_fp_start
+  PFCTX_CTX_POLICY PFCTX_CTX_LOG_LEVEL _pfctx_log_level _ctx_defer_on _ctx_defer_lock _ctx_defer_start _ctx_defer_src _ctx_in_signal _ctx_traps_set
+  _pfctx_rl_dir _pfctx_rl_pid _ctx_did_mount _ctx_early _ctx_pid_fp_start _ctx_if_fp_start
   _PFCTX_PARENT_EXIT_TRAP _PFCTX_PARENT_INT_TRAP _PFCTX_PARENT_TERM_TRAP
 "
 _pfctx_ifs_set=${IFS+set}; _pfctx_ifs_val=${IFS-}
@@ -855,17 +1013,18 @@ unset _pfctx_ifs_set _pfctx_ifs_val
 # --- END SAVE CONTROL VARS ---
 if [ -f "$CONTEXT_FILE" ] && [ ! -L "$CONTEXT_FILE" ]; then
     if [ "$PFCTX_CTX_POLICY" = "enabled" ]; then
-        pfctx_log "INFO" "ContextOnly" "OK" 0 "Found $CONTEXT_FILE — sourcing"
         # Only context.sh may set it: the value checked after the restore below is its own.
-        unset PF_CONTEXT
+        unset PF_CONTEXT PF_CONTEXT_LOG_LEVEL
         set -a
         # shellcheck source=/dev/null
         . "$CONTEXT_FILE"
         set +a
     fi
     # --- BEGIN RESTORE CONTROL VARS ---
-    # Same readonly list as the save loop. IFS is whatever context.sh left: the loop uses the default and
-    # then puts that value back, so the rest of the run sees the same IFS as before this change.
+    # Same readonly list as the save loop. Unset non-exported service variables first to strip
+    # any export attribute added by `set -a` during context.sh before restoring their saved values.
+    # IFS is whatever context.sh left: the loop uses the default and then puts that value back.
+    unset PFCTX_CTX_POLICY PFCTX_CTX_LOG_LEVEL _pfctx_log_level _ctx_defer_on _ctx_defer_lock _ctx_defer_start _ctx_defer_src _ctx_in_signal _ctx_traps_set
     _pfctx_ifs_set=${IFS+set}; _pfctx_ifs_val=${IFS-}
     IFS=$(printf ' \t\n_'); IFS=${IFS%_}
     for _pfctx_pv in $_pfctx_ctl_vars; do
@@ -880,6 +1039,7 @@ if [ -f "$CONTEXT_FILE" ] && [ ! -L "$CONTEXT_FILE" ]; then
     _pfctx_pw="${PASSWORD:-}"
     _pfctx_pw_root="${PASSWORD_ROOT:-}"
     unset PASSWORD PASSWORD_ROOT
+    _ctx_safe_unset PF_CONTEXT_LOG_LEVEL
     # The value this shell got by sourcing must agree with the isolated run (it differs when
     # context.sh depends on the environment): otherwise the run stops like NO or invalid.
     # Logged only now: pfctx_log runs date(1), which must not inherit the passwords.
@@ -888,6 +1048,7 @@ if [ -f "$CONTEXT_FILE" ] && [ ! -L "$CONTEXT_FILE" ]; then
         # shellcheck disable=SC2154 # pfctx_ctx_value_policy (lock.sh, sourced at run time) sets it.
         PFCTX_CTX_POLICY="$_pfctx_cvp"
     fi
+    _ctx_accept_log_level
     # Resolve a per-interface context variable by index and suffix, preferring ETHx_ over ETHERNETx_.
     # Args: $1 - interface index (0, 1, ...), $2 - variable suffix (MAC, IP, MASK, GATEWAY, TYPE).
     # Output: variable value on stdout (empty if unset). Returns: 0.
@@ -896,6 +1057,7 @@ if [ -f "$CONTEXT_FILE" ] && [ ! -L "$CONTEXT_FILE" ]; then
         printf '%s' "$PFCTX_CTX_VAL"
     }
 else
+    _ctx_flush_deferred
     _ctx_mnt_line=$(mount 9>&- | grep "on $CONTEXT_MOUNT " | head -n 1 || true)
     if [ "$_ctx_did_mount" -eq 1 ] || printf '%s\n' "$_ctx_mnt_line" | grep -Eq "cd9660|${CONTEXT_DEV}"; then
         umount "$CONTEXT_MOUNT" 9>&- >/dev/null 2>&1 || true

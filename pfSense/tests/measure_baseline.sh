@@ -474,6 +474,7 @@ run_scenario() {
         PFCTX_MODULES_DIR="$_rs_d/modules" \
         PFCTX_CONTEXT_BIN="$_rs_d/ContextOnly" \
         PFCTX_LOG="$_rs_d/ctx.log" \
+        PFCTX_LOGLEVEL_FILE="$_rs_d/loglevel" \
         PFCTX_FIRSTBOOT_FLAG="$_rs_d/firstboot" \
         PFCTX_RESIZE_LOCK="$_rs_d/resize.lock" \
         PFCTX_PKG_BUSY_FILE="$_rs_d/pkg.busy" \

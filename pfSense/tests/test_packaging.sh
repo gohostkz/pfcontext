@@ -55,6 +55,7 @@ done
 
 TMPDIR_ROOT=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/pfctx_pkgtest.XXXXXX")
 trap 'rm -rf "$TMPDIR_ROOT"' EXIT
+export PFCTX_LOGLEVEL_FILE="$TMPDIR_ROOT/loglevel"
 
 PKG_ABI="FreeBSD:16:amd64"
 PKG_OSVERSION="1600031"

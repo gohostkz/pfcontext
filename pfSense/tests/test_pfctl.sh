@@ -49,6 +49,7 @@ fi
 
 TMPDIR_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/pfctx_pfctl.XXXXXX")
 trap 'rm -rf "$TMPDIR_ROOT"' EXIT
+export PFCTX_LOGLEVEL_FILE="$TMPDIR_ROOT/loglevel"
 
 MOCK_BIN="$TMPDIR_ROOT/bin"
 mkdir -p "$MOCK_BIN"

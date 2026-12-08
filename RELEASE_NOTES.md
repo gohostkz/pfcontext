@@ -1,10 +1,11 @@
-# pfcontext 0.5.10
+# pfcontext 0.5.11
 
 ## Behaviour changes since 0.4.29
+- **New context variable `PF_CONTEXT_LOG_LEVEL` (0.5.11).** `OFF`, `ERROR`, `WARN`, `INFO` (default) or `DEBUG` choose what pfcontext writes to `/var/log/context.log`; actions and exit codes do not change. Without the variable the default level stays `INFO` as before; while no level is saved, `ContextOnly` writes its first three lines a little later, after reading the context. A new value applies from the run that reads it from the context. The accepted value is saved in `/etc/context.d/loglevel` for the scripts that do not read the context. `OFF` hides errors too; the lines still written are listed under Known limitations. An unknown value logs one warning and means `INFO`. Details: [pfSense/CONTEXT.md](pfSense/CONTEXT.md).
 - **`pkg add -f` over an installed package no longer replaces keys (0.5.10).** The package asks `pkg(8)` whether pfcontext is already installed. An upgrade, reinstall or rollback between versions from 0.5.10 on leaves the web GUI certificate, SSH host keys and DHCP as they are, with or without `-f` or `PKG_UPGRADE`. `pkg delete` followed by `pkg add` is a new installation. If a new installation cannot be confirmed, nothing is planned and a notice is printed.
 - **`PF_CONTEXT=NO` switches contextualization off (0.5.09).** `YES`, empty or unset: as before. `NO`: nothing from the context is applied (`config.xml`, network, password, SSH, `pf`) and the current state stays; disk expansion, the one-time certificate and SSH host key replacement and the DHCP cleanup still run. Any other value (also `1`, `0`) is an error and nothing is applied. Details: [pfSense/CONTEXT.md](pfSense/CONTEXT.md).
 - **`context.sh` is run before it is sourced, also without `PF_CONTEXT` (0.5.09).** It should only assign variables. A `context.sh` that does not run to its end (syntax error, `exit`, `return`), ends with an error status or exceeds the time limit is refused: nothing is applied. Reading it from the disc and running it have separate limits, 10 seconds each by default (up to 2 more before `SIGKILL`); uninterruptible kernel I/O cannot be stopped (ROADMAP).
-- **0.5.07 does not work on pfSense CE 2.9.2 (fixed in 0.5.08).** Reading the interface roles from `config.xml` failed, so the run ended with an error, wrote nothing to `config.xml` and queued a retry. Upgrade to 0.5.10.
+- **0.5.07 does not work on pfSense CE 2.9.2 (fixed in 0.5.08).** Reading the interface roles from `config.xml` failed, so the run ended with an error, wrote nothing to `config.xml` and queued a retry. Upgrade to 0.5.11.
 - **Packages 0.5.09 and older need `env PKG_UPGRADE=true pkg add -f`.** A rollback runs their scripts: without the variable they treat the command as a new installation, the next boot replaces the SSH host keys and a `GUI default` web GUI certificate, and a VM without `dhcp.cleanup.done` can also get the first-installation DHCP cleanup. The commands in `pfSense/INSTALL.md` keep the variable; it is right for any version. Do not set it for the first installation.
 - **Fewer processes and `config.xml` reads (0.5.07).** `xml` calls are batched and one-line log messages without control characters and redaction triggers are written without `tr`/`sed`. The network behaviour is intended to be the same. A `context.sh` that assigns or unsets the internal list of protected variables now stops the run with exit code 2.
 - **An `optN` role in a bridge is not removed at boot (0.5.06).** If the NIC of an `optN` role is gone but the role is listed in `bridges/bridged/members`, the early script changes nothing (like for a VLAN, QinQ, LAGG or PPP entry), so the bridge keeps no dangling member. Netgraph (`ng`), `ppp`, `pppoe`, `l2tp`, `pptp`, `vxlan`, `epair`, `stf` and `wlan` interfaces are never taken for physical NICs.
@@ -34,6 +35,8 @@
 - After a NIC is removed or renamed by the OS, the boot no longer stops at the interface assignment prompt in the verified cases (0.4.35–0.4.36).
 
 ## Verification
+- Automated tests on 0.5.11: 591 passed, 0 failed, 0 skipped.
+- The released 0.5.11 package, one VM with pfSense CE 2.9.2, upgraded from 0.5.04, context with `PF_CONTEXT_LOG_LEVEL='OFF'`: after a reboot with an emptied log `context.log` stayed empty, `/etc/context.d/loglevel` held `OFF`, the boot service completed and the SSH host keys, certificate and `config.xml` were unchanged; manual runs wrote nothing, with and without a saved level; `env PKG_UPGRADE=true pkg add -f` kept the level file and `pkg delete` removed it. `ERROR`, `WARN`, `INFO` and `DEBUG` were checked by calling the logger directly, not through the context. Not checked: these values set by the context, the first start of a clone, `pfcontext-golden-image --all`, a repository upgrade.
 - Automated tests on 0.5.10: 579 passed, 0 failed, 0 skipped.
 - The released 0.5.10 package, one VM with pfSense CE 2.9.2, upgraded from 0.5.04: `pkg add` without `-f` and `pkg add -f` replaced nothing; `pkg delete` and `pkg add` recorded the certificate and both SSH host keys (the test records were removed before the reboot); after the reboot the SSH host keys, certificate and `config.xml` were unchanged and there were no errors; the rollback to 0.5.04 with `env PKG_UPGRADE=true` replaced nothing. Not checked on pfSense: the replacement on clones of an image made with 0.5.10, a repository upgrade, an installation whose kind cannot be confirmed.
 - Automated tests on 0.5.09: 571 passed, 0 failed, 0 skipped.
@@ -54,6 +57,8 @@
 - Covered by automated tests only: `TYPE` validation, shared-MAC virtual interfaces, duplicated roles.
 
 ## Known limitations
+- With `PF_CONTEXT_LOG_LEVEL=OFF` errors are not logged either: with a saved `OFF`, an ordinary failure to read the context, also in the early boot step, leaves no line in the log. Written at any level: the warning that the level file could not be saved or removed, and the emergency lines when `modules/lock.sh` cannot be loaded.
+- A new log level applies from the run that reads it from the context; lines already written stay.
 - A normal run that refuses the `PF_CONTEXT` value leaves a failed event in `/var/run/pfcontext.events/`. It can stay until a later run applies the context or until a reboot; `pfcontext-golden-image --verify-clone` reports it meanwhile.
 - The boot state can say `DEFERRED` although the boot run was done: seen once on CE 2.9.2, when the queue service started a run in the same second as the boot service; that run then processed the boot event.
 - Removing an OPT NIC from a running VM removes its `optN` assignment without the description and bridge guards of the boot script, and a custom OPT description can be reset to `OPTn` when the context addresses that NIC (read from the code, not reproduced).
@@ -69,4 +74,4 @@
 - It is not tested whether `/etc/rc.custom_boot_early` survives a pfSense upgrade.
 
 ## Files
-In [`packages/`](packages/): `pfcontext-0.5.10-freebsd16.pkg` (CE 2.9.x), `SHA256SUMS`. Full history: `pfSense/CHANGELOG.md`.
+In [`packages/`](packages/): `pfcontext-0.5.11-freebsd16.pkg` (CE 2.9.x), `SHA256SUMS`. Full history: `pfSense/CHANGELOG.md`.

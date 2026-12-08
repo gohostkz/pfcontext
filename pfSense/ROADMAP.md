@@ -8,10 +8,10 @@ Statuses: **done** (released), **in progress**, **open** (known, not done), **pl
 
 | Item | State |
 | --- | --- |
-| Version | `0.5.10` (branch `builds`, pre-release `v0.5.10`); full releases are made from `main`; update this row at every release |
-| Automated tests | 579 passed, 0 failed, 0 skipped (`FAIL_ON_SKIP=1 REQUIRE_REAL_XMLSTARLET=1 sh tests/run.sh`; Linux, mocked FreeBSD tools) |
-| Checked on pfSense CE 2.9.2 | 0.4.33–0.4.37 (upgrade, repeated runs, NIC hot add and removal, reboot, device renaming at boot, boot after removing a NIC while powered off); 0.4.39 (DHCP/DHCPv6 cleanup of a fresh installation, `SSH_ENABLE=YES`); 0.4.40 (certificate replacement, `SSH_ENABLE` off and on, NIC hot add as OPT); 0.4.45 (`WAN_IF`/`LAN_IF` equal to the existing roles, rejection of `ETH51` and of an `ETH4` without MAC); 0.5.02 (early network context, address-free image; one template, two clones); 0.5.03 (swap of roles by `ETHx_MAC`, ignored wrong `WAN_IF` format; one clone); 0.5.04 (`--all`, log and backup cleanup, clone network, certificate, `--verify-clone`; one template, one clone); 0.5.08 (upgrade from 0.5.04, repeated runs, repair of a DNS server and the LAN description changed in `config.xml`, reboot; template with `--all --clean-backups`, first and second start of one clone); builds of the 0.5.09 code (`PF_CONTEXT=NO` with a changed context and a reboot, `YES` applied without a reboot; one clone); 0.5.10 (upgrade from 0.5.04 without `-f`, reinstall with `-f`, new installation records, reboot, rollback to 0.5.04; one VM) |
-| Not checked on a real system | role conflicts of 0.5.03 (`ignored_<role>_if_conflict`, `role_nic_conflict`); ignored missing `ETHx_MAC` and invalid `LAN_IF`; `WAN_IF`/`LAN_IF`: moving one role, Realtek ↔ VirtIO, `ETH50`; the `hwaddr` path with an applied `spoofmac` (0.4.45); a comparison of two clones; disk expansion with the reworked `ResizeZfs` (0.4.42–0.4.44); access through a hot-added NIC; a DNS change through the context; `TYPE` validation; shared-MAC virtual interfaces; duplicated roles; recovery after an interrupted operation; the changes of 0.5.05 and 0.5.06; with 0.5.08 an address or gateway change, a NIC added; with 0.5.09 `PF_CONTEXT=NO` on a first boot from a template and with a disk to grow, an empty drive, a damaged context disc; with 0.5.10 the replacement on clones of an image made with 0.5.10, a repository upgrade, an installation whose kind cannot be confirmed |
+| Version | `0.5.11` (branch `builds`, pre-release `v0.5.11`); full releases are made from `main`; update this row at every release |
+| Automated tests | 591 passed, 0 failed, 0 skipped (`FAIL_ON_SKIP=1 REQUIRE_REAL_XMLSTARLET=1 sh tests/run.sh`; Linux, mocked FreeBSD tools) |
+| Checked on pfSense CE 2.9.2 | 0.4.33–0.4.37 (upgrade, repeated runs, NIC hot add and removal, reboot, device renaming at boot, boot after removing a NIC while powered off); 0.4.39 (DHCP/DHCPv6 cleanup of a fresh installation, `SSH_ENABLE=YES`); 0.4.40 (certificate replacement, `SSH_ENABLE` off and on, NIC hot add as OPT); 0.4.45 (`WAN_IF`/`LAN_IF` equal to the existing roles, rejection of `ETH51` and of an `ETH4` without MAC); 0.5.02 (early network context, address-free image; one template, two clones); 0.5.03 (swap of roles by `ETHx_MAC`, ignored wrong `WAN_IF` format; one clone); 0.5.04 (`--all`, log and backup cleanup, clone network, certificate, `--verify-clone`; one template, one clone); 0.5.08 (upgrade from 0.5.04, repeated runs, repair of a DNS server and the LAN description changed in `config.xml`, reboot; template with `--all --clean-backups`, first and second start of one clone); builds of the 0.5.09 code (`PF_CONTEXT=NO` with a changed context and a reboot, `YES` applied without a reboot; one clone); 0.5.10 (upgrade from 0.5.04 without `-f`, reinstall with `-f`, new installation records, reboot, rollback to 0.5.04; one VM); 0.5.11 (`PF_CONTEXT_LOG_LEVEL=OFF`: reboot, manual runs, level file kept by `env PKG_UPGRADE=true pkg add -f` and removed by `pkg delete`; one VM) |
+| Not checked on a real system | role conflicts of 0.5.03 (`ignored_<role>_if_conflict`, `role_nic_conflict`); ignored missing `ETHx_MAC` and invalid `LAN_IF`; `WAN_IF`/`LAN_IF`: moving one role, Realtek ↔ VirtIO, `ETH50`; the `hwaddr` path with an applied `spoofmac` (0.4.45); a comparison of two clones; disk expansion with the reworked `ResizeZfs` (0.4.42–0.4.44); access through a hot-added NIC; a DNS change through the context; `TYPE` validation; shared-MAC virtual interfaces; duplicated roles; recovery after an interrupted operation; the changes of 0.5.05 and 0.5.06; with 0.5.08 an address or gateway change, a NIC added; with 0.5.09 `PF_CONTEXT=NO` on a first boot from a template and with a disk to grow, an empty drive, a damaged context disc; with 0.5.10 the replacement on clones of an image made with 0.5.10, a repository upgrade, an installation whose kind cannot be confirmed; with 0.5.11 log levels other than `OFF` set by the context, the first start of a clone, `pfcontext-golden-image --all`, a repository upgrade |
 
 ## 2. Done
 
@@ -37,6 +37,7 @@ Statuses: **done** (released), **in progress**, **open** (known, not done), **pl
 | 0.5.08 | Batched reads work with libxml2 2.15; `iface-remap.sh` stops if a module fails to load; upgrade command with `PKG_UPGRADE=true` | partly (upgrade, template and one clone) |
 | 0.5.09 | Stage 3: `PF_CONTEXT` (`YES`/`NO`) | partly (builds of the 0.5.09 code, one clone) |
 | 0.5.10 | `pkg add -f` over an installed package is no longer a new installation; warnings for installation records that could not be made | partly (released package, one VM) |
+| 0.5.11 | Stage 4: `PF_CONTEXT_LOG_LEVEL` | partly (released package, one VM, `OFF`) |
 
 ## 3. In progress and open
 
@@ -79,15 +80,18 @@ Goal: fewer processes, reads and `xml` calls with equivalent behaviour. Acceptan
 - [ ] **`PF_CONTEXT`, known limits:** `timeout` cannot stop uninterruptible kernel I/O; on FreeBSD a background command of `context.sh` still running at the limit makes the value invalid; `context.sh` runs twice per `ContextOnly` run, once in `iface-remap.sh` and every minute while the `PFCTL=NO` watchdog is active.
 - [ ] **`PF_CONTEXT`, native check:** `NO` on a first boot from a template, disk growth under `NO`, an empty drive, a damaged context disc.
 
+### Open after stage 4 (0.5.11)
+
+- [ ] **`PF_CONTEXT_LOG_LEVEL`, native check:** levels other than `OFF` set by the context, a change of the level on a running VM, the first start of a clone, `pfcontext-golden-image --all`.
+
 ## 4. Planned
 
 | # | Stage | Depends on |
 | --- | --- | --- |
-| 4 | Log level `PF_CONTEXT_LOG_LEVEL` | 3 |
 | 5 | Bridge design and validation (`BRIDGEn`) | 1, 3, 4 |
 | 6 | Bridge creation, persistence, recovery | 5 |
 | 7 | Bridge membership changes and removal | 6 |
 | 8 | Integration tests on pfSense and OpenNebula (clean install, DNS change, interruption, hard reset, event bursts, missing ISO; the default gateway during boot) | 1–7 |
 | 9 | Alignment of the documentation with the code; check of install, upgrade, rollback and removal | 1–8 |
 
-Stage 3 (`PF_CONTEXT`) is done in 0.5.09. None of stages 4–9 is implemented; their designs are in the git history of this file.
+Stage 3 (`PF_CONTEXT`) is done in 0.5.09, stage 4 (`PF_CONTEXT_LOG_LEVEL`) in 0.5.11. None of stages 5–9 is implemented; their designs are in the git history of this file.

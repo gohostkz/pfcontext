@@ -11,7 +11,7 @@
 #        rotated /var/log/context.log* archives, /etc/context.d/firstboot,
 #        /etc/rc.initial, SSH keys, and pf state;
 #      - Cleans only regular non-symlink ephemeral runtime markers
-#        pfcontext.boot.state and contextallrun_started;
+#        pfcontext.boot.state, contextallrun_started and /etc/context.d/loglevel;
 #      - If PFCTL=NO marker (/var/run/pfctlcontext.pid) is active, preserves
 #        current pf firewall state (never cuts off admin access), warns loudly
 #        on stderr, and removes regular non-symlink pfctlcontext.pid.
@@ -27,7 +27,7 @@
 # Modified system files:
 #   Creates $PKG_ROOTDIR/var/run/pfcontext.pkg.busy (if absent); on full
 #   removal deletes only regular non-symlink pfcontext.boot.state,
-#   contextallrun_started, and pfctlcontext.pid. NEVER deletes .lock files.
+#   contextallrun_started, pfctlcontext.pid and /etc/context.d/loglevel. NEVER deletes .lock files.
 # Side effects:
 #   Never runs pfctl or touches config.xml, logs, backups, or firstboot.
 # FreeBSD / pfSense specifics:
@@ -255,6 +255,15 @@ if [ "${PKG_UPGRADE:-}" != "true" ]; then
             rm -f "$_secret_state" 2>/dev/null || true
         fi
     done
+
+    _loglevel="${_root}/etc/context.d/loglevel"
+    if [ -L "$_loglevel" ] || { [ -e "$_loglevel" ] && [ ! -f "$_loglevel" ]; }; then
+        printf '%s\n' "pfcontext: WARNING: leaving non-regular log level path ${_loglevel} untouched." >&2
+    elif [ -f "$_loglevel" ]; then
+        if ! rm -f "$_loglevel" 2>/dev/null || [ -e "$_loglevel" ] || [ -L "$_loglevel" ]; then
+            printf '%s\n' "pfcontext: WARNING: unable to remove log level file ${_loglevel}." >&2
+        fi
+    fi
 
     _pf_pid="${_varrun}/pfctlcontext.pid"
     if [ -f "$_pf_pid" ] && [ ! -L "$_pf_pid" ]; then

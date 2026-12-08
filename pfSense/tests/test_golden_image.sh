@@ -136,7 +136,7 @@ mk_sandbox() {
     export PFCTX_ROOT_HOME="$S/root" PFCTX_PKG_BUSY_FILE="$S/run/busy" PFCTX_GI_ALLOW_NONROOT=1
     export PFCTX_APPLY_PENDING_FILE="$S/run/ap" PFCTX_DNS_PENDING_FILE="$S/run/dp" PFCTX_CHANGEPASS="$S/cp"
     export PFCTX_CERT_STATE="$S/state/webgui.cert.installed" PFCTX_SSHKEY_STATE="$S/state/sshkeys.installed"
-    export PFCTX_FIRSTBOOT_FLAG="$S/state/firstboot"
+    export PFCTX_FIRSTBOOT_FLAG="$S/state/firstboot" PFCTX_LOGLEVEL_FILE="$S/state/loglevel"
 }
 
 # Run the script with arguments. Sets RC; output in $OUT. Args: script arguments.

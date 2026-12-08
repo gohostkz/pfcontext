@@ -52,6 +52,7 @@ done
 
 TMPDIR_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/pfctx_tests.XXXXXX")
 trap 'rm -rf "$TMPDIR_ROOT"' EXIT
+export PFCTX_LOGLEVEL_FILE="$TMPDIR_ROOT/loglevel"
 
 MOCK_BIN="$TMPDIR_ROOT/bin"
 INC_DIR="$TMPDIR_ROOT/inc"
@@ -1724,7 +1725,7 @@ EOF
     env -i PATH="/usr/sbin:/usr/bin:/sbin:/bin" HOME="$case_dir" TMPDIR="$case_dir" \
         PFCTX_LOG="$LOG" PFCTX_RUN_LOCK="$case_dir/run.lock" PFCTX_EVENT_DIR="$case_dir/events" \
         PFCTX_CONFIG_LOCK="$case_dir/cfg.lock" PFCTX_CONFIG_CACHE="$case_dir/cfg.cache" \
-        PFCTX_FIRSTBOOT_FLAG="$case_dir/firstboot" PFCTX_PF_PID_FILE="$case_dir/pf.pid" \
+        PFCTX_FIRSTBOOT_FLAG="$case_dir/firstboot" PFCTX_LOGLEVEL_FILE="$case_dir/loglevel" PFCTX_PF_PID_FILE="$case_dir/pf.pid" \
         PFCTX_RESOLV_CONF="$case_dir/resolv.conf" PFCTX_DNS_PENDING_FILE="$case_dir/dns.pending" \
         PFCTX_APPLY_PENDING_FILE="$case_dir/apply.pending" \
         PFCTX_MODULES_DIR="$PFCTX_MODULES_DIR" \

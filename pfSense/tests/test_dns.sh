@@ -53,6 +53,7 @@ done
 
 TMPDIR_ROOT=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/pfctx_dns.XXXXXX")
 trap 'rm -rf "$TMPDIR_ROOT"' EXIT
+export PFCTX_LOGLEVEL_FILE="$TMPDIR_ROOT/loglevel"
 
 MOCK_BIN="$TMPDIR_ROOT/bin"
 INC_DIR="$TMPDIR_ROOT/inc"

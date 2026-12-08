@@ -6,6 +6,12 @@
 #   resolution helpers; never contains production logic or stateful mocks.
 # =============================================================================
 
+# Keep direct suite runs (outside tests/run.sh) isolated from host /etc/context.d/loglevel.
+if [ -z "${PFCTX_LOGLEVEL_FILE:-}" ]; then
+    PFCTX_LOGLEVEL_FILE="${TMPDIR:-/tmp}/pfctx_test_loglevel.$$"
+    export PFCTX_LOGLEVEL_FILE
+fi
+
 # Print a 4-column tab-separated test result row and update PASS/FAIL/SKIP counters.
 # Args: $1 - case number, $2 - title, $3 - status (PASS|FAIL|SKIP), $4 - detail.
 report_case() {
@@ -155,7 +161,7 @@ run_case() {
     case "$_rc_jobs" in ''|*[!0-9]*|0) _rc_jobs=1 ;; esac
     if [ "$_rc_jobs" -le 1 ]; then
         _rc_code=0
-        ( "$_rc_fn" ) > "$TMPDIR_ROOT/case_$_rc_num.out" 2>&1 || _rc_code=$?
+        ( PFCTX_LOGLEVEL_FILE="$TMPDIR_ROOT/case_${_rc_num}.loglevel"; export PFCTX_LOGLEVEL_FILE; "$_rc_fn" ) > "$TMPDIR_ROOT/case_$_rc_num.out" 2>&1 || _rc_code=$?
         _rc_report "$_rc_num" "$_rc_title" "$_rc_code" "$TMPDIR_ROOT/case_$_rc_num.out"
         return 0
     fi
@@ -193,7 +199,7 @@ run_case() {
     (
         # The raw exit code is kept: run_cases_wait tells PASS (0) and SKIP (77 + marker) from FAIL.
         _rc_st=0
-        ( "$_rc_fn" ) > "$TMPDIR_ROOT/case_$_rc_num.out" 2>&1 || _rc_st=$?
+        ( PFCTX_LOGLEVEL_FILE="$TMPDIR_ROOT/case_${_rc_num}.loglevel"; export PFCTX_LOGLEVEL_FILE; "$_rc_fn" ) > "$TMPDIR_ROOT/case_$_rc_num.out" 2>&1 || _rc_st=$?
         printf '%s\n' "$_rc_st" > "$TMPDIR_ROOT/case_$_rc_num.tmp"
         mv "$TMPDIR_ROOT/case_$_rc_num.tmp" "$TMPDIR_ROOT/case_$_rc_num.rc"
     ) &

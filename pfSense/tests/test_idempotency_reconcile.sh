@@ -298,7 +298,7 @@ setup_sandbox() {
     # run.sh exports one shared set of these for the whole suite; parallel cases
     # must not share them.
     mkdir -p "$d/var_etc"
-    export PFCTX_FIRSTBOOT_FLAG="$d/firstboot" PFCTX_RESIZE_LOCK="$d/resize.lock" \
+    export PFCTX_FIRSTBOOT_FLAG="$d/firstboot" PFCTX_LOGLEVEL_FILE="$d/loglevel" PFCTX_RESIZE_LOCK="$d/resize.lock" \
         PFCTX_PKG_BUSY_FILE="$d/pkg.busy" PFCTX_VAR_ETC_DIR="$d/var_etc"
     printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > "$d/resolv.conf"
     : > "$d/net/if_order"

@@ -2,6 +2,13 @@
 
 Short history of pfcontext. Versions 0.4.02–0.4.26 were experimental development builds without customer installations; upgrade compatibility is guaranteed only starting from the first published stable release. "Not tested" means no run on a real pfSense system.
 
+## [0.5.11] - 2026-12-09
+- New context variable `PF_CONTEXT_LOG_LEVEL` (`OFF`, `ERROR`, `WARN`, `INFO` default, `DEBUG`) filters `/var/log/context.log`; actions and exit codes do not change. `ContextOnly` saves the accepted value in `/etc/context.d/loglevel` for the other scripts; unset, empty or `PF_CONTEXT=NO` removes it; an unknown value logs one warning and means `INFO`. While no level is saved, `ContextOnly` writes its three first lines only after reading the context, so `OFF` leaves a clean log empty on a normal first boot. Details: `CONTEXT.md`.
+- `pfcontext-golden-image --all` and `pkg delete` remove the saved level file; upgrades keep it. If it cannot be removed or is not a regular file, `--all` stops with an error and `pkg delete` warns and leaves it.
+- A warning that the level file could not be saved or removed is written at any level, also under `OFF`.
+- No new external command calls (mocked baseline 384 / 262 / 330).
+- 591 automated test cases passed in a full run. Released package, one VM with pfSense CE 2.9.2, upgraded from 0.5.04, context with `PF_CONTEXT_LOG_LEVEL='OFF'`: after a reboot with an emptied log `context.log` stayed empty, `/etc/context.d/loglevel` held `OFF`, the boot service completed and the SSH host keys, certificate and `config.xml` were unchanged; manual runs wrote nothing, with and without a saved level; `env PKG_UPGRADE=true pkg add -f` kept the level file and `pkg delete` removed it. `ERROR`, `WARN`, `INFO` and `DEBUG` were checked by calling the logger directly, not through the context. Not checked: these values set by the context, the first start of a clone, `pfcontext-golden-image --all`, a repository upgrade.
+
 ## [0.5.10] - 2026-12-08
 - `pkg add -f`, and `pkg add` of a newer package, over an installed pfcontext are no longer treated as a new installation: the package asks `pkg(8)` whether it is already registered. Only a confirmed new installation remembers the web GUI certificate and SSH host keys and requests the one-time DHCP cleanup; one that cannot be confirmed plans nothing and says so. `pkg delete` followed by `pkg add` is a new installation. Packages 0.5.09 and older still need `env PKG_UPGRADE=true` (a rollback runs their scripts).
 - A new installation now warns when the certificate or an SSH host key record could not be made. The SSH key record is written to a temporary file and renamed; a record or hold path that is not a regular file is refused (a FIFO could hang the installation).

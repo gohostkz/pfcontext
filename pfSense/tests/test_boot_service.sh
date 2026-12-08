@@ -312,6 +312,7 @@ setup_sandbox() {
     export PFCTX_BOOT_STATE="$d/varrun/pfcontext.boot.state"
     export PFCTX_BOOT_LOCK_TIMEOUT=5
     export PFCTX_FIRSTBOOT_FLAG="$d/firstboot"
+    export PFCTX_LOGLEVEL_FILE="$d/loglevel"
     export PFCTX_PF_PID_FILE="$d/varrun/pfctlcontext.pid"
     export PFCTX_LOCK_TIMEOUT=5
     export PFCTX_MODULES_DIR="$d/modules"

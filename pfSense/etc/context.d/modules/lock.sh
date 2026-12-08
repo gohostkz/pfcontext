@@ -11,15 +11,17 @@
 #   - pf(4) firewall state inspection, verified enable/disable, and symlink-safe
 #     pfctlcontext.pid management shared by reload-iface.sh and pfctl_off;
 #   - shared VERSION lookup (pfctx_read_version), unified structured logging
-#     with secret redaction (pfctx_log_sanitize, pfctx_log), NTP-skew-immune OS
-#     boot identifier (pfctx_boot_id), and pkg(8) transaction busy guard
-#     (pfctx_pkg_is_busy) used by rc.d/pfcontext.sh, ContextOnly, ResizeZfs,
-#     queue-runner.sh, and pfctl_off;
-#   - the execution policy PF_CONTEXT from an isolated run of context.sh (pfctx_ctx_policy),
+#     with secret redaction and level filtering (pfctx_log_sanitize, pfctx_log,
+#     _pfctx_loglevel_read, pfctx_loglevel_apply_inproc, pfctx_loglevel_save,
+#     pfctx_loglevel_remove), NTP-skew-immune OS boot identifier (pfctx_boot_id),
+#     and pkg(8) transaction busy guard (pfctx_pkg_is_busy) used by
+#     rc.d/pfcontext.sh, ContextOnly, ResizeZfs, queue-runner.sh, and pfctl_off;
+#   - the execution policy PF_CONTEXT and log level class PF_CONTEXT_LOG_LEVEL
+#     from an isolated run of context.sh (pfctx_ctx_policy),
 #     shared by ContextOnly, iface-remap.sh, pfctl_off and queue-runner.sh.
 # Inputs:
 #   TMPDIR - directory for short-lived FIFO/ready/fail handshake directories.
-#   LOG / PFCTX_LOG, PFCTX_LOG_DEBUG, PFCTX_EVENT_TYPE, PFCTX_RUN_ID,
+#   LOG / PFCTX_LOG, PFCTX_LOG_DEBUG, PFCTX_LOGLEVEL_FILE, PFCTX_EVENT_TYPE, PFCTX_RUN_ID,
 #   PFCTX_VERSION, PFCTX_BOOT_ID, PFCTX_PKG_BUSY_FILE, PFCTX_PKG_BUSY_TTL
 #   (optional overrides for testing/determinism).
 # Outputs / Exit codes:
@@ -35,13 +37,19 @@
 #   Creates/removes temporary handshake dirs under ${TMPDIR:-/tmp}/pfctx_lock.*.
 #   Manages 0700 event queue dir and ev.*/inflight.*/retry.*/failed.* files.
 #   Creates/removes /var/run/pfctlcontext.pid (or $PFCTX_PF_PID_FILE) atomically.
+#   Creates/removes /etc/context.d/loglevel (or $PFCTX_LOGLEVEL_FILE) atomically when called.
 # Side effects:
 #   Spawns a short-lived background lock holder bound to FIFO fd <fd_num>.
+#   Clears in-process logger/policy level state on module load.
 # FreeBSD / pfSense specifics:
 #   Uses the fd form of lockf(1) (lockf -s -t 0 <fd>, FreeBSD >= 14.1) or flock(1) on an fd
 #   owned by the holder process, md5 -q,
 #   stat -f '%Mp%Lp' / '%u:%g' / '%i:%m:%z'. On Linux uses flock(1) / stat -c.
 # =============================================================================
+
+# Clear in-process log level and policy log-level class on module load so inherited
+# environment variables can never influence any entry point.
+unset _pfctx_log_level PFCTX_CTX_LOG_LEVEL
 
 # Short sleep helper compatible with both GNU/busybox sub-second sleep and strict POSIX sleep.
 # Args: none. Returns: 0. Side effects: pauses execution briefly (~50-100ms or 1s fallback).
@@ -485,16 +493,35 @@ _pfctx_end=1"
     case ${_pfctx_end-} in 1) ;; *) \exit 1 ;; esac
     _pfctx_v=${PF_CONTEXT-}
 '"$_PFCTX_CTX_CLASSIFY"'
-    \printf "%s\n" "pfctx-policy:end:$_pfctx_v" >&3
+    _pfctx_ll=${PF_CONTEXT_LOG_LEVEL-}
+    while :; do
+        case $_pfctx_ll in
+            [[:space:]]*) _pfctx_ll=${_pfctx_ll#?} ;;
+            *[[:space:]]) _pfctx_ll=${_pfctx_ll%?} ;;
+            *) break ;;
+        esac
+    done
+    case $_pfctx_ll in
+        "") _pfctx_ll=unset ;;
+        [Oo][Ff][Ff]) _pfctx_ll=off ;;
+        [Ee][Rr][Rr][Oo][Rr]) _pfctx_ll=error ;;
+        [Ww][Aa][Rr][Nn]) _pfctx_ll=warn ;;
+        [Ii][Nn][Ff][Oo]) _pfctx_ll=info ;;
+        [Dd][Ee][Bb][Uu][Gg]) _pfctx_ll=debug ;;
+        *) _pfctx_ll=invalid ;;
+    esac
+    \printf "%s\n" "pfctx-policy:end:$_pfctx_v:$_pfctx_ll" >&3
 ) </dev/null'
 
-# Read the execution policy PF_CONTEXT of the context, so every entry point (ContextOnly,
+# Read the execution policy PF_CONTEXT (and classified PF_CONTEXT_LOG_LEVEL) of the context, so every entry point (ContextOnly,
 # iface-remap.sh, pfctl_off, queue-runner.sh) decides the same way on the same disk. PF_CONTEXT is
 # the value the shell gets when it runs context.sh: env -i starts /bin/sh with an empty environment
 # (only PATH), the text goes in through a pipe (never a file or an argument), only the result comes
 # back (see _PFCTX_CTX_RUNNER). Blanks around the value are ignored, case does not matter: empty or
 # YES is enabled, NO is disabled, any other value (Enable and Disable too) is invalid. Enabled and disabled count only
-# with the full answer and exit status 0. A run that does not reach the end of the file, fails at the
+# with the full answer and exit status 0. PF_CONTEXT_LOG_LEVEL is classified inside the same isolated
+# shell into off|error|warn|info|debug|unset|invalid (its raw value never leaves the isolated shell),
+# and an invalid log level never changes PFCTX_CTX_POLICY. A run that does not reach the end of the file, fails at the
 # end or is stopped after PFCTX_CTX_TIMEOUT seconds (a positive whole number, otherwise 10) is
 # invalid; a shell or timeout(1) that does not start is unreadable. Reading context.sh (tar, cat)
 # has the same limit, separately (so at most twice the limit plus 2 x 2 s for SIGKILL); a read that
@@ -506,7 +533,8 @@ _pfctx_end=1"
 # Args: $1 - "file" (a context.sh path: the mounted CD-ROM) or "iso" (the context device or image,
 #   read with tar(1), never mounted); $2 - the path.
 # Outputs: PFCTX_CTX_POLICY = enabled, disabled, invalid, absent ("iso" only: no context disk) or
-#   unreadable (no context.sh could be read or run); PFCTX_CTX_TEXT = the text of context.sh, empty
+#   unreadable (no context.sh could be read or run); PFCTX_CTX_LOG_LEVEL = off|error|warn|info|debug|unset|invalid
+#   (published only with enabled/disabled and rc=0, empty otherwise, never exported); PFCTX_CTX_TEXT = the text of context.sh, empty
 #   if none was read. It may hold secrets: never log or export it, unset it when done.
 #   Returns: 0 if enabled, 1 otherwise. Side effects: whatever context.sh does when it runs.
 # Inputs: PFCTX_CONTEXT_LABEL (default /dev/iso9660/CONTEXT), only in "iso" mode; PFCTX_CTX_TIMEOUT.
@@ -519,9 +547,10 @@ _pfctx_end=1"
 #   switches the labels off. env -i and sh -c are POSIX (env(1), sh(1)).
 pfctx_ctx_policy() {
     PFCTX_CTX_POLICY="unreadable"
-    # unset first: an export flag inherited from the caller's environment would pass the text on.
-    unset PFCTX_CTX_TEXT _pcp_out
+    # unset first: an export flag inherited from the caller's environment would pass state on.
+    unset PFCTX_CTX_TEXT PFCTX_CTX_LOG_LEVEL _pcp_out _pcp_ll
     PFCTX_CTX_TEXT=""
+    PFCTX_CTX_LOG_LEVEL=""
     # Only a positive whole number: 0 means no limit to timeout(1).
     _pcp_to="${PFCTX_CTX_TIMEOUT:-}"
     case "$_pcp_to" in
@@ -554,15 +583,43 @@ pfctx_ctx_policy() {
         printf 'pfctx-policy:rc:%s\n' "$?")
     case "$_pcp_out" in
         "pfctx-policy:start
-pfctx-policy:end:enabled
-pfctx-policy:rc:0") PFCTX_CTX_POLICY="enabled" ;;
+pfctx-policy:end:enabled:"*"
+pfctx-policy:rc:0")
+            _pcp_ll="${_pcp_out#pfctx-policy:start
+pfctx-policy:end:enabled:}"
+            _pcp_ll="${_pcp_ll%
+pfctx-policy:rc:0}"
+            case "$_pcp_ll" in
+                off|error|warn|info|debug|unset|invalid)
+                    PFCTX_CTX_POLICY="enabled"
+                    PFCTX_CTX_LOG_LEVEL="$_pcp_ll"
+                    ;;
+                *)
+                    PFCTX_CTX_POLICY="invalid"
+                    ;;
+            esac
+            ;;
         "pfctx-policy:start
-pfctx-policy:end:disabled
-pfctx-policy:rc:0") PFCTX_CTX_POLICY="disabled" ;;
+pfctx-policy:end:disabled:"*"
+pfctx-policy:rc:0")
+            _pcp_ll="${_pcp_out#pfctx-policy:start
+pfctx-policy:end:disabled:}"
+            _pcp_ll="${_pcp_ll%
+pfctx-policy:rc:0}"
+            case "$_pcp_ll" in
+                off|error|warn|info|debug|unset|invalid)
+                    PFCTX_CTX_POLICY="disabled"
+                    PFCTX_CTX_LOG_LEVEL="$_pcp_ll"
+                    ;;
+                *)
+                    PFCTX_CTX_POLICY="invalid"
+                    ;;
+            esac
+            ;;
         "pfctx-policy:start"*) PFCTX_CTX_POLICY="invalid" ;;
         *) PFCTX_CTX_POLICY="unreadable" ;;
     esac
-    unset _pcp_out
+    unset _pcp_out _pcp_ll
     [ "$PFCTX_CTX_POLICY" = "enabled" ]
 }
 
@@ -1092,21 +1149,122 @@ pfctx_log_sanitize() {
         -e 's/<authorizedkeys>[^<]*<\/authorizedkeys>/<authorizedkeys>[REDACTED]<\/authorizedkeys>/g'
 }
 
-# Write a unified, redacted, single-line structured log record to ${LOG:-${PFCTX_LOG:-/var/log/context.log}}.
-# Format: YYYY-MM-DD HH:MM:SS [LEVEL] [pfcontext:VER] [PID:$$] [RUN:RUN_ID] [SRC:SRC] [MODULE] [RES:RESULT] [RC:CODE] message
-# DEBUG records are emitted only when PFCTX_LOG_DEBUG=1.
-# Args: $1 - level (INFO|WARN|ERROR|DEBUG), $2 - module name, $3 - result (OK|CHANGED|UNCHANGED|SKIPPED|ERROR|PARTIAL|RECOVERED|DEFERRED),
-#       $4 - numeric return code, $5... - message text. Returns: 0.
-pfctx_log() {
+# Read the persisted log level file using shell builtins only (zero external processes, no cache).
+# Accepts only a regular non-symlink file containing one single line with one of OFF|ERROR|WARN|INFO|DEBUG.
+# Rejects symlinks, directories, FIFOs (never opens non-regular paths) and malformed/multiline content.
+# Shell builtins ignore embedded NUL bytes; an external check would violate zero-process-per-write,
+# and only root-owned pfcontext writes this file in /etc/context.d.
+# Args: none (reads ${PFCTX_LOGLEVEL_FILE:-/etc/context.d/loglevel}).
+# Outputs: sets _plr_val on success (empty on failure). Returns: 0 if valid, 1 otherwise.
+_pfctx_loglevel_read() {
+    _plr_val=""
+    _plr_f="${PFCTX_LOGLEVEL_FILE:-/etc/context.d/loglevel}"
+    [ -n "$_plr_f" ] && [ ! -L "$_plr_f" ] && [ -f "$_plr_f" ] && [ -r "$_plr_f" ] || return 1
+    _plr_l1=""
+    _plr_l2=""
+    _plr_ok=0
+    if {
+        if IFS= read -r _plr_l1 || [ -n "$_plr_l1" ]; then
+            if ! IFS= read -r _plr_l2 && [ -z "$_plr_l2" ]; then
+                _plr_ok=1
+            fi
+        fi
+    } < "$_plr_f" 2>/dev/null; then
+        :
+    fi
+    [ "$_plr_ok" -eq 1 ] || return 1
+    case "$_plr_l1" in
+        OFF|ERROR|WARN|INFO|DEBUG)
+            _plr_val="$_plr_l1"
+            return 0
+            ;;
+    esac
+    return 1
+}
+
+# Apply the classified context log level to this process only (never modifies the saved file).
+# Used by ContextOnly (after post-source PF_CONTEXT re-check) and iface-remap.sh.
+# Args: $1 - PFCTX_CTX_POLICY (enabled|disabled|invalid|absent|unreadable),
+#       $2 - PFCTX_CTX_LOG_LEVEL (off|error|warn|info|debug|unset|invalid|"").
+# Side effects: sets non-exported _pfctx_log_level when policy is enabled or disabled. Returns: 0.
+pfctx_loglevel_apply_inproc() {
+    case "${1:-}" in
+        enabled)
+            case "${2:-}" in
+                off)   _pfctx_log_level="OFF" ;;
+                error) _pfctx_log_level="ERROR" ;;
+                warn)  _pfctx_log_level="WARN" ;;
+                info)  _pfctx_log_level="INFO" ;;
+                debug) _pfctx_log_level="DEBUG" ;;
+                unset) _pfctx_log_level="DEFAULT" ;;
+                *)     _pfctx_log_level="INFO" ;;
+            esac
+            ;;
+        disabled)
+            _pfctx_log_level="DEFAULT"
+            ;;
+        *)
+            ;;
+    esac
+    return 0
+}
+
+# Atomically save a valid uppercase log level to ${PFCTX_LOGLEVEL_FILE:-/etc/context.d/loglevel} (mode 0644).
+# Leaves matching regular files untouched (0 forks, mode not re-checked); refuses non-regular targets untouched.
+# Args: $1 - uppercase level (OFF|ERROR|WARN|INFO|DEBUG).
+# Returns: 0 on success or already matching, 1 on invalid target or write error.
+pfctx_loglevel_save() {
+    _pls_want="${1:-}"
+    case "$_pls_want" in
+        OFF|ERROR|WARN|INFO|DEBUG) ;;
+        *) return 1 ;;
+    esac
+    _pls_f="${PFCTX_LOGLEVEL_FILE:-/etc/context.d/loglevel}"
+    [ -n "$_pls_f" ] || return 1
+    if [ -L "$_pls_f" ] || { [ -e "$_pls_f" ] && [ ! -f "$_pls_f" ]; }; then
+        return 1
+    fi
+    if _pfctx_loglevel_read && [ "$_plr_val" = "$_pls_want" ]; then
+        return 0
+    fi
+    _pls_dir=$(dirname -- "$_pls_f" 2>/dev/null) || return 1
+    [ -d "$_pls_dir" ] && [ ! -L "$_pls_dir" ] || return 1
+    _pls_tmp=$(umask 022 && mktemp "${_pls_dir}/.loglevel.$$.XXXXXX" 2>/dev/null) || return 1
+    if ! printf '%s\n' "$_pls_want" > "$_pls_tmp" 2>/dev/null \
+        || ! chmod 0644 "$_pls_tmp" 2>/dev/null \
+        || [ -L "$_pls_f" ] || { [ -e "$_pls_f" ] && [ ! -f "$_pls_f" ]; } \
+        || ! mv -f "$_pls_tmp" "$_pls_f" 2>/dev/null; then
+        rm -f "$_pls_tmp" 2>/dev/null || true
+        return 1
+    fi
+    return 0
+}
+
+# Remove ${PFCTX_LOGLEVEL_FILE:-/etc/context.d/loglevel} if it is a regular non-symlink file.
+# Already absent -> returns 0 with 0 external processes; non-regular target -> untouched and returns 1.
+# Args: none. Returns: 0 if absent or removed, 1 on non-regular target or removal failure.
+pfctx_loglevel_remove() {
+    _plrm_f="${PFCTX_LOGLEVEL_FILE:-/etc/context.d/loglevel}"
+    [ -n "$_plrm_f" ] || return 1
+    if [ ! -e "$_plrm_f" ] && [ ! -L "$_plrm_f" ]; then
+        return 0
+    fi
+    if [ -L "$_plrm_f" ] || [ ! -f "$_plrm_f" ]; then
+        return 1
+    fi
+    rm -f "$_plrm_f" 2>/dev/null && [ ! -e "$_plrm_f" ] && [ ! -L "$_plrm_f" ]
+}
+
+# Format, redact and append one structured log record without level filtering.
+# Used by pfctx_log after passing the level filter and by ContextOnly for unfiltered loglevel I/O warnings.
+# Args: $1 - level (INFO|WARN|ERROR|DEBUG), $2 - module name, $3 - result, $4 - rc, $5... - message. Returns: 0.
+_pfctx_log_emit() {
     _pl_lvl="${1:-INFO}"
     case "$_pl_lvl" in
         INFO|WARN|ERROR|DEBUG) ;;
         WARNING) _pl_lvl="WARN" ;;
         *) _pl_lvl="INFO" ;;
     esac
-    if [ "$_pl_lvl" = "DEBUG" ] && [ "${PFCTX_LOG_DEBUG:-0}" != "1" ]; then
-        return 0
-    fi
     _pl_mod="${2:-pfcontext}"
     _pl_res="${3:-OK}"
     case "$_pl_res" in
@@ -1142,6 +1300,54 @@ pfctx_log() {
         "$_pl_ts" "$_pl_lvl" "$_pl_ver" "$$" "$_pl_run" "$_pl_src" "$_pl_mod" "$_pl_res" "$_pl_rc" "$_pl_msg" \
         >> "$_pl_target" 2>/dev/null || true
     return 0
+}
+
+# Write a unified, redacted, single-line structured log record to ${LOG:-${PFCTX_LOG:-/var/log/context.log}}.
+# Format: YYYY-MM-DD HH:MM:SS [LEVEL] [pfcontext:VER] [PID:$$] [RUN:RUN_ID] [SRC:SRC] [MODULE] [RES:RESULT] [RC:CODE] message
+# Effective level priority (checked with shell builtins only; filtered records launch zero processes):
+#   1) in-process accepted context level (_pfctx_log_level, set by ContextOnly / iface-remap.sh);
+#   2) saved file ${PFCTX_LOGLEVEL_FILE:-/etc/context.d/loglevel} (read on every call, no cache);
+#   3) default: DEBUG when PFCTX_LOG_DEBUG=1, otherwise INFO.
+# Args: $1 - level (INFO|WARN|ERROR|DEBUG), $2 - module name, $3 - result (OK|CHANGED|UNCHANGED|SKIPPED|ERROR|PARTIAL|RECOVERED|DEFERRED),
+#       $4 - numeric return code, $5... - message text. Returns: 0.
+pfctx_log() {
+    _pl_lvl="${1:-INFO}"
+    case "$_pl_lvl" in
+        INFO|WARN|ERROR|DEBUG) ;;
+        WARNING) _pl_lvl="WARN" ;;
+        *) _pl_lvl="INFO" ;;
+    esac
+    case "${_pfctx_log_level:-}" in
+        OFF|ERROR|WARN|INFO|DEBUG)
+            _pl_eff="$_pfctx_log_level"
+            ;;
+        DEFAULT)
+            if [ "${PFCTX_LOG_DEBUG:-0}" = "1" ]; then
+                _pl_eff="DEBUG"
+            else
+                _pl_eff="INFO"
+            fi
+            ;;
+        *)
+            if _pfctx_loglevel_read; then
+                _pl_eff="$_plr_val"
+            elif [ "${PFCTX_LOG_DEBUG:-0}" = "1" ]; then
+                _pl_eff="DEBUG"
+            else
+                _pl_eff="INFO"
+            fi
+            ;;
+    esac
+    case "${_pl_eff}:${_pl_lvl}" in
+        OFF:*) return 0 ;;
+        ERROR:ERROR) ;;
+        ERROR:*) return 0 ;;
+        WARN:ERROR|WARN:WARN) ;;
+        WARN:*) return 0 ;;
+        INFO:DEBUG) return 0 ;;
+        INFO:*|DEBUG:*) ;;
+    esac
+    _pfctx_log_emit "$@"
 }
 
 # Return an NTP-skew-immune identifier for the current OS boot without relying on uptime/kern.boottime.
