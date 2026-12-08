@@ -2,7 +2,14 @@
 # =============================================================================
 # Script: pkg/pkg-post-install
 # Purpose: FreeBSD pkg(8) post-install lifecycle hook for pfcontext.
-#   1. Clears the regular non-symlink package busy marker ($PKG_ROOTDIR/var/run/pfcontext.pkg.busy).
+#   1. Reads the kind of installation (kind= written by pkg-pre-install of the same
+#      transaction, accepted only for a matching pkg_pid, pkg_start and boot_id), then
+#      clears the regular non-symlink package busy marker ($PKG_ROOTDIR/var/run/pfcontext.pkg.busy).
+#   1a. Only for a confirmed fresh installation: remembers the web GUI certificate and
+#      the SSH host keys (replaced once after the next boot by queue-runner.sh) and asks
+#      for the one-time DHCP cleanup. Upgrade (PKG_UPGRADE=true or a registered package)
+#      and unknown plan nothing and leave existing records as they are; the final
+#      message names the kind.
 #   2. Syncs packaged /usr/local/etc/newsyslog.conf.d/pfcontext.conf to
 #      $PKG_ROOTDIR/var/etc/newsyslog.conf.d/pfcontext.conf when /var/etc exists
 #      (refusing symlinks, atomic replacement).
@@ -14,7 +21,8 @@
 #      backups, network interfaces, SSH keys, or /etc/rc.initial.
 # Inputs:
 #   PKG_ROOTDIR (non-empty during staged pkg -r operations),
-#   PKG_UPGRADE ("true" on pkg upgrade),
+#   PKG_UPGRADE ("true" on pkg upgrade / pkg install -f: always upgrade),
+#   kind=, pkg_pid=, pkg_start=, boot_id= of $PKG_ROOTDIR/var/run/pfcontext.pkg.busy,
 #   PFCTX_PKG_NO_SERVICE_RELOAD ("1" to skip daemon restart/check),
 #   PFCTX_PKG_TEST_DAEMONS ("1" to run daemon restart/check against mock overrides in tests),
 #   PFCTX_DEVD_BIN, PFCTX_DEVD_CONF, PFCTX_DEVD_PID,
@@ -25,7 +33,9 @@
 # Dependencies:
 #   POSIX /bin/sh, kill, sleep, touch, tr, rm, cp, chmod, mv, mktemp.
 # Modified system files:
-#   Removes regular non-symlink $PKG_ROOTDIR/var/run/pfcontext.pkg.busy;
+#   Removes regular non-symlink $PKG_ROOTDIR/var/run/pfcontext.pkg.busy; on a confirmed
+#   fresh installation writes /etc/context.d/webgui.cert.installed, sshkeys.installed,
+#   dhcp.cleanup.pending and /var/run/pfcontext.cert.hold (under $PKG_ROOTDIR);
 #   syncs $PKG_ROOTDIR/var/etc/newsyslog.conf.d/pfcontext.conf (0644);
 #   touches /etc/cron.d and restarts devd (updates /var/run/devd.pid).
 # Side effects:
@@ -109,6 +119,42 @@ _ppi_pkg_ancestor() {
     printf '%s' "${PPID:-0}"
 }
 
+# Set _ppi_kind to the kind of this installation decided by pkg-pre-install of the same
+# transaction (kind= in $_busy_file); must run before _ppi_clear_busy removes the file.
+# The record is accepted only when it is a regular non-symlink file owned by the effective
+# user of this hook (root on pfSense; pfSense may mount varrun with mode 1777), its pkg_pid is the
+# pkg process of this hook, its pkg_start is non-empty and equals that process's start
+# time, and its boot_id equals the current one. On pfSense boot_id is usually the
+# constant "varrun" and proves nothing by itself; the PID and start time do. A missing,
+# damaged or foreign record (another or an interrupted transaction) gives unknown: no
+# decision is kept between operations and nothing is resumed. PKG_UPGRADE=true is always
+# upgrade. Args: none. Output: sets _ppi_kind (fresh|upgrade|unknown). Returns: 0.
+_ppi_read_kind() {
+    _ppi_kind="unknown"
+    if [ "${PKG_UPGRADE:-}" = "true" ]; then
+        _ppi_kind="upgrade"
+        return 0
+    fi
+    # Only pkg-pre-install of this transaction, running as the same user, writes the record;
+    # a file of another owner (e.g. in a world-writable varrun) is not accepted.
+    # shellcheck disable=SC3067 # FreeBSD /bin/sh test(1) and dash support -O; were it missing,
+    # the test fails and the kind stays unknown (nothing planned), never fresh.
+    [ -f "$_busy_file" ] && [ ! -L "$_busy_file" ] && [ -O "$_busy_file" ] || return 0
+    _prdk_kind=$(_ppi_read_field "$_busy_file" "kind")
+    _prdk_pid=$(_ppi_read_field "$_busy_file" "pkg_pid")
+    _prdk_start=$(_ppi_read_field "$_busy_file" "pkg_start")
+    _prdk_bid=$(_ppi_read_field "$_busy_file" "boot_id")
+    _prdk_owner=$(_ppi_pkg_ancestor)
+    [ -n "$_prdk_pid" ] && [ "$_prdk_pid" = "$_prdk_owner" ] && [ -n "$_prdk_start" ] || return 0
+    _prdk_now=$(TZ=UTC LC_ALL=C ps -o lstart= -p "$_prdk_owner" 2>/dev/null | awk '{$1=$1; print}')
+    [ "$_prdk_start" = "$_prdk_now" ] || return 0
+    [ -n "$_prdk_bid" ] && [ "$_prdk_bid" = "$(_ppi_boot_id)" ] || return 0
+    case "$_prdk_kind" in
+        fresh|upgrade) _ppi_kind="$_prdk_kind" ;;
+    esac
+    return 0
+}
+
 _ppi_clear_busy() {
     [ -f "$_busy_file" ] && [ ! -L "$_busy_file" ] || return 0
     _pcb_ep=$(_ppi_read_field "$_busy_file" "pkg_pid")
@@ -131,6 +177,7 @@ _ppi_clear_busy() {
     return 0
 }
 
+_ppi_read_kind
 _ppi_clear_busy
 
 # Verify that live PID $1 actually belongs to expected daemon $2 (and optional custom binary $3)
@@ -570,9 +617,10 @@ _ppi_install_boot_hook() {
 }
 
 # Ask queue-runner.sh for the one-time cleanup of the installer default LAN DHCP server
-# on a fresh installation only (never on upgrade, never twice). Args: none. Returns: 0.
+# on a confirmed fresh installation only (never on upgrade or an unknown kind, never twice).
+# Args: none. Returns: 0.
 _ppi_request_dhcp_cleanup() {
-    [ "${PKG_UPGRADE:-}" != "true" ] || return 0
+    [ "$_ppi_kind" = "fresh" ] || return 0
     _prd_dir="${_root}/etc/context.d"
     [ -d "$_prd_dir" ] && [ ! -L "$_prd_dir" ] || return 0
     _prd_pending="${_prd_dir}/dhcp.cleanup.pending"
@@ -582,23 +630,62 @@ _ppi_request_dhcp_cleanup() {
     return 0
 }
 
-# On a fresh installation remember the web GUI certificate (SHA-256 of its stored text), so
+# On a confirmed fresh installation, say which record was not made and why, so that an
+# image is not taken with an incomplete set (pfcontext-golden-image --check refuses it).
+# Args: $1 - what (e.g. "the web GUI certificate was"), $2 - reason. Output: stderr. Returns: 0.
+_ppi_not_recorded() {
+    printf '%s\n' "pfcontext: WARNING: $1 not recorded ($2); it will not be replaced after the next boot. Before taking an image of this VM, run 'pfcontext-golden-image --check'." >&2
+    return 0
+}
+
+# A record or the hold marker may be written only to a path that is absent or a regular file:
+# a directory would take the published file inside it (mv), and opening a fifo for writing
+# blocks without a reader. Args: $1 - path. Returns: 0 if it exists and is not a regular file.
+_ppi_not_regular() {
+    if [ -L "$1" ]; then
+        return 0
+    fi
+    [ -e "$1" ] && [ ! -f "$1" ]
+}
+
+# On a confirmed fresh installation remember the web GUI certificate (SHA-256 of its stored text), so
 # queue-runner.sh replaces it on a later boot, e.g. in every VM deployed from this image.
 # config.xml is only read. Args: none. Returns: 0.
 _ppi_remember_gui_cert() {
-    [ "${PKG_UPGRADE:-}" != "true" ] || return 0
+    [ "$_ppi_kind" = "fresh" ] || return 0
     _prc_dir="${_root}/etc/context.d"
     _prc_xml="${_root}/cf/conf/config.xml"
     _prc_state="${_prc_dir}/webgui.cert.installed"
     _prc_hold="${_root}/var/run/pfcontext.cert.hold"
-    [ -d "$_prc_dir" ] && [ ! -L "$_prc_dir" ] && [ -f "$_prc_xml" ] && [ ! -L "$_prc_state" ] || return 0
+    if [ ! -d "$_prc_dir" ] || [ -L "$_prc_dir" ]; then
+        _ppi_not_recorded "the web GUI certificate was" "${_prc_dir} is missing or a symlink"
+        return 0
+    fi
+    if [ ! -f "$_prc_xml" ]; then
+        _ppi_not_recorded "the web GUI certificate was" "${_prc_xml} is missing"
+        return 0
+    fi
+    if [ -L "$_prc_state" ]; then
+        _ppi_not_recorded "the web GUI certificate was" "${_prc_state} is a symlink"
+        return 0
+    fi
+    for _prc_p in "$_prc_state" "$_prc_hold"; do
+        if _ppi_not_regular "$_prc_p"; then
+            _ppi_not_recorded "the web GUI certificate was" "${_prc_p} is not a regular file"
+            return 0
+        fi
+    done
     _prc_crt=""
     _prc_ref=$(xml sel -t -v /pfsense/system/webgui/ssl-certref "$_prc_xml" 2>/dev/null) || _prc_ref=""
     case "$_prc_ref" in
         ''|*[!A-Za-z0-9]*) ;;
         *) _prc_crt=$(xml sel -t -v "/pfsense/cert[refid='${_prc_ref}']/crt" "$_prc_xml" 2>/dev/null) || _prc_crt="" ;;
     esac
-    if [ -n "$_prc_crt" ] && mkdir -p "${_root}/var/run" 2>/dev/null && [ ! -L "$_prc_hold" ] && : > "$_prc_hold"; then
+    if [ -z "$_prc_crt" ]; then
+        _ppi_not_recorded "the web GUI certificate was" "no certificate for system/webgui/ssl-certref in config.xml"
+        return 0
+    fi
+    if mkdir -p "${_root}/var/run" 2>/dev/null && [ ! -L "$_prc_hold" ] && : > "$_prc_hold"; then
         _prc_sum=""
         if command -v sha256 >/dev/null 2>&1; then
             _prc_sum=$(printf '%s' "$_prc_crt" | sha256 -q 2>/dev/null)
@@ -610,21 +697,46 @@ _ppi_remember_gui_cert() {
             return 0
         fi
     fi
-    printf '%s\n' "pfcontext: WARNING: could not remember the web GUI certificate; it will not be replaced automatically." >&2
+    _ppi_not_recorded "the web GUI certificate was" "the hold marker or the record could not be written"
     return 0
 }
 
-# On a fresh installation remember the SSH host keys (SHA-256 of each public key file), so
+# On a confirmed fresh installation remember the SSH host keys (SHA-256 of each public key file), so
 # queue-runner.sh replaces them on a later boot. The record is made even without any key:
-# keys created before that boot (on the image) are then replaced too. Args: none. Returns: 0.
+# keys created before that boot (on the image) are then replaced too. A key without a usable
+# sum keeps the "unknown" placeholder (it is not replaced) and is named in a warning; the
+# success message names only recorded keys. The record is published atomically (see below).
+# Args: none. Returns: 0.
 _ppi_remember_ssh_keys() {
-    [ "${PKG_UPGRADE:-}" != "true" ] || return 0
+    [ "$_ppi_kind" = "fresh" ] || return 0
     _prk_dir="${_root}/etc/context.d"
     _prk_state="${_prk_dir}/sshkeys.installed"
     _prk_hold="${_root}/var/run/pfcontext.cert.hold"
-    [ -d "$_prk_dir" ] && [ ! -L "$_prk_dir" ] && [ ! -L "$_prk_state" ] || return 0
+    if [ ! -d "$_prk_dir" ] || [ -L "$_prk_dir" ]; then
+        _ppi_not_recorded "the SSH host keys were" "${_prk_dir} is missing or a symlink"
+        return 0
+    fi
+    if [ -L "$_prk_state" ]; then
+        _ppi_not_recorded "the SSH host keys were" "${_prk_state} is a symlink"
+        return 0
+    fi
+    for _prk_p in "$_prk_state" "$_prk_hold"; do
+        if _ppi_not_regular "$_prk_p"; then
+            _ppi_not_recorded "the SSH host keys were" "${_prk_p} is not a regular file"
+            return 0
+        fi
+    done
+    # The lines are collected in a temporary file in the same directory (0600 from mktemp) and
+    # published with mv only when all of them were written: a failed write or mv leaves neither an
+    # incomplete record nor the temporary file, and an earlier record stays as it was. Readers
+    # (queue-runner.sh, pfcontext-golden-image, pkg-pre-deinstall) use only the exact name.
+    _prk_tmp=""
     if mkdir -p "${_root}/var/run" 2>/dev/null && [ ! -L "$_prk_hold" ] && : > "$_prk_hold" \
-        && ( umask 077 && : > "$_prk_state" ) 2>/dev/null; then
+        && _prk_tmp=$( umask 077 && mktemp "${_prk_dir}/.sshkeys.installed.XXXXXX" 2>/dev/null ) \
+        && [ -n "$_prk_tmp" ]; then
+        _prk_ok=""
+        _prk_bad=""
+        _prk_wfail=""
         for _prk_t in rsa ecdsa ed25519; do
             _prk_pub="${_root}/etc/ssh/ssh_host_${_prk_t}_key.pub"
             [ -f "$_prk_pub" ] && [ ! -L "$_prk_pub" ] || continue
@@ -634,13 +746,42 @@ _ppi_remember_ssh_keys() {
             elif command -v sha256sum >/dev/null 2>&1; then
                 _prk_sum=$(sha256sum < "$_prk_pub" 2>/dev/null | awk '{print $1}')
             fi
-            # Without a usable sum, a placeholder keeps the key from being replaced.
-            printf '%s %s\n' "$_prk_t" "${_prk_sum:-unknown}" >> "$_prk_state"
+            # Only a 64-digit hex sum is usable; anything else becomes the placeholder.
+            case "$_prk_sum" in
+                *[!0-9a-f]*) _prk_sum="" ;;
+            esac
+            [ "${#_prk_sum}" -eq 64 ] || _prk_sum=""
+            # Without a usable sum, a placeholder keeps the key from being replaced
+            # (queue-runner.sh replaces only a key whose sum matches the record).
+            if ! printf '%s %s\n' "$_prk_t" "${_prk_sum:-unknown}" >> "$_prk_tmp" 2>/dev/null; then
+                _prk_wfail=1
+                break
+            fi
+            if [ -n "$_prk_sum" ]; then
+                _prk_ok="${_prk_ok}${_prk_ok:+ }${_prk_t}"
+            else
+                _prk_bad="${_prk_bad}${_prk_bad:+ }${_prk_t}"
+            fi
         done
-        echo "pfcontext: the current SSH host keys will be replaced after the next boot."
+        if [ -n "$_prk_wfail" ] || ! mv -f "$_prk_tmp" "$_prk_state" 2>/dev/null; then
+            rm -f "$_prk_tmp" 2>/dev/null
+            _ppi_not_recorded "the SSH host keys were" "the record could not be written or published"
+            return 0
+        fi
+        for _prk_t in $_prk_bad; do
+            _ppi_not_recorded "the SSH host key ${_prk_t} was" "its checksum could not be computed"
+        done
+        # No key yet (the record is still made, see above) or all keys recorded: the usual message;
+        # with a type not recorded, the success message names only the recorded types.
+        if [ -z "$_prk_bad" ]; then
+            echo "pfcontext: the current SSH host keys will be replaced after the next boot."
+        elif [ -n "$_prk_ok" ]; then
+            echo "pfcontext: the current SSH host keys (${_prk_ok}) will be replaced after the next boot."
+        fi
         return 0
     fi
-    printf '%s\n' "pfcontext: WARNING: could not remember the SSH host keys; they will not be replaced automatically." >&2
+    [ -z "$_prk_tmp" ] || rm -f "$_prk_tmp" 2>/dev/null
+    _ppi_not_recorded "the SSH host keys were" "the hold marker or the record could not be written"
     return 0
 }
 
@@ -660,10 +801,18 @@ if [ "$_daemon_err" -ne 0 ]; then
     exit 1
 fi
 
-if [ "${PKG_UPGRADE:-}" = "true" ]; then
-    echo "pfcontext: upgrade complete. config.xml, locks, logs, backups, SSH keys, and /etc/rc.initial were left untouched."
-else
-    echo "pfcontext: installation complete via /usr/local/etc/rc.d/pfcontext.sh. config.xml, locks, logs, backups, SSH keys, and /etc/rc.initial were left untouched."
-fi
+case "$_ppi_kind" in
+    upgrade)
+        echo "pfcontext: upgrade complete. config.xml, locks, logs, backups, SSH keys, and /etc/rc.initial were left untouched."
+        ;;
+    fresh)
+        echo "pfcontext: installation complete via /usr/local/etc/rc.d/pfcontext.sh. config.xml, locks, logs, backups, SSH keys, and /etc/rc.initial were left untouched."
+        ;;
+    *)
+        echo "pfcontext: installation complete via /usr/local/etc/rc.d/pfcontext.sh, but a new installation was not confirmed: the web GUI certificate, SSH host keys and DHCP settings were left as they are."
+        echo "pfcontext: if this VM is a template being prepared as an image, run 'pfcontext-golden-image --check'; only on such a template repeat the installation if it reports missing records: pkg delete -y pfcontext, then pkg add <package>."
+        echo "pfcontext: On a working VM do not repeat it: that is a new installation and replaces the SSH host keys and the web GUI certificate after the next boot."
+        ;;
+esac
 
 exit 0

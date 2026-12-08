@@ -10,7 +10,7 @@ On pfSense CE 2.9.x, as `root`:
 
 ```sh
 pkg install -y xmlstarlet
-pkg add https://github.com/gohostkz/pfcontext/releases/download/v0.5.09/pfcontext-0.5.09-freebsd16.pkg
+pkg add https://github.com/gohostkz/pfcontext/releases/download/v0.5.10/pfcontext-0.5.10-freebsd16.pkg
 ```
 
 Contextualization runs at the next boot; to run it now: `/etc/context.d/ContextOnly`.
@@ -45,7 +45,7 @@ All variables and their values: [pfSense/CONTEXT.md](pfSense/CONTEXT.md).
 
 ## Status
 
-0.5.09 passes 571 automated tests. On pfSense CE 2.9.2, `PF_CONTEXT=NO`/`YES` was checked on one clone with builds of the 0.5.09 code; the upgrade from 0.5.04 and the first start of a clone from a template were checked with 0.5.08. What was checked on pfSense CE 2.9.2, and what was not, is in [RELEASE_NOTES.md](RELEASE_NOTES.md#verification) and [pfSense/ROADMAP.md](pfSense/ROADMAP.md).
+0.5.10 passes 579 automated tests. On pfSense CE 2.9.2 the released package was upgraded from 0.5.04, reinstalled and installed anew on one VM; `PF_CONTEXT=NO`/`YES` was checked with builds of the 0.5.09 code, the first start of a clone from a template with 0.5.08. What was checked on pfSense CE 2.9.2, and what was not, is in [RELEASE_NOTES.md](RELEASE_NOTES.md#verification) and [pfSense/ROADMAP.md](pfSense/ROADMAP.md).
 
 ## Build and test
 

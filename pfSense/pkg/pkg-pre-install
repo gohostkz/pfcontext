@@ -6,18 +6,24 @@
 #      pfctl_off by atomically creating $PKG_ROOTDIR/var/run/pfcontext.pkg.busy
 #      and waiting for active run/resize/boot locks to release (without ever
 #      deleting lock files); aborts transaction if a lock remains held.
-#   2. Detects legacy manual /etc/rc.initial hooks without modifying them,
+#   2. Decides the kind of installation (fresh, upgrade, unknown) from PKG_UPGRADE and
+#      the pkg(8) registration of pfcontext, and records it as kind= in pfcontext.pkg.busy
+#      for pkg-post-install of the same transaction (only "fresh" plans the certificate,
+#      SSH host key and DHCP records there). The kind is never kept between operations.
+#   3. Detects legacy manual /etc/rc.initial hooks without modifying them,
 #      cleans stale regular /var/run/contextallrun_started, and warns when
-#      migrating manual installs lacking /etc/context.d/firstboot.
+#      migrating manual installs lacking /etc/context.d/firstboot (fresh and unknown).
 # Inputs:
 #   PKG_ROOTDIR (rootdir for staged/chrooted pkg -r operations),
-#   PKG_UPGRADE ("true" on pkg upgrade),
+#   PKG_UPGRADE ("true" on pkg upgrade / pkg install -f; unset for pkg add and pkg add -f),
+#   PKG_DBDIR (exported by pkg(8) when set with -o; read by the nested pkg query),
 #   PFCTX_PKG_WAIT_TIMEOUT (max seconds to wait for active locks; default 30).
 # Outputs / Exit codes:
-#   0 - safe to proceed with package file extraction
+#   0 - safe to proceed with package file extraction (also when the kind is unknown)
 #   1 - active pfcontext lock timed out or unsafe symlink at /var/run/pfcontext.pkg.busy
 # Dependencies:
-#   POSIX /bin/sh, grep, rm, mktemp, mv, date, sleep, lockf or flock or php.
+#   POSIX /bin/sh, grep, rm, mktemp, mv, date, sleep, lockf or flock or php;
+#   pkg-static or pkg and timeout(1) for the registration query (missing: kind unknown).
 # Modified system files:
 #   Creates $PKG_ROOTDIR/var/run/pfcontext.pkg.busy; removes only regular
 #   non-symlink $PKG_ROOTDIR/var/run/contextallrun_started. Never touches
@@ -26,7 +32,11 @@
 #   Blocks new ContextOnly/ResizeZfs/queue-runner/pfctl_off launches until
 #   pkg-post-install removes pfcontext.pkg.busy (or pkg process exits).
 # FreeBSD / pfSense specifics:
-#   Executed by pkg(8) under /bin/sh with PKG_ROOTDIR and PKG_UPGRADE set.
+#   Executed by pkg(8) under /bin/sh with PKG_ROOTDIR and PKG_UPGRADE set. The query
+#   `pkg-static [-r root] query '%n' pfcontext xmlstarlet` runs under
+#   `timeout -k 2 10` (pfSense itself uses /usr/bin/timeout -k in rc.bootup); on pfSense
+#   boot_id is usually the constant "varrun", so pkg_pid and pkg_start identify the
+#   transaction.
 # =============================================================================
 
 set -u
@@ -146,6 +156,61 @@ _ppi_pkg_ancestor() {
     printf '%s' "${PPID:-0}"
 }
 
+# Decide the kind of this installation before any file is extracted and set _ppi_kind:
+#   upgrade - PKG_UPGRADE=true, or pfcontext is already registered in pkg(8);
+#   fresh   - the query succeeded and pfcontext is not registered;
+#   unknown - anything else (no pkg, no timeout(1), error, timeout, unexpected output).
+# pkg(8) sets PKG_UPGRADE only for pkg upgrade / pkg install -f, never for pkg add or
+# pkg add -f, so the registration is asked for. The query reads the database of this
+# operation: pkg -r <PKG_ROOTDIR> for a staged root, PKG_DBDIR as exported by pkg(8) to the
+# hook. A separate pkg process run from pre-install sees the registration as it was before
+# this operation (checked with pkg 2.9.3: add, add -f, upgrade, install -f, delete + add).
+# xmlstarlet is a required dependency of pfcontext, so it is registered before this hook
+# runs: its line proves that the database was read. pkg query exits 1 both for "no such
+# package" and for a database error, so only rc=0 with the exact lines decides. The query
+# runs under timeout(1) with a forced kill (FreeBSD and pfSense use /usr/bin/timeout -k)
+# and never fails the hook: on any doubt the result is unknown and nothing is planned.
+# Args: none. Output: sets _ppi_kind and _ppi_kind_why (reason for unknown). Returns: 0.
+_ppi_install_kind() {
+    _ppi_kind="unknown"
+    _ppi_kind_why=""
+    if [ "${PKG_UPGRADE:-}" = "true" ]; then
+        _ppi_kind="upgrade"
+        return 0
+    fi
+    _pik_bin=$(command -v pkg-static 2>/dev/null || command -v pkg 2>/dev/null) || _pik_bin=""
+    case "$_pik_bin" in
+        /*) ;;
+        *) _ppi_kind_why="pkg-static and pkg were not found"; return 0 ;;
+    esac
+    _pik_to=$(command -v timeout 2>/dev/null) || _pik_to=""
+    case "$_pik_to" in
+        /*) ;;
+        *) _ppi_kind_why="timeout(1) was not found"; return 0 ;;
+    esac
+    _pik_rc=0
+    if [ -n "$_root" ]; then
+        _pik_out=$("$_pik_to" -k 2 10 "$_pik_bin" -r "$_root" query '%n' pfcontext xmlstarlet </dev/null 2>/dev/null) || _pik_rc=$?
+    else
+        _pik_out=$("$_pik_to" -k 2 10 "$_pik_bin" query '%n' pfcontext xmlstarlet </dev/null 2>/dev/null) || _pik_rc=$?
+    fi
+    if [ "$_pik_rc" -ne 0 ]; then
+        _ppi_kind_why="pkg query failed or timed out (exit ${_pik_rc})"
+        return 0
+    fi
+    case "$_pik_out" in
+        xmlstarlet) _ppi_kind="fresh" ;;
+        "pfcontext
+xmlstarlet"|"xmlstarlet
+pfcontext") _ppi_kind="upgrade" ;;
+        *) _ppi_kind_why="unexpected pkg query output" ;;
+    esac
+    return 0
+}
+
+# Atomically create $_busy_file for this transaction (pkg_pid, pkg_start, boot_id and the
+# kind decided by _ppi_install_kind); refuse when another live pkg transaction holds it.
+# Args: none. Returns: 0 on success, 1 on refusal or write error. Sets _ppi_own_busy.
 _ppi_set_busy() {
     _ppi_own_busy=0
     if [ ! -e "$_varrun" ] && [ ! -L "$_varrun" ]; then
@@ -174,7 +239,7 @@ _ppi_set_busy() {
     fi
     _psb_now=$(date +%s 2>/dev/null || echo 0)
     _psb_tmp=$(umask 077 && mktemp "${_varrun}/.pfctx_busy.XXXXXX" 2>/dev/null) || return 1
-    if ! printf 'pkg_pid=%s\npkg_start=%s\nphase=%s\ncreated_at=%s\nboot_id=%s\n' "$_psb_owner" "$_psb_start" "${PKG_UPGRADE:-install}" "$_psb_now" "$_psb_bid" > "$_psb_tmp" 2>/dev/null; then
+    if ! printf 'pkg_pid=%s\npkg_start=%s\nphase=%s\ncreated_at=%s\nboot_id=%s\nkind=%s\n' "$_psb_owner" "$_psb_start" "${PKG_UPGRADE:-install}" "$_psb_now" "$_psb_bid" "$_ppi_kind" > "$_psb_tmp" 2>/dev/null; then
         rm -f "$_psb_tmp" 2>/dev/null || true
         return 1
     fi
@@ -185,6 +250,11 @@ _ppi_set_busy() {
     _ppi_own_busy=1
     return 0
 }
+
+_ppi_install_kind
+if [ "$_ppi_kind" = "unknown" ]; then
+    printf '%s\n' "pfcontext: NOTICE: could not confirm whether pfcontext is already installed (${_ppi_kind_why}); the web GUI certificate, SSH host keys and DHCP settings will be left as they are." >&2
+fi
 
 if ! _ppi_set_busy; then
     printf '%s\n' "pfcontext: ERROR: unable to create package busy marker ${_busy_file}." >&2
@@ -220,7 +290,8 @@ if [ -f "$_legacy_marker" ] && [ ! -L "$_legacy_marker" ]; then
 fi
 
 # Protect previously initialized VMs migrating from pre-pkg manual installs (no firstboot file yet).
-if [ "${PKG_UPGRADE:-}" != "true" ] && [ -f "$_legacy_ctx" ] && [ -f "$_cfg_xml" ] && [ ! -e "$_firstboot" ] && [ ! -L "$_firstboot" ]; then
+# Not for a registered package (upgrade): its files are the package's own, not a manual copy.
+if [ "$_ppi_kind" != "upgrade" ] && [ -f "$_legacy_ctx" ] && [ -f "$_cfg_xml" ] && [ ! -e "$_firstboot" ] && [ ! -L "$_firstboot" ]; then
     printf '%s\n' "pfcontext: NOTICE: existing manual pfcontext files detected without /etc/context.d/firstboot." >&2
     printf '%s\n' "pfcontext: If this VM is already initialized, run 'touch /etc/context.d/firstboot' before rebooting." >&2
 fi

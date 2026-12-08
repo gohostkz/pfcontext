@@ -12,7 +12,7 @@ Ready packages are in [`packages/`](../packages/) and in the GitHub release asse
 
 ```sh
 pkg install -y xmlstarlet
-VERSION=0.5.09   # the version to install
+VERSION=0.5.10   # the version to install
 pkg add "https://github.com/gohostkz/pfcontext/releases/download/v${VERSION}/pfcontext-${VERSION}-freebsd16.pkg"
 ```
 
@@ -25,7 +25,7 @@ pkg add "https://github.com/gohostkz/pfcontext/releases/download/v${VERSION}/pfc
 
 `OLD_PKG` is the path or URL of the older `pfcontext-<version>-freebsd16.pkg`.
 
-Keep `PKG_UPGRADE=true` in these two commands: without it `pkg add -f` acts as a new installation: the next boot replaces the SSH host keys and a `GUI default` web GUI certificate; a VM without `dhcp.cleanup.done` can also get the first-installation DHCP cleanup. Do not set it for the first installation.
+Keep `PKG_UPGRADE=true` in these two commands: they are right for any package version. `pkg add -f` runs the scripts of the package being installed, and `pkg(8)` sets `PKG_UPGRADE` only for `pkg upgrade` and `pkg install -f`. The scripts of 0.5.09 and older treat every `pkg add`/`pkg add -f` without the variable as a new installation: the next boot replaces the SSH host keys and a `GUI default` web GUI certificate, and a VM without `dhcp.cleanup.done` can also get the first-installation DHCP cleanup; with these packages the variable is required. Packages newer than 0.5.09 also find an already installed `pfcontext` themselves (they ask `pkg(8)` whether it is registered), so they replace nothing even without the variable, also on `pkg add` of a newer package without `-f`; an installation whose kind they cannot confirm plans nothing either, with a notice. Do not set it for the first installation: only a confirmed new installation remembers the certificate and SSH host keys for the clones of an image. `pkg delete` followed by `pkg add` is a new installation.
 
 After an install, upgrade or rollback: `pkg info pfcontext && cat /etc/context.d/VERSION`.
 
@@ -38,7 +38,7 @@ Two steps on the template VM, as `root`. Do **not** reboot the template between 
 ```sh
 pkg delete -y pfcontext     # skip if not installed
 pkg install -y xmlstarlet
-VERSION=0.5.09   # the version to install
+VERSION=0.5.10   # the version to install
 pkg add "https://github.com/gohostkz/pfcontext/releases/download/v${VERSION}/pfcontext-${VERSION}-freebsd16.pkg"
 ```
 

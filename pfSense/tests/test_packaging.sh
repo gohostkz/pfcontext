@@ -3,7 +3,8 @@
 # for pfSense CE 2.9.x (FreeBSD:16:amd64),
 # devd/cron restart & health verification (never SIGHUP devd), pkg vs runtime
 # race protection, lock/config/log/backup preservation, safe PFCTL=NO removal,
-# and AGENTS.md compliance (30 cases).
+# AGENTS.md compliance and the kind of installation passed from pkg-pre-install to
+# pkg-post-install (38 cases).
 set -u
 
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
@@ -1538,52 +1539,170 @@ t27() {
     _t27_post true && cmp -s "$_d/mine" "$_h" && _t27_pre "" && cmp -s "$_d/mine" "$_h"
 }
 
+# ---------------------------------------------------------------- 28-30, 32-36 helpers
+# pkg-pre-install asks `pkg-static query '%n' pfcontext xmlstarlet` whether pfcontext is
+# already registered and passes the kind of installation (fresh, upgrade, unknown) to
+# pkg-post-install of the same transaction through pfcontext.pkg.busy. These helpers run
+# both hooks from this shell (one "transaction": same parent PID and start time) with a
+# fake pkg-static in front of PATH.
+
+# Write a fake pkg-static into a bin dir. It appends its arguments to <bin>/args.
+# Args: $1 - bin dir, $2 - mode: fresh|registered|error|timeout|empty|onlypf|extra|partial.
+# Returns: 0. Side effects: creates $1/pkg-static (and $1/xml when xmlstarlet is found).
+pkgq_fake() {
+    mkdir -p "$1"
+    case "$2" in
+        fresh) _pqf_body='printf "xmlstarlet\n"' ;;
+        registered) _pqf_body='printf "pfcontext\nxmlstarlet\n"' ;;
+        error) _pqf_body='echo "pkg-static: sqlite error while executing" >&2; exit 1' ;;
+        timeout) _pqf_body="trap '' TERM; while :; do sleep 1; done" ;;
+        empty) _pqf_body='exit 0' ;;
+        onlypf) _pqf_body='printf "pfcontext\n"' ;;
+        extra) _pqf_body='printf "xmlstarlet\nfoo\n"' ;;
+        partial) _pqf_body='printf "xmlstarlet\n"; exit 1' ;;
+        *) return 1 ;;
+    esac
+    {
+        printf '#!/bin/sh\n'
+        printf 'printf "%%s\\n" "$*" >> "%s/args"\n' "$1"
+        printf '%s\n' "$_pqf_body"
+    } > "$1/pkg-static"
+    chmod 0755 "$1/pkg-static"
+    _pqf_xml=$(command -v xml || command -v "${XMLSTARLET_BINARY:-xmlstarlet}" || true)
+    [ -z "$_pqf_xml" ] || [ -e "$1/xml" ] || ln -s "$_pqf_xml" "$1/xml"
+    return 0
+}
+
+# Run pkg-pre-install only. Args: $1 - root, $2 - bin dir, $3 - PKG_UPGRADE value.
+# Output: $1.pre.log. Returns: hook exit code.
+pkgq_pre() {
+    PATH="$2:$PATH" PKG_ROOTDIR="$1" PKG_UPGRADE="$3" \
+        sh "$SRC_DIR/pkg/pkg-pre-install" pfcontext PRE-INSTALL > "$1.pre.log" 2>&1
+}
+
+# Run pkg-post-install only. Args: $1 - root, $2 - bin dir, $3 - PKG_UPGRADE value.
+# Output: $1.post.log. Returns: hook exit code.
+pkgq_post() {
+    PATH="$2:$PATH" PKG_ROOTDIR="$1" PKG_UPGRADE="$3" PFCTX_PKG_NO_SERVICE_RELOAD=1 \
+        sh "$SRC_DIR/pkg/pkg-post-install" pfcontext POST-INSTALL > "$1.post.log" 2>&1
+}
+
+# Run pkg-pre-install then pkg-post-install as one transaction of this shell.
+# Args: as pkgq_pre. Returns: 0 if both hooks succeeded.
+pkgq_txn() {
+    pkgq_pre "$@" && pkgq_post "$@"
+}
+
+# Make an isolated root with config.xml (GUI certificate CRTDATA) and an SSH host key.
+# Args: $1 - root. Returns: 0.
+pkgq_root() {
+    rm -rf "$1" "$1.pre.log" "$1.post.log"
+    mkdir -p "$1/etc/context.d" "$1/etc/ssh" "$1/var/run" "$1/cf/conf"
+    printf '<pfsense><system><webgui><ssl-certref>abc</ssl-certref></webgui></system><cert><refid>abc</refid><crt>CRTDATA</crt></cert></pfsense>\n' > "$1/cf/conf/config.xml"
+    printf 'PUBKEY\n' > "$1/etc/ssh/ssh_host_ed25519_key.pub"
+}
+
+# Succeeds if none of the installation records, the hold marker or the DHCP request exist.
+# Args: $1 - root. Returns: 0/1.
+pkgq_no_records() {
+    [ ! -e "$1/etc/context.d/webgui.cert.installed" ] && [ ! -e "$1/etc/context.d/sshkeys.installed" ] \
+        && [ ! -e "$1/var/run/pfcontext.cert.hold" ] && [ ! -e "$1/etc/context.d/dhcp.cleanup.pending" ]
+}
+
+# Succeeds if the certificate, SSH key records, the hold marker and the DHCP request exist.
+# Args: $1 - root. Returns: 0/1.
+pkgq_all_records() {
+    [ "$(cat "$1/etc/context.d/webgui.cert.installed" 2>/dev/null)" = "$(printf 'CRTDATA' | sha256sum | awk '{print $1}')" ] \
+        && [ "$(cat "$1/etc/context.d/sshkeys.installed" 2>/dev/null)" = "ed25519 $(printf 'PUBKEY\n' | sha256sum | awk '{print $1}')" ] \
+        && [ -f "$1/var/run/pfcontext.cert.hold" ] && [ -f "$1/etc/context.d/dhcp.cleanup.pending" ]
+}
+
+# Print the stamp (content hash, size, mtime) of the existing records and markers.
+# Args: $1 - root. Output: one line per file. Returns: 0.
+pkgq_stamp() {
+    for _pqs_f in etc/context.d/webgui.cert.installed etc/context.d/sshkeys.installed \
+        var/run/pfcontext.cert.hold etc/context.d/dhcp.cleanup.pending etc/context.d/dhcp.cleanup.done; do
+        if [ -e "$1/$_pqs_f" ]; then
+            printf '%s %s %s\n' "$_pqs_f" "$(sha256_file "$1/$_pqs_f")" "$(stat -c '%s %Y' "$1/$_pqs_f" 2>/dev/null || stat -f '%z %m' "$1/$_pqs_f")"
+        else
+            printf '%s absent\n' "$_pqs_f"
+        fi
+    done
+}
+
 # ---------------------------------------------------------------- 28
-# The one-time DHCP cleanup is requested only by a fresh installation.
+# The one-time DHCP cleanup is requested only by a confirmed fresh installation; a
+# registered package (also without PKG_UPGRADE) and PKG_UPGRADE=true request nothing.
 t28() {
     _d="$TMPDIR_ROOT/t28"
-    mkdir -p "$_d/root/etc/context.d" "$_d/root/var/run"
-    _t28_p="$_d/root/etc/context.d/dhcp.cleanup.pending"
-    _t28_post() { PKG_ROOTDIR="$_d/root" PKG_UPGRADE="$1" PFCTX_PKG_NO_SERVICE_RELOAD=1 sh "$SRC_DIR/pkg/pkg-post-install" >/dev/null 2>&1; }
-    _t28_post true && [ ! -e "$_t28_p" ] || return 1
-    _t28_post "" && [ -f "$_t28_p" ] || return 1
-    PKG_ROOTDIR="$_d/root" PKG_UPGRADE="" sh "$SRC_DIR/pkg/pkg-pre-deinstall" >/dev/null 2>&1 && [ ! -e "$_t28_p" ] || return 1
-    : > "$_d/root/etc/context.d/dhcp.cleanup.done"
-    _t28_post "" && [ ! -e "$_t28_p" ] && [ -f "$_d/root/etc/context.d/dhcp.cleanup.done" ]
+    _r="$_d/root"
+    _p="$_r/etc/context.d/dhcp.cleanup.pending"
+    for _t28_m in fresh registered; do
+        pkgq_fake "$_d/bin_$_t28_m" "$_t28_m" || return 1
+    done
+    # Registered without PKG_UPGRADE (pkg add -f): nothing, in both branches of dhcp.cleanup.done.
+    pkgq_root "$_r"
+    pkgq_txn "$_r" "$_d/bin_registered" "" && [ ! -e "$_p" ] || return 1
+    : > "$_r/etc/context.d/dhcp.cleanup.done"
+    pkgq_txn "$_r" "$_d/bin_registered" "" && [ ! -e "$_p" ] && [ -f "$_r/etc/context.d/dhcp.cleanup.done" ] || return 1
+    # PKG_UPGRADE=true wins over a fresh query result.
+    pkgq_root "$_r"
+    pkgq_txn "$_r" "$_d/bin_fresh" true && [ ! -e "$_p" ] || return 1
+    # Fresh: requested once; removed by pkg delete; never with dhcp.cleanup.done.
+    pkgq_txn "$_r" "$_d/bin_fresh" "" && [ -f "$_p" ] || return 1
+    PKG_ROOTDIR="$_r" PKG_UPGRADE="" sh "$SRC_DIR/pkg/pkg-pre-deinstall" >/dev/null 2>&1 && [ ! -e "$_p" ] || return 1
+    : > "$_r/etc/context.d/dhcp.cleanup.done"
+    pkgq_txn "$_r" "$_d/bin_fresh" "" && [ ! -e "$_p" ] && [ -f "$_r/etc/context.d/dhcp.cleanup.done" ]
 }
 
 # ---------------------------------------------------------------- 29
-# A fresh installation remembers the web GUI certificate and holds it until the next boot.
+# A fresh installation remembers the web GUI certificate and holds it until the next boot;
+# a registered package leaves the existing record and hold as they are.
 t29() {
     command -v xml >/dev/null 2>&1 || command -v "${XMLSTARLET_BINARY:-xmlstarlet}" >/dev/null 2>&1 || return 1
     _d="$TMPDIR_ROOT/t29"
-    mkdir -p "$_d/root/etc/context.d" "$_d/root/var/run" "$_d/root/cf/conf" "$_d/bin"
-    ln -s "$(command -v xml || command -v "${XMLSTARLET_BINARY:-xmlstarlet}")" "$_d/bin/xml"
-    printf '<pfsense><system><webgui><ssl-certref>abc</ssl-certref></webgui></system><cert><refid>abc</refid><crt>CRTDATA</crt></cert></pfsense>\n' > "$_d/root/cf/conf/config.xml"
-    _t29_s="$_d/root/etc/context.d/webgui.cert.installed"
-    _t29_h="$_d/root/var/run/pfcontext.cert.hold"
-    _t29_post() { PATH="$_d/bin:$PATH" PKG_ROOTDIR="$_d/root" PKG_UPGRADE="$1" PFCTX_PKG_NO_SERVICE_RELOAD=1 sh "$SRC_DIR/pkg/pkg-post-install" >/dev/null 2>&1; }
-    _t29_cfg=$(sha256_file "$_d/root/cf/conf/config.xml")
-    _t29_post true && [ ! -e "$_t29_s" ] || return 1
-    _t29_post "" && [ -f "$_t29_h" ] && [ "$(cat "$_t29_s")" = "$(printf 'CRTDATA' | sha256sum | awk '{print $1}')" ] \
-        && [ "$(sha256_file "$_d/root/cf/conf/config.xml")" = "$_t29_cfg" ] || return 1
-    PKG_ROOTDIR="$_d/root" PKG_UPGRADE="" sh "$SRC_DIR/pkg/pkg-pre-deinstall" >/dev/null 2>&1 && [ ! -e "$_t29_s" ]
+    _r="$_d/root"
+    _s="$_r/etc/context.d/webgui.cert.installed"
+    _h="$_r/var/run/pfcontext.cert.hold"
+    pkgq_fake "$_d/bin_fresh" fresh && pkgq_fake "$_d/bin_reg" registered || return 1
+    pkgq_root "$_r"
+    _cfg=$(sha256_file "$_r/cf/conf/config.xml")
+    pkgq_txn "$_r" "$_d/bin_reg" "" && [ ! -e "$_s" ] && [ ! -e "$_h" ] || return 1
+    pkgq_txn "$_r" "$_d/bin_fresh" true && [ ! -e "$_s" ] && [ ! -e "$_h" ] || return 1
+    pkgq_txn "$_r" "$_d/bin_fresh" "" && [ -f "$_h" ] \
+        && [ "$(cat "$_s")" = "$(printf 'CRTDATA' | sha256sum | awk '{print $1}')" ] \
+        && [ "$(sha256_file "$_r/cf/conf/config.xml")" = "$_cfg" ] || return 1
+    # The certificate changes, then pkg add -f runs: the record of the installation stays.
+    printf '<pfsense><system><webgui><ssl-certref>abc</ssl-certref></webgui></system><cert><refid>abc</refid><crt>OTHER</crt></cert></pfsense>\n' > "$_r/cf/conf/config.xml"
+    _st=$(pkgq_stamp "$_r")
+    sleep 1
+    pkgq_txn "$_r" "$_d/bin_reg" "" && [ "$(pkgq_stamp "$_r")" = "$_st" ] || return 1
+    PKG_ROOTDIR="$_r" PKG_UPGRADE="" sh "$SRC_DIR/pkg/pkg-pre-deinstall" >/dev/null 2>&1 && [ ! -e "$_s" ]
 }
 
 # ---------------------------------------------------------------- 30
-# A fresh installation remembers the SSH host keys, also when there are none yet.
+# A fresh installation remembers the SSH host keys, also when there are none yet; a
+# registered package leaves the existing record and hold as they are.
 t30() {
     _d="$TMPDIR_ROOT/t30"
-    mkdir -p "$_d/root/etc/context.d" "$_d/root/etc/ssh" "$_d/root/var/run"
-    _t30_s="$_d/root/etc/context.d/sshkeys.installed"
-    _t30_h="$_d/root/var/run/pfcontext.cert.hold"
-    _t30_post() { PKG_ROOTDIR="$_d/root" PKG_UPGRADE="$1" PFCTX_PKG_NO_SERVICE_RELOAD=1 sh "$SRC_DIR/pkg/pkg-post-install" >/dev/null 2>&1; }
-    _t30_post true && [ ! -e "$_t30_s" ] || return 1
-    _t30_post "" && [ -f "$_t30_s" ] && [ ! -s "$_t30_s" ] && [ -f "$_t30_h" ] || return 1
-    printf 'PUBKEY\n' > "$_d/root/etc/ssh/ssh_host_ed25519_key.pub"
-    _t30_post "" && [ "$(cat "$_t30_s")" = "ed25519 $(printf 'PUBKEY\n' | sha256sum | awk '{print $1}')" ] \
-        && [ "$(cat "$_d/root/etc/ssh/ssh_host_ed25519_key.pub")" = PUBKEY ] || return 1
-    PKG_ROOTDIR="$_d/root" PKG_UPGRADE="" sh "$SRC_DIR/pkg/pkg-pre-deinstall" >/dev/null 2>&1 && [ ! -e "$_t30_s" ]
+    _r="$_d/root"
+    _s="$_r/etc/context.d/sshkeys.installed"
+    _h="$_r/var/run/pfcontext.cert.hold"
+    pkgq_fake "$_d/bin_fresh" fresh && pkgq_fake "$_d/bin_reg" registered || return 1
+    pkgq_root "$_r"
+    rm -f "$_r/etc/ssh/ssh_host_ed25519_key.pub"
+    pkgq_txn "$_r" "$_d/bin_reg" "" && [ ! -e "$_s" ] && [ ! -e "$_h" ] || return 1
+    pkgq_txn "$_r" "$_d/bin_fresh" true && [ ! -e "$_s" ] || return 1
+    pkgq_txn "$_r" "$_d/bin_fresh" "" && [ -f "$_s" ] && [ ! -s "$_s" ] && [ -f "$_h" ] || return 1
+    printf 'PUBKEY\n' > "$_r/etc/ssh/ssh_host_ed25519_key.pub"
+    rm -f "$_s"
+    pkgq_txn "$_r" "$_d/bin_fresh" "" && [ "$(cat "$_s")" = "ed25519 $(printf 'PUBKEY\n' | sha256sum | awk '{print $1}')" ] \
+        && [ "$(cat "$_r/etc/ssh/ssh_host_ed25519_key.pub")" = PUBKEY ] || return 1
+    printf 'NEWKEY\n' > "$_r/etc/ssh/ssh_host_ed25519_key.pub"
+    _st=$(pkgq_stamp "$_r")
+    sleep 1
+    pkgq_txn "$_r" "$_d/bin_reg" "" && [ "$(pkgq_stamp "$_r")" = "$_st" ] || return 1
+    PKG_ROOTDIR="$_r" PKG_UPGRADE="" sh "$SRC_DIR/pkg/pkg-pre-deinstall" >/dev/null 2>&1 && [ ! -e "$_s" ]
 }
 
 # ---------------------------------------------------------------- 31
@@ -1599,6 +1718,397 @@ t31() {
 
 
 
+
+
+# ---------------------------------------------------------------- 32
+# Registration query: only rc=0 with exactly "xmlstarlet" is fresh, exactly "pfcontext" and
+# "xmlstarlet" is upgrade; an error, a timeout, empty, partial or extra output, a missing
+# pkg-static/pkg or a missing timeout(1) is unknown: nothing is planned and the
+# installation goes on (exit 0) with a notice.
+t32() {
+    _d="$TMPDIR_ROOT/t32"
+    _r="$_d/root"
+    for _t32_m in fresh registered error empty onlypf extra partial timeout; do
+        rm -rf "$_d/bin_$_t32_m"
+        pkgq_fake "$_d/bin_$_t32_m" "$_t32_m" || return 1
+        pkgq_root "$_r"
+        _t32_s=$(date +%s)
+        pkgq_pre "$_r" "$_d/bin_$_t32_m" "" || { echo "pre-install failed: $_t32_m"; return 1; }
+        _t32_e=$(( $(date +%s) - _t32_s ))
+        case "$_t32_m" in
+            fresh) _t32_k=fresh ;;
+            registered) _t32_k=upgrade ;;
+            *) _t32_k=unknown ;;
+        esac
+        grep -qx "kind=$_t32_k" "$_r/var/run/pfcontext.pkg.busy" || { echo "kind: $_t32_m"; return 1; }
+        # The query never takes longer than its limit plus the kill delay.
+        [ "$_t32_e" -le 20 ] || { echo "too slow: $_t32_m ${_t32_e}s"; return 1; }
+        pkgq_post "$_r" "$_d/bin_$_t32_m" "" || return 1
+        case "$_t32_k" in
+            fresh) pkgq_all_records "$_r" && grep -q 'installation complete' "$_r.post.log" || return 1 ;;
+            upgrade) pkgq_no_records "$_r" && grep -q 'upgrade complete' "$_r.post.log" || return 1 ;;
+            unknown)
+                # shellcheck disable=SC2015 # the echo only names the failed mode before return 1.
+                pkgq_no_records "$_r" && grep -q 'could not confirm' "$_r.pre.log" \
+                    && grep -q 'left as they are' "$_r.post.log" \
+                    && grep -q 'pfcontext-golden-image --check' "$_r.post.log" \
+                    && grep -q 'pkg delete -y pfcontext' "$_r.post.log" \
+                    && grep -q 'only on such a template' "$_r.post.log" \
+                    && grep -q 'On a working VM do not repeat it' "$_r.post.log" || { echo "unknown: $_t32_m"; return 1; }
+                ;;
+        esac
+    done
+    # No pkg-static and no pkg in PATH: unknown.
+    _t32_nb="$_d/nobin"
+    mkdir -p "$_t32_nb"
+    for _t32_c in sh mkdir ps awk tr date mktemp mv rm grep cat sed head sleep chmod cp ln touch env timeout kill; do
+        _t32_p=$(command -v "$_t32_c" 2>/dev/null) || continue
+        case "$_t32_p" in /*) ln -sf "$_t32_p" "$_t32_nb/$_t32_c" ;; esac
+    done
+    pkgq_root "$_r"
+    # shellcheck disable=SC2015 # the echo only names the failed step before return 1.
+    PATH="$_t32_nb" PKG_ROOTDIR="$_r" PKG_UPGRADE="" "$_t32_nb/sh" "$SRC_DIR/pkg/pkg-pre-install" pfcontext PRE-INSTALL > "$_r.pre.log" 2>&1 \
+        && grep -qx 'kind=unknown' "$_r/var/run/pfcontext.pkg.busy" || { echo "no pkg"; return 1; }
+    # pkg-static present but no timeout(1): unknown, and the query is not run at all.
+    rm -f "$_t32_nb/timeout" "$_d/bin_fresh/args"
+    ln -sf "$_d/bin_fresh/pkg-static" "$_t32_nb/pkg-static"
+    pkgq_root "$_r"
+    PATH="$_t32_nb" PKG_ROOTDIR="$_r" PKG_UPGRADE="" "$_t32_nb/sh" "$SRC_DIR/pkg/pkg-pre-install" pfcontext PRE-INSTALL > "$_r.pre.log" 2>&1 \
+        && grep -qx 'kind=unknown' "$_r/var/run/pfcontext.pkg.busy" && [ ! -e "$_d/bin_fresh/args" ] || { echo "no timeout"; return 1; }
+    # PKG_UPGRADE=true: upgrade without a query.
+    rm -f "$_d/bin_fresh/args"
+    pkgq_root "$_r"
+    pkgq_pre "$_r" "$_d/bin_fresh" true && grep -qx 'kind=upgrade' "$_r/var/run/pfcontext.pkg.busy" \
+        && [ ! -e "$_d/bin_fresh/args" ]
+}
+
+# ---------------------------------------------------------------- 33
+# pkg-post-install accepts "fresh" only from the record of its own transaction: a regular
+# file (no symlink) with the same boot_id, the pkg_pid of its own pkg process and the same
+# non-empty pkg_start. Anything else, and PKG_UPGRADE=true, plans nothing.
+t33() {
+    _d="$TMPDIR_ROOT/t33"
+    _r="$_d/root"
+    _b="$_r/var/run/pfcontext.pkg.busy"
+    pkgq_fake "$_d/bin" fresh || return 1
+    for _t33_c in none pid start_empty start_other boot symlink nokind kindbad upgrade interrupted; do
+        pkgq_root "$_r"
+        if [ "$_t33_c" = interrupted ]; then
+            # pre-install of a transaction that ended (its pkg process is gone) wrote kind=fresh.
+            PATH="$_d/bin:$PATH" PKG_ROOTDIR="$_r" PKG_UPGRADE="" sh -c 'sh "$1" pfcontext PRE-INSTALL' _ "$SRC_DIR/pkg/pkg-pre-install" > "$_r.pre.log" 2>&1 || return 1
+        else
+            pkgq_pre "$_r" "$_d/bin" "" || return 1
+        fi
+        grep -qx 'kind=fresh' "$_b" || return 1
+        case "$_t33_c" in
+            none) rm -f "$_b" ;;
+            pid) sed -i 's/^pkg_pid=.*/pkg_pid=1/' "$_b" ;;
+            start_empty) sed -i 's/^pkg_start=.*/pkg_start=/' "$_b" ;;
+            start_other) sed -i 's/^pkg_start=.*/pkg_start=Thu Jan  1 00:00:00 1970/' "$_b" ;;
+            boot) sed -i 's/^boot_id=.*/boot_id=other-boot/' "$_b" ;;
+            symlink) mv "$_b" "$_d/busy.copy" && ln -s "$_d/busy.copy" "$_b" ;;
+            nokind) sed -i '/^kind=/d' "$_b" ;;
+            kindbad) sed -i 's/^kind=.*/kind=fresh2/' "$_b" ;;
+        esac
+        _t33_u=""
+        [ "$_t33_c" != upgrade ] || _t33_u=true
+        pkgq_post "$_r" "$_d/bin" "$_t33_u" || { echo "post failed: $_t33_c"; return 1; }
+        pkgq_no_records "$_r" || { echo "records: $_t33_c"; return 1; }
+        if [ "$_t33_c" = upgrade ]; then
+            grep -q 'upgrade complete' "$_r.post.log" || return 1
+        else
+            grep -q 'left as they are' "$_r.post.log" || { echo "message: $_t33_c"; return 1; }
+        fi
+        rm -f "$_d/busy.copy"
+    done
+    # Control: the same transaction is accepted.
+    pkgq_root "$_r"
+    pkgq_txn "$_r" "$_d/bin" "" && pkgq_all_records "$_r" && [ ! -e "$_b" ]
+}
+
+# ---------------------------------------------------------------- 34
+# The query reads the database of this operation: with PKG_ROOTDIR (pkg -r) it passes
+# -r <root>, and PKG_DBDIR exported by pkg(8) reaches it unchanged.
+t34() {
+    _d="$TMPDIR_ROOT/t34"
+    _r="$_d/root"
+    mkdir -p "$_d/bin"
+    {
+        printf '#!/bin/sh\n'
+        printf 'printf "%%s\\n" "$*" > "%s/args"\n' "$_d/bin"
+        # shellcheck disable=SC2016 # the fake script must expand ${PKG_DBDIR} itself, at run time.
+        printf 'printf "dbdir=%%s\\n" "${PKG_DBDIR:-}" > "%s/env"\n' "$_d/bin"
+        printf 'printf "xmlstarlet\\n"\n'
+    } > "$_d/bin/pkg-static"
+    chmod 0755 "$_d/bin/pkg-static"
+    pkgq_root "$_r"
+    PKG_DBDIR="$_r/var/db/pkg" pkgq_pre "$_r" "$_d/bin" "" || return 1
+    [ "$(cat "$_d/bin/args")" = "-r $_r query %n pfcontext xmlstarlet" ] \
+        && [ "$(cat "$_d/bin/env")" = "dbdir=$_r/var/db/pkg" ] \
+        && grep -qx 'kind=fresh' "$_r/var/run/pfcontext.pkg.busy"
+}
+
+# ---------------------------------------------------------------- 35
+# Real pkg(8): pkg add (fresh) plans the replacement; pkg add -f of the same package,
+# pkg add of a newer package without -f and pkg add -f of an older one plan nothing and
+# keep the records; pkg delete + pkg add is a fresh installation again.
+t35() {
+    _d="$TMPDIR_ROOT/t35"
+    mkdir -p "$_d/repo" "$_d/qbin"
+    ln -sf "$PKG_REAL" "$_d/qbin/pkg-static"
+    build_stub_xmlstarlet_pkg "$_d/repo"
+    build_versioned_pkg "$_d" "9.0.1" out1 || return 1
+    build_versioned_pkg "$_d" "9.0.2" out2 || return 1
+    _p1=$(find "$_d/out1" -name 'pfcontext-9.0.1.pkg' | head -n 1)
+    _p2=$(find "$_d/out2" -name 'pfcontext-9.0.2.pkg' | head -n 1)
+    [ -n "$_p1" ] && [ -n "$_p2" ] || return 1
+    init_target_root "$_d/root" "$_d/repo" "$_d/repos"
+    _r="$_d/root"
+    _t35() { PATH="$_d/qbin:$PATH" pkg_r "$_r" "$_d/repos" "$@"; }
+    _x=$(find "$_d/repo" -name 'xmlstarlet-*.pkg' | head -n 1)
+    [ -n "$_x" ] && _t35 add "$_x" > "$_d/x.log" 2>&1 || return 1
+    _t35 add "$_p1" > "$_d/fresh.log" 2>&1 || return 1
+    [ -f "$_r/etc/context.d/sshkeys.installed" ] && [ -f "$_r/var/run/pfcontext.cert.hold" ] \
+        && [ -f "$_r/etc/context.d/dhcp.cleanup.pending" ] && grep -q 'installation complete' "$_d/fresh.log" || return 1
+    _st=$(pkgq_stamp "$_r")
+    sleep 1
+    _t35 add -f "$_p1" > "$_d/reinstall.log" 2>&1 && grep -q 'upgrade complete' "$_d/reinstall.log" \
+        && [ "$(pkgq_stamp "$_r")" = "$_st" ] || { echo reinstall; return 1; }
+    _t35 add "$_p2" > "$_d/upgrade.log" 2>&1 && grep -q 'upgrade complete' "$_d/upgrade.log" \
+        && [ "$(cat "$_r/etc/context.d/VERSION")" = "9.0.2" ] && [ "$(pkgq_stamp "$_r")" = "$_st" ] || { echo upgrade; return 1; }
+    _t35 add -f "$_p1" > "$_d/rollback.log" 2>&1 && grep -q 'upgrade complete' "$_d/rollback.log" \
+        && [ "$(cat "$_r/etc/context.d/VERSION")" = "9.0.1" ] && [ "$(pkgq_stamp "$_r")" = "$_st" ] || { echo rollback; return 1; }
+    ! grep -q 'existing manual pfcontext files' "$_d/reinstall.log" "$_d/upgrade.log" "$_d/rollback.log" || return 1
+    # pkg delete removes the records and the DHCP request (the hold in /var/run stays until reboot).
+    # shellcheck disable=SC2015 # the echo only names the failed step before return 1.
+    _t35 delete -y pfcontext > "$_d/delete.log" 2>&1 && [ ! -e "$_r/etc/context.d/sshkeys.installed" ] \
+        && [ ! -e "$_r/etc/context.d/dhcp.cleanup.pending" ] || { echo delete; return 1; }
+    _t35 add "$_p1" > "$_d/readd.log" 2>&1 && grep -q 'installation complete' "$_d/readd.log" \
+        && [ -f "$_r/etc/context.d/sshkeys.installed" ] && [ -f "$_r/etc/context.d/dhcp.cleanup.pending" ]
+}
+
+# ---------------------------------------------------------------- 36
+# The notice for a manual (pre-package) copy without firstboot stays for fresh and unknown
+# (also with a VERSION file) and is not printed for a registered package.
+t36() {
+    _d="$TMPDIR_ROOT/t36"
+    _r="$_d/root"
+    for _t36_m in fresh error registered; do
+        pkgq_fake "$_d/bin_$_t36_m" "$_t36_m" || return 1
+        pkgq_root "$_r"
+        printf 'legacy\n' > "$_r/etc/context.d/ContextOnly"
+        printf '0.3.0\n' > "$_r/etc/context.d/VERSION"
+        pkgq_pre "$_r" "$_d/bin_$_t36_m" "" || return 1
+        if [ "$_t36_m" = registered ]; then
+            ! grep -q 'existing manual pfcontext files detected' "$_r.pre.log" || return 1
+        else
+            grep -q 'existing manual pfcontext files detected without /etc/context.d/firstboot' "$_r.pre.log" || return 1
+        fi
+        # With firstboot the notice is not printed in any case.
+        pkgq_root "$_r"
+        printf 'legacy\n' > "$_r/etc/context.d/ContextOnly"
+        : > "$_r/etc/context.d/firstboot"
+        pkgq_pre "$_r" "$_d/bin_$_t36_m" "" && ! grep -q 'existing manual pfcontext files' "$_r.pre.log" || return 1
+    done
+}
+
+# ---------------------------------------------------------------- 37
+# A confirmed fresh installation that cannot record the web GUI certificate or the SSH host
+# keys says what was not planned and asks for pfcontext-golden-image --check before an
+# image is taken; an existing dhcp.cleanup.done is not an error.
+t37() {
+    _d="$TMPDIR_ROOT/t37"
+    _r="$_d/root"
+    pkgq_fake "$_d/bin" fresh || return 1
+    # A sha256 (tried before sha256sum, as on FreeBSD) that fails only for the SSH public key.
+    mkdir -p "$_d/hashbin"
+    # shellcheck disable=SC2016 # the fake script expands its own variables at run time.
+    {
+        printf '#!/bin/sh\n'
+        printf '_in=$(cat)\n'
+        printf 'case "$_in" in *PUBKEY*) exit 1 ;; esac\n'
+        printf 'printf "%%s" "$_in" | sha256sum | awk %s\n' "'{print \$1}'"
+    } > "$_d/hashbin/sha256"
+    chmod 0755 "$_d/hashbin/sha256"
+    # An mv that refuses only to publish sshkeys.installed (the last argument); others are real.
+    mkdir -p "$_d/mvbin"
+    # shellcheck disable=SC2016 # the fake script expands its own variables at run time.
+    {
+        printf '#!/bin/sh\n'
+        printf 'for _a in "$@"; do _last="$_a"; done\n'
+        printf 'case "$_last" in */sshkeys.installed) echo "mv: refused by the test" >&2; exit 1 ;; esac\n'
+        printf 'exec %s "$@"\n' "$(command -v mv)"
+    } > "$_d/mvbin/mv"
+    chmod 0755 "$_d/mvbin/mv"
+    for _t37_c in noxml nocert certlink sshlink dhcpdone sshhash \
+        sshappend sshappendold sshpublish sshpublishold \
+        sshdir sshfifo certdir certfifo holddir holdfifo; do
+        pkgq_root "$_r"
+        # A target that exists but is not a regular file. Writing to a fifo without a reader
+        # would block, so these cases run post-install under timeout (see below).
+        _t37_e="$_r/etc/context.d"
+        case "$_t37_c" in
+            sshdir) mkdir "$_t37_e/sshkeys.installed" ;;
+            sshfifo) mkfifo "$_t37_e/sshkeys.installed" ;;
+            certdir) mkdir "$_t37_e/webgui.cert.installed" ;;
+            certfifo) mkfifo "$_t37_e/webgui.cert.installed" ;;
+            holddir) mkdir -p "$_r/var/run/pfcontext.cert.hold" ;;
+            holdfifo) mkdir -p "$_r/var/run" && mkfifo "$_r/var/run/pfcontext.cert.hold" ;;
+        esac
+        case "$_t37_c" in
+            *old) printf 'ed25519 OLDRECORD\n' > "$_r/etc/context.d/sshkeys.installed" ;;
+        esac
+        case "$_t37_c" in
+            noxml) rm -f "$_r/cf/conf/config.xml" ;;
+            nocert) printf '<pfsense><system/></pfsense>\n' > "$_r/cf/conf/config.xml" ;;
+            certlink) ln -s "$_d/elsewhere" "$_r/etc/context.d/webgui.cert.installed" ;;
+            sshlink) ln -s "$_d/elsewhere" "$_r/etc/context.d/sshkeys.installed" ;;
+            dhcpdone) : > "$_r/etc/context.d/dhcp.cleanup.done" ;;
+        esac
+        if [ "$_t37_c" = sshhash ]; then
+            pkgq_txn "$_r" "$_d/hashbin:$_d/bin" "" || { echo "hooks failed: $_t37_c"; return 1; }
+        elif [ "$_t37_c" = sshappend ] || [ "$_t37_c" = sshappendold ]; then
+            # Writes of data to regular files fail in the kernel (RLIMIT_FSIZE=0, SIGXFSZ
+            # ignored: EFBIG) for post-install only; empty files can still be created. Its
+            # output goes through a pipe, which the limit does not affect.
+            pkgq_pre "$_r" "$_d/bin" "" || return 1
+            # shellcheck disable=SC2030,SC2031 # the limit and PATH are meant for this subshell only.
+            ( trap '' XFSZ; ulimit -f 0
+              PATH="$_d/bin:$PATH" PKG_ROOTDIR="$_r" PKG_UPGRADE="" PFCTX_PKG_NO_SERVICE_RELOAD=1 \
+                  sh "$SRC_DIR/pkg/pkg-post-install" pfcontext POST-INSTALL ) 2>&1 | cat > "$_r.post.log"
+        elif [ "${_t37_c%dir}" != "$_t37_c" ] || [ "${_t37_c%fifo}" != "$_t37_c" ]; then
+            # Both hooks under one timeout shell: they share the parent that stands for pkg.
+            # shellcheck disable=SC2016 # the inner shell expands its own positional parameters.
+            PATH="$_d/bin:$PATH" PKG_ROOTDIR="$_r" PKG_UPGRADE="" PFCTX_PKG_NO_SERVICE_RELOAD=1 \
+                timeout -k 5 30 sh -c '
+                    sh "$1/pkg/pkg-pre-install" pfcontext PRE-INSTALL > "$2.pre.log" 2>&1 || exit 1
+                    sh "$1/pkg/pkg-post-install" pfcontext POST-INSTALL > "$2.post.log" 2>&1
+                ' _ "$SRC_DIR" "$_r" || { echo "hooks failed or hung: $_t37_c"; return 1; }
+        elif [ "$_t37_c" = sshpublish ] || [ "$_t37_c" = sshpublishold ]; then
+            pkgq_txn "$_r" "$_d/mvbin:$_d/bin" "" || { echo "hooks failed: $_t37_c"; return 1; }
+        else
+            pkgq_txn "$_r" "$_d/bin" "" || { echo "hooks failed: $_t37_c"; return 1; }
+        fi
+        _t37_o="$_r.post.log"
+        case "$_t37_c" in
+            noxml|nocert|certlink)
+                grep -q 'WARNING: the web GUI certificate was not recorded' "$_t37_o" \
+                    && grep -q "pfcontext-golden-image --check" "$_t37_o" \
+                    && ! grep -q 'SSH host keys were not recorded' "$_t37_o" \
+                    && [ -f "$_r/etc/context.d/sshkeys.installed" ] || { echo "cert: $_t37_c"; return 1; }
+                ;;
+            sshlink)
+                grep -q 'WARNING: the SSH host keys were not recorded' "$_t37_o" \
+                    && grep -q "pfcontext-golden-image --check" "$_t37_o" \
+                    && ! grep -q 'web GUI certificate was not recorded' "$_t37_o" \
+                    && [ -f "$_r/etc/context.d/webgui.cert.installed" ] || { echo "ssh: $_t37_c"; return 1; }
+                ;;
+            sshhash)
+                # The placeholder stays (the key is kept), the type is named, no false success.
+                grep -q 'WARNING: the SSH host key ed25519 was not recorded' "$_t37_o" \
+                    && grep -q "pfcontext-golden-image --check" "$_t37_o" \
+                    && ! grep -q 'SSH host keys will be replaced' "$_t37_o" \
+                    && [ "$(cat "$_r/etc/context.d/sshkeys.installed")" = "ed25519 unknown" ] \
+                    && [ -f "$_r/etc/context.d/webgui.cert.installed" ] || { echo "hash: $_t37_c"; return 1; }
+                ;;
+            sshappend|sshappendold|sshpublish|sshpublishold)
+                # No incomplete record becomes active, no temporary file stays, an earlier record
+                # is kept as it was, the warning names --check and there is no success message.
+                grep -q 'WARNING: the SSH host keys were not recorded (the record could not be written or published)' "$_t37_o" \
+                    && grep -q "pfcontext-golden-image --check" "$_t37_o" \
+                    && ! grep -q 'SSH host keys will be replaced\|SSH host keys (' "$_t37_o" \
+                    && [ -z "$(find "$_r/etc/context.d" -name '*sshkeys*' ! -name sshkeys.installed)" ] \
+                    || { echo "ssh write: $_t37_c"; return 1; }
+                case "$_t37_c" in
+                    *old) [ "$(cat "$_r/etc/context.d/sshkeys.installed")" = "ed25519 OLDRECORD" ] || { echo "old: $_t37_c"; return 1; } ;;
+                    *) [ ! -e "$_r/etc/context.d/sshkeys.installed" ] || { echo "left: $_t37_c"; return 1; } ;;
+                esac
+                ;;
+            sshdir|sshfifo)
+                grep -q "WARNING: the SSH host keys were not recorded (.*sshkeys.installed is not a regular file)" "$_t37_o" \
+                    && grep -q "pfcontext-golden-image --check" "$_t37_o" \
+                    && ! grep -q 'SSH host keys will be replaced\|SSH host keys (' "$_t37_o" \
+                    && [ -z "$(find "$_t37_e" -name '.sshkeys*')" ] \
+                    && [ -f "$_t37_e/webgui.cert.installed" ] || { echo "ssh target: $_t37_c"; return 1; }
+                case "$_t37_c" in
+                    sshdir) [ -d "$_t37_e/sshkeys.installed" ] && [ -z "$(ls -A "$_t37_e/sshkeys.installed")" ] ;;
+                    sshfifo) [ -p "$_t37_e/sshkeys.installed" ] ;;
+                esac || { echo "ssh target changed: $_t37_c"; return 1; }
+                ;;
+            certdir|certfifo)
+                grep -q "WARNING: the web GUI certificate was not recorded (.*webgui.cert.installed is not a regular file)" "$_t37_o" \
+                    && grep -q "pfcontext-golden-image --check" "$_t37_o" \
+                    && ! grep -q 'web GUI certificate will be replaced' "$_t37_o" \
+                    && [ -f "$_t37_e/sshkeys.installed" ] || { echo "cert target: $_t37_c"; return 1; }
+                ;;
+            holddir|holdfifo)
+                grep -q "WARNING: the web GUI certificate was not recorded (.*pfcontext.cert.hold is not a regular file)" "$_t37_o" \
+                    && grep -q "WARNING: the SSH host keys were not recorded (.*pfcontext.cert.hold is not a regular file)" "$_t37_o" \
+                    && ! grep -q 'will be replaced' "$_t37_o" \
+                    && [ ! -e "$_t37_e/webgui.cert.installed" ] && [ ! -e "$_t37_e/sshkeys.installed" ] \
+                    || { echo "hold target: $_t37_c"; return 1; }
+                ;;
+            dhcpdone)
+                ! grep -q 'not recorded\|DHCP' "$_t37_o" && [ ! -e "$_r/etc/context.d/dhcp.cleanup.pending" ] \
+                    && [ -f "$_r/etc/context.d/webgui.cert.installed" ] || { echo "dhcp: $_t37_c"; return 1; }
+                ;;
+        esac
+    done
+}
+
+# ---------------------------------------------------------------- 38
+# INSTALL.md: the upgrade/reinstall and rollback commands keep env PKG_UPGRADE=true, which is
+# right for any package version; the text explains why newer packages are safe without it.
+t38() {
+    # shellcheck disable=SC2016 # the literal ${VERSION} and $OLD_PKG of the document are matched.
+    grep -qF '| Upgrade, reinstall (restores the 22 files) | `env PKG_UPGRADE=true pkg add -f "https://github.com/gohostkz/pfcontext/releases/download/v${VERSION}/pfcontext-${VERSION}-freebsd16.pkg"` |' "$INSTALL_DOC" \
+        && grep -qF '| Rollback (same ABI) | `env PKG_UPGRADE=true pkg add -f "$OLD_PKG"` |' "$INSTALL_DOC" \
+        && ! grep -q 'Rollback (same ABI) to' "$INSTALL_DOC" \
+        && grep -q 'newer than 0.5.09' "$INSTALL_DOC" \
+        && grep -q 'Do not set it for the first installation' "$INSTALL_DOC"
+}
+
+# ---------------------------------------------------------------- 39
+# pkg-post-install accepts kind=fresh only from a record owned by its own effective user
+# (pkg-pre-install of the transaction writes it). Without root the owner is changed with
+# fakeroot: in one fakeroot shell both hooks see the faked owner through stat(2) and
+# geteuid(2) is 0. A foreign record plans nothing and keeps the existing records.
+t39() {
+    command -v fakeroot >/dev/null 2>&1 \
+        || { skip_case "fakeroot is needed to give the busy record another owner without root"; return; }
+    _d="$TMPDIR_ROOT/t39"
+    _r="$_d/root"
+    pkgq_fake "$_d/bin" fresh || return 1
+    # $1 bin dir, $2 root, $3 source dir, $4 own|foreign. Both hooks run as one transaction.
+    _t39_run() {
+        # shellcheck disable=SC2016 # the inner shell expands its own positional parameters.
+        fakeroot sh -c '
+            PATH="$1:$PATH" PKG_ROOTDIR="$2" PKG_UPGRADE="" PFCTX_PKG_NO_SERVICE_RELOAD=1
+            export PATH PKG_ROOTDIR PKG_UPGRADE PFCTX_PKG_NO_SERVICE_RELOAD
+            sh "$3/pkg/pkg-pre-install" pfcontext PRE-INSTALL > "$2.pre.log" 2>&1 || exit 1
+            grep -qx kind=fresh "$2/var/run/pfcontext.pkg.busy" || exit 1
+            if [ "$4" = foreign ]; then
+                # With a single UID available chown may report EINVAL although fakeroot already
+                # shows the new owner; the required proof is the [ ! -O ] check below.
+                chown 12345 "$2/var/run/pfcontext.pkg.busy" 2>/dev/null || :
+                [ ! -O "$2/var/run/pfcontext.pkg.busy" ] || exit 1
+            fi
+            sh "$3/pkg/pkg-post-install" pfcontext POST-INSTALL > "$2.post.log" 2>&1
+        ' _ "$_d/bin" "$_r" "$SRC_DIR" "$1"
+    }
+    # A foreign record on a clean root: nothing planned.
+    pkgq_root "$_r"
+    # shellcheck disable=SC2015 # the echo only names the failed step before return 1.
+    _t39_run foreign && pkgq_no_records "$_r" && grep -q 'left as they are' "$_r.post.log" || { echo "foreign"; return 1; }
+    # Control: the own record is accepted.
+    pkgq_root "$_r"
+    # shellcheck disable=SC2015 # the echo only names the failed step before return 1.
+    _t39_run own && pkgq_all_records "$_r" || { echo "own"; return 1; }
+    # A foreign record later keeps the records of the earlier fresh installation unchanged.
+    _st=$(pkgq_stamp "$_r")
+    sleep 1
+    _t39_run foreign && [ "$(pkgq_stamp "$_r")" = "$_st" ] && grep -q 'left as they are' "$_r.post.log"
+}
 
 run_case 1  "Контракт сборки: build-package.sh, pkg/*, отсутствие rc.initial, актуальный INSTALL" t01
 run_case 2  "Отказ сборки при отсутствии совместимого pkg (без имитации)" t02
@@ -1630,6 +2140,14 @@ run_case 28 "Одноразовая очистка DHCP запрашиваетс
 run_case 29 "Новая установка запоминает сертификат веб-интерфейса" t29
 run_case 30 "Новая установка запоминает SSH-ключи хоста" t30
 run_case 31 "Манифест золотого образа сохраняется при обновлении и удаляется вместе с пакетом" t31
+run_case 32 "Запрос регистрации: ошибка, таймаут, пустой, частичный или лишний вывод, нет pkg или timeout - ничего не планируется" t32
+run_case 33 "post-install принимает новую установку только из записи своей транзакции (pid, start, boot_id, не symlink)" t33
+run_case 34 "Запрос регистрации читает базу этой операции (pkg -r, PKG_DBDIR)" t34
+run_case 35 "Настоящий pkg: add -f, add новой версии без -f и откат не планируют замену; delete + add - новая установка" t35
+run_case 36 "Уведомление о ручной копии без firstboot: для fresh и unknown, не для зарегистрированного пакета" t36
+run_case 37 "Новая установка без пригодного config.xml/сертификата или пути записи предупреждает и советует --check" t37
+run_case 38 "INSTALL.md: обновление, переустановка и откат с env PKG_UPGRADE=true для любой версии" t38
+run_case 39 "post-install не принимает fresh из записи чужого владельца (fakeroot), прежние записи сохраняются" t39
 
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]
