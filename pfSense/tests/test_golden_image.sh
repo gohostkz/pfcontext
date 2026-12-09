@@ -15,8 +15,9 @@ SKIP_COUNT=0
 
 PHP_REAL=$(resolve_php_binary_from php php8.3 /opt/pf/php-tools/extracted/usr/bin/php8.3 /opt/pf/php-tools/extracted/usr/bin/php || true)
 XML_REAL=$(resolve_xmlstarlet_binary || true)
-if [ -z "$PHP_REAL" ] || [ -z "$XML_REAL" ] || [ ! -f "$GI" ]; then
-    report_case 0 "Зависимости теста (php, xmlstarlet, скрипт)" FAIL "missing: php=${PHP_REAL:-no} xml=${XML_REAL:-no} gi=$GI"
+AWK_REAL=$(command -v awk || true)
+if [ -z "$PHP_REAL" ] || [ -z "$XML_REAL" ] || [ -z "$AWK_REAL" ] || [ ! -f "$GI" ]; then
+    report_case 0 "Зависимости теста (php, xmlstarlet, awk, скрипт)" FAIL "missing: php=${PHP_REAL:-no} xml=${XML_REAL:-no} awk=${AWK_REAL:-no} gi=$GI"
     echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
     exit 1
 fi
@@ -74,7 +75,63 @@ if [ "${MOCK_RM_FAIL:-0}" = "1" ]; then
 fi
 exec /bin/rm "$@"
 EOF
-chmod 755 "$BIN/rm" "$BIN/xml" "$BIN/php" "$BIN/pkg" "$BIN/shutdown" "$BIN/pfSsh.php"
+# Emulate FreeBSD awk (20250804): reject any literal newline in -v / var=val assignments (rc=2).
+cat > "$BIN/awk" <<EOF
+#!/bin/sh
+_nl='
+'
+_saw_f=0
+_mode=opts
+for _a in "\$@"; do
+    case "\$_mode" in
+        need_v)
+            case "\$_a" in *"\$_nl"*) printf 'awk: newline in string %s...\n' "\${_a%%"\$_nl"*}" >&2; exit 2 ;; esac
+            _mode=opts
+            continue ;;
+        skip_next)
+            _mode=opts
+            continue ;;
+        opts)
+            case "\$_a" in
+                --) _mode=after_opts; continue ;;
+                -v) _mode=need_v; continue ;;
+                -v?*)
+                    _v="\${_a#-v}"
+                    case "\$_v" in *"\$_nl"*) printf 'awk: newline in string %s...\n' "\${_v%%"\$_nl"*}" >&2; exit 2 ;; esac
+                    continue ;;
+                -f) _saw_f=1; _mode=skip_next; continue ;;
+                -f?*) _saw_f=1; continue ;;
+                -F) _mode=skip_next; continue ;;
+                -F?*) continue ;;
+                -?*) continue ;;
+                *)
+                    if [ "\$_saw_f" -eq 0 ]; then
+                        _mode=files
+                        continue
+                    fi
+                    _mode=files ;;
+            esac ;;
+        after_opts)
+            if [ "\$_saw_f" -eq 0 ]; then
+                _mode=files
+                continue
+            fi
+            _mode=files ;;
+    esac
+    if [ "\$_mode" = files ]; then
+        case "\$_a" in
+            [A-Za-z_]*=*)
+                _k="\${_a%%=*}"
+                case "\$_k" in
+                    *[!A-Za-z0-9_]*) ;;
+                    *) case "\$_a" in *"\$_nl"*) printf 'awk: newline in string %s...\n' "\${_a%%"\$_nl"*}" >&2; exit 2 ;; esac ;;
+                esac ;;
+        esac
+    fi
+done
+exec "$AWK_REAL" "\$@"
+EOF
+chmod 755 "$BIN/rm" "$BIN/awk" "$BIN/xml" "$BIN/php" "$BIN/pkg" "$BIN/shutdown" "$BIN/pfSsh.php"
 
 OLD_HASH='$2y$10$abcdefghijklmnopqrstuuK5Rr4mAmKQmTfBu1eQXqJ0nYKPyU2eO'
 CRT_B64=$(printf '%s' "-----BEGIN CERTIFICATE-----TESTCRT-----END CERTIFICATE-----" | base64 | tr -d '\n')
@@ -161,6 +218,7 @@ tree_sum() {
 }
 
 admin_hash() { xml sel -t -v "//user[name='admin']/bcrypt-hash" "$S/conf/config.xml"; }
+file_mode() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1" 2>/dev/null; }
 
 # ---------------------------------------------------------------- 1
 t1() {
@@ -365,7 +423,7 @@ t10() {
         && [ "$(cat "$S/other.log")" = "other" ] || return 1
     # manifest: 0600, no secrets
     _m="$S/state/golden-image.manifest"
-    [ -f "$_m" ] && [ "$(stat -c %a "$_m" 2>/dev/null || stat -f %Lp "$_m")" = "600" ] \
+    [ -f "$_m" ] && [ "$(file_mode "$_m")" = "600" ] \
         && grep -q '^version=' "$_m" && grep -q '^cert_sha256=[0-9a-f]\{64\}$' "$_m" \
         && grep -q '^admin_password_reset=yes$' "$_m" && grep -q '^ssh_keys_count=0$' "$_m" \
         && ! grep -Eq 'PRIVATEKEYVALUE|2y|BEGIN' "$_m" || return 1
@@ -884,7 +942,7 @@ t28() {
     [ "$(br_count '//bridges/bridged')" = 0 ] && [ "$(br_count '//interfaces/opt3')" = 0 ] \
         && [ "$(br_count '//interfaces/opt1/enable') $(br_count '//interfaces/opt2/enable')" = "1 1" ] \
         && [ "$(cat "$S/state/bridges")" = "$BR_OTHER" ] \
-        && [ "$(stat -c %a "$S/state/bridges")" = 644 ] \
+        && [ "$(file_mode "$S/state/bridges")" = "644" ] \
         && [ "$(cat "$S/mock/cp.bridges")" = 0 ] && [ "$(admin_hash)" != "$OLD_HASH" ] \
         && grep -q 'removed own bridge BRIDGE0' "$OUT" || { echo "removed"; return 1; }
     gi --all --yes --no-poweroff --keep-admin-password
@@ -999,6 +1057,55 @@ t31() {
         && [ "$(admin_hash)" = "$OLD_HASH" ] && [ -e "$S/state/firstboot" ]
 }
 
+# 32: BSD awk rejects multiline -v/var=val (rc=2); removing multiple own bridges works without -v
+# newlines, drops all their state lines, keeps unrelated records with mode 0644 and no temp files.
+t32() {
+    mk_sandbox t32
+    _nl_val="line1
+line2"
+    _err=""
+    _rc=0; _err=$(awk -v x="$_nl_val" 'BEGIN { print x }' 2>&1) || _rc=$?
+    if [ "$_rc" -ne 2 ] || ! printf '%s' "$_err" | grep -q 'awk: newline in string'; then echo "awk -v"; return 1; fi
+    _rc=0; _err=$(awk -vx="$_nl_val" 'BEGIN { print x }' 2>&1) || _rc=$?
+    if [ "$_rc" -ne 2 ] || ! printf '%s' "$_err" | grep -q 'awk: newline in string'; then echo "awk -v attached"; return 1; fi
+    _rc=0; _err=$(awk 'BEGIN { print x }' x="$_nl_val" /dev/null 2>&1) || _rc=$?
+    if [ "$_rc" -ne 2 ] || ! printf '%s' "$_err" | grep -q 'awk: newline in string'; then echo "awk var=val"; return 1; fi
+    [ "$(awk -v x="ok" 'BEGIN { print x }')" = "ok" ] || { echo "awk ok"; return 1; }
+
+    br_add
+    _br2_keep='confirmed|2|fedcba98|bridge2|02:00:00:00:00:1a|02:00:00:00:00:1b'
+    xml ed -L \
+        -s "//interfaces" -t elem -n opt4 -v "" -s "//interfaces/opt4" -t elem -n descr -v OPT4 \
+        -s "//interfaces/opt4" -t elem -n if -v vtnet4 -s "//interfaces/opt4" -t elem -n enable -v "" \
+        -s "//interfaces/opt4" -t elem -n spoofmac -v "02:00:00:00:00:0e" \
+        -s "//interfaces" -t elem -n opt5 -v "" -s "//interfaces/opt5" -t elem -n descr -v OPT5 \
+        -s "//interfaces/opt5" -t elem -n if -v vtnet5 -s "//interfaces/opt5" -t elem -n enable -v "" \
+        -s "//interfaces/opt5" -t elem -n spoofmac -v "02:00:00:00:00:0f" \
+        -s "//interfaces" -t elem -n opt6 -v "" -s "//interfaces/opt6" -t elem -n descr -v BRIDGE1 \
+        -s "//interfaces/opt6" -t elem -n if -v bridge1 -s "//interfaces/opt6" -t elem -n enable -v "" \
+        -s "//bridges" -t elem -n bridged -v "" \
+        -s "//bridges/bridged[last()]" -t elem -n members -v "opt4,opt5" \
+        -s "//bridges/bridged[last()]" -t elem -n descr -v "pfcontext BRIDGE1 #89abcdef" \
+        -s "//bridges/bridged[last()]" -t elem -n bridgeif -v bridge1 \
+        -s "//bridges/bridged[last()]" -t elem -n enablestp -v "" \
+        -s "//bridges/bridged[last()]" -t elem -n proto -v rstp \
+        -s "//bridges/bridged[last()]" -t elem -n stp -v "opt4,opt5" \
+        "$S/conf/config.xml"
+    printf '%s\n%s\n%s\n' "$BR_REC" "$BR_OTHER" "$_br2_keep" > "$S/state/bridges"
+    chmod 0644 "$S/state/bridges"
+
+    gi --all --yes --no-poweroff
+    [ "$RC" -eq 0 ] || { echo "all rc=$RC"; cat "$OUT"; return 1; }
+    # shellcheck disable=SC2015 # the echo only names the failed step before return 1.
+    [ "$(br_count '//bridges/bridged')" = 0 ] \
+        && [ "$(br_count '//interfaces/opt3') $(br_count '//interfaces/opt6')" = "0 0" ] \
+        && [ "$(br_count '//interfaces/opt1/enable') $(br_count '//interfaces/opt2/enable') $(br_count '//interfaces/opt4/enable') $(br_count '//interfaces/opt5/enable')" = "1 1 1 1" ] \
+        && [ "$(cat "$S/state/bridges")" = "$_br2_keep" ] \
+        && [ "$(file_mode "$S/state/bridges")" = "644" ] \
+        && grep -q 'removed own bridge BRIDGE0 BRIDGE1' "$OUT" \
+        && [ -z "$(find "$S/tmp" -mindepth 1 2>/dev/null)" ] || { echo "multi"; return 1; }
+}
+
 run_case 1  "Без параметров и -h/--help: справка, код 0, ничего не меняется" t1
 run_case 2  "Неизвестные и конфликтующие параметры, модификаторы без --all: код 2" t2
 run_case 3  "--check на готовом шаблоне: код 0, только чтение, без секретов в выводе" t3
@@ -1030,6 +1137,7 @@ run_case 28 "Мосты: свой мост удаляется первым ша�
 run_case 29 "Мосты: ссылки на optM/bridgeN (правила, NAT, VLAN, группы, туннели, DHCP, другой мост) - отказ с перечнем без изменений" t29
 run_case 30 "Мосты: чужой мост, метка без записи, другой id или bridgeif не удаляются; намерение и ссылка вместо записи - отказ" t30
 run_case 31 "Мосты: смена поколения config.xml между проверкой и записью - отказ, пароль прежний" t31
+run_case 32 "Мосты: BSD awk отклоняет перенос строки в -v (rc=2); удаление нескольких своих мостов сохраняет чужие записи (0644)" t32
 
 run_cases_wait
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
