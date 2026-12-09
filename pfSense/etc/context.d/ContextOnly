@@ -483,7 +483,7 @@ _ctx_exec_rerun() {
     PFCTX_RERUN_COUNT=$((PFCTX_RERUN_COUNT + 1))
     PFCTX_EVENT_TYPE="$_cer_type"
     export PFCTX_RERUN_COUNT PFCTX_EVENT_TYPE PFCTX_LOCK_INHERITED _pfctx_rl_dir _pfctx_rl_pid PFCTX_RUN_ID PFCTX_CLAIMED_EVENTS PFCTX_CLAIM_GEN
-    for _cer_v in WAN_GATEWAY WAN_IF LAN_IF PASSWORD PASSWORD_ROOT _pfctx_pw _pfctx_pw_root _ctx_target_pw \
+    for _cer_v in WAN_GATEWAY WAN_IF LAN_IF NETWORK PASSWORD PASSWORD_ROOT _pfctx_pw _pfctx_pw_root _ctx_target_pw \
                    BLOCK_PRIVATE_NETWORKS BLOCK_BOGON_NETWORKS \
                    RC_RELOAD_ALL RC_RELOAD_IFACE RC_RELOAD_DNS SSH_PUBLIC_KEY SSH_ENABLE PFCTL PF_CONTEXT SET_HOSTNAME \
                    PASSWORD_SYNC_FAILED XML_SYNC_FAILED CONTEXT_ERROR XML_COMMIT_STATE \
@@ -496,7 +496,7 @@ _ctx_exec_rerun() {
     if [ "${PF_CONTEXT_LOG_LEVEL+set}" = set ] && ( unset PF_CONTEXT_LOG_LEVEL ) 2>/dev/null; then
         unset PF_CONTEXT_LOG_LEVEL
     fi
-    for _cer_v in $(set | sed -n -e 's/^\(ETH[0-9][0-9]*_[A-Za-z0-9_]*\)=.*/\1/p' -e 's/^\(ETHERNET[0-9][0-9]*_[A-Za-z0-9_]*\)=.*/\1/p'); do
+    for _cer_v in $(set | sed -n -e 's/^\(ETH[0-9][0-9]*_[A-Za-z0-9_]*\)=.*/\1/p' -e 's/^\(ETHERNET[0-9][0-9]*_[A-Za-z0-9_]*\)=.*/\1/p' -e 's/^\(BRIDGE[A-Za-z0-9_]*\)=.*/\1/p'); do
         unset "$_cer_v" 2>/dev/null || true
     done
     trap - EXIT INT TERM
@@ -989,7 +989,7 @@ fi
 readonly _pfctx_ctl_vars="
   PATH TMPDIR CONTEXT_MOUNT CONTEXT_DEV CONTEXT_FILE xml_file backup_xml_file XML_BASELINE_FILE
   XML_BASELINE_HASH XML_BASELINE_TRACKED PASSWORD_SYNC_FAILED XML_SYNC_FAILED CONTEXT_ERROR XML_COMMIT_STATE
-  LOG PFCTX_LOG PFCTX_LOG_DEBUG PFCTX_LOGLEVEL_FILE PID PFCTX_CONFIG_LOCK PFCTX_LOCK_TIMEOUT PFCTX_CONFIG_CACHE PFCTX_FORCE_CHOWN
+  LOG PFCTX_LOG PFCTX_LOG_DEBUG PFCTX_LOGLEVEL_FILE PFCTX_BRIDGES_FILE PFCTX_IFCONFIG_BIN PID PFCTX_CONFIG_LOCK PFCTX_LOCK_TIMEOUT PFCTX_CONFIG_CACHE PFCTX_FORCE_CHOWN
   AUTHORIZED_KEYS_FILE PFCTX_PF_PID_FILE PFCTX_SSHD_PID PFCTX_FIRSTBOOT_FLAG FIRSTBOOT_FLAG PFCTX_BOOT_ID
   PFCTX_PKG_BUSY_FILE PFCTX_BOOTING_FILE PFCTX_RESIZE_LOCK PFCTX_RESOLV_CONF PFCTX_VAR_ETC_DIR
   PFCTX_MAX_DNS_SERVERS PFCTX_PFSENSE_INC_DIR PFCTX_DNS_RELOAD_CMD PFCTX_DNS_PHP_BIN PFCTX_DNS_PENDING_FILE
@@ -1456,6 +1456,917 @@ _ctx_lan_gw_if=""
 _ctx_lan_plan_ip=""
 _ctx_lan_plan_prefix=""
 _lg_live_target=""
+_br_active=0
+_br_prepared=0
+_br_xml_err=0
+_br_file_ok=1
+_br_reserved_roles=""
+_br_reserved_macs=""
+_br_accepted_indices=""
+_br_accepted_macs=""
+_br_accepted_plan=""
+_br_pending_commits=""
+_br_live_candidates=""
+_br_xml_rows=""
+_br_owned_rows=""
+_br_unowned_ns=""
+_br_owner_lines=""
+_ctx_phys_nics=""
+
+# Read BRIDGE<n> value for n in 0..10 without eval.
+# Args: $1 - index 0..10. Output: raw value on stdout. Returns: 0.
+_ctx_br_val_of() {
+    case "$1" in
+        0) printf '%s' "${BRIDGE0:-}" ;;
+        1) printf '%s' "${BRIDGE1:-}" ;;
+        2) printf '%s' "${BRIDGE2:-}" ;;
+        3) printf '%s' "${BRIDGE3:-}" ;;
+        4) printf '%s' "${BRIDGE4:-}" ;;
+        5) printf '%s' "${BRIDGE5:-}" ;;
+        6) printf '%s' "${BRIDGE6:-}" ;;
+        7) printf '%s' "${BRIDGE7:-}" ;;
+        8) printf '%s' "${BRIDGE8:-}" ;;
+        9) printf '%s' "${BRIDGE9:-}" ;;
+        10) printf '%s' "${BRIDGE10:-}" ;;
+    esac
+}
+
+# Read BRIDGE<n>_RSTP value for n in 0..10 without eval.
+# Args: $1 - index 0..10. Output: raw value on stdout. Returns: 0.
+_ctx_br_rstp_of() {
+    case "$1" in
+        0) printf '%s' "${BRIDGE0_RSTP:-}" ;;
+        1) printf '%s' "${BRIDGE1_RSTP:-}" ;;
+        2) printf '%s' "${BRIDGE2_RSTP:-}" ;;
+        3) printf '%s' "${BRIDGE3_RSTP:-}" ;;
+        4) printf '%s' "${BRIDGE4_RSTP:-}" ;;
+        5) printf '%s' "${BRIDGE5_RSTP:-}" ;;
+        6) printf '%s' "${BRIDGE6_RSTP:-}" ;;
+        7) printf '%s' "${BRIDGE7_RSTP:-}" ;;
+        8) printf '%s' "${BRIDGE8_RSTP:-}" ;;
+        9) printf '%s' "${BRIDGE9_RSTP:-}" ;;
+        10) printf '%s' "${BRIDGE10_RSTP:-}" ;;
+    esac
+}
+
+# Zero-fork check whether bridge handling is needed in this run (any BRIDGE<digit>* var,
+# ownership file presence/symlink, or <bridged> tag in $backup_xml_file).
+# Args: none. Returns: 0 if active, 1 if completely inactive (zero external commands).
+_ctx_br_needed() {
+    _bn_f="${PFCTX_BRIDGES_FILE:-/etc/context.d/bridges}"
+    if [ -e "$_bn_f" ] || [ -L "$_bn_f" ]; then
+        return 0
+    fi
+    _bn_nl='
+'
+    case "${_bn_nl}$(set)" in
+        *"${_bn_nl}BRIDGE"[0-9]*) return 0 ;;
+    esac
+    if [ -r "${backup_xml_file:-}" ]; then
+        while IFS= read -r _bn_line; do
+            case "$_bn_line" in
+                *"<bridged>"*|*"<bridged "*) return 0 ;;
+            esac
+        done < "$backup_xml_file"
+    fi
+    return 1
+}
+
+# Atomically write bridge ownership lines to $PFCTX_BRIDGES_FILE (mode 0644) or remove it if empty.
+# Rejects non-regular targets (symlink/directory/FIFO). Args: $1 - newline-separated lines (may be empty).
+# Returns: 0 on success, 1 on failure.
+_ctx_br_write_owner_file() {
+    _bwo_content="${1:-}"
+    _bwo_path="${PFCTX_BRIDGES_FILE:-/etc/context.d/bridges}"
+    if [ -L "$_bwo_path" ] || { [ -e "$_bwo_path" ] && [ ! -f "$_bwo_path" ]; }; then
+        return 1
+    fi
+    if [ -z "$_bwo_content" ]; then
+        if [ -f "$_bwo_path" ]; then
+            rm -f "$_bwo_path" 2>/dev/null || return 1
+        fi
+        return 0
+    fi
+    _bwo_dir=$(dirname -- "$_bwo_path")
+    [ -d "$_bwo_dir" ] || mkdir -p "$_bwo_dir" 2>/dev/null || return 1
+    _bwo_tmp=$(umask 022 && mktemp "$_bwo_dir/.bridges.tmp.XXXXXX" 2>/dev/null) || return 1
+    if ! printf '%s\n' "$_bwo_content" > "$_bwo_tmp" 2>/dev/null \
+        || ! chmod 0644 "$_bwo_tmp" 2>/dev/null \
+        || [ -L "$_bwo_path" ] \
+        || ! mv -f "$_bwo_tmp" "$_bwo_path" 2>/dev/null; then
+        rm -f "$_bwo_tmp" 2>/dev/null || true
+        return 1
+    fi
+    return 0
+}
+
+# Generate a random 8-char lowercase hex bridge ownership ID.
+# Args: none. Output: 8 hex chars on stdout. Returns: 0 on success, 1 on failure.
+_ctx_br_gen_id() {
+    _bgi_id=$(od -An -tx1 -N4 /dev/urandom 2>/dev/null | tr -dc '0-9a-f' | head -c 8)
+    case "$_bgi_id" in
+        [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f])
+            printf '%s' "$_bgi_id"
+            return 0
+            ;;
+    esac
+    return 1
+}
+
+# Sort two lowercase MAC addresses lexicographically as "mac1,mac2" (mac1 < mac2).
+# Args: $1 - macA, $2 - macB. Output: "min,max". Returns: 0.
+_ctx_br_sort_macs() {
+    awk -v a="$1" -v b="$2" 'BEGIN { if (a <= b) print a "," b; else print b "," a }'
+}
+
+# Look up the lowercase MAC of an XML interface role from _xml_roles_meta (falling back to _ctx_phys_nics by <if>).
+# Args: $1 - role name. Output: lowercase MAC (empty if unknown). Returns: 0.
+_ctx_br_role_mac() {
+    _brm_role="$1"
+    _brm_if=""
+    _brm_mac=""
+    while IFS= read -r _brm_line; do
+        [ -n "$_brm_line" ] || continue
+        _brm_line="${_brm_line%"${PFCTX_FS}END"}"
+        _brm_r="${_brm_line%%"$PFCTX_FS"*}"; _brm_rest="${_brm_line#*"$PFCTX_FS"}"
+        [ "$_brm_r" = "$_brm_role" ] || continue
+        _brm_if="${_brm_rest%%"$PFCTX_FS"*}"
+        _brm_mac=$(printf '%s' "${_brm_rest#*"$PFCTX_FS"}" | tr -d "\"'[:space:]" | tr '[:upper:]' '[:lower:]')
+        break
+    done <<EOF
+$_xml_roles_meta
+EOF
+    if [ -z "$_brm_mac" ] && [ -n "$_brm_if" ]; then
+        while IFS='|' read -r _brm_pif _brm_pmac; do
+            if [ "${_brm_pif:-}" = "$_brm_if" ]; then
+                _brm_mac="$_brm_pmac"
+                break
+            fi
+        done <<EOF
+$_ctx_phys_nics
+EOF
+    fi
+    printf '%s' "$_brm_mac"
+}
+
+# Check whether an XML interface role (if non-empty) or live interface has any forbidden address,
+# gateway, VIP, DHCP/RA server, or non-link-local route (never strips addresses).
+# Args: $1 - XML role (may be empty), $2 - device name (e.g. vtnet1 or bridge0), $3 - live ifconfig output.
+# Returns: 0 if clean, 1 if any forbidden address/service/route exists.
+_ctx_br_iface_is_clean() {
+    _bic_role="${1:-}"
+    _bic_dev="${2:-}"
+    _bic_ifout="${3:-}"
+    if [ -n "$_bic_role" ]; then
+        _bic_pack=""
+        if ! _bic_pack=$(xml sel -t \
+            -v "normalize-space(//interfaces/${_bic_role}/ipaddr[1])" -o "$PFCTX_FS" \
+            -v "normalize-space(//interfaces/${_bic_role}/subnet[1])" -o "$PFCTX_FS" \
+            -v "normalize-space(//interfaces/${_bic_role}/ipaddrv6[1])" -o "$PFCTX_FS" \
+            -v "normalize-space(//interfaces/${_bic_role}/subnetv6[1])" -o "$PFCTX_FS" \
+            -v "normalize-space(//interfaces/${_bic_role}/track6-interface[1])" -o "$PFCTX_FS" \
+            -v "normalize-space(//interfaces/${_bic_role}/gateway[1])" -o "$PFCTX_FS" \
+            -v "normalize-space(//interfaces/${_bic_role}/gatewayv6[1])" -o "$PFCTX_FS" \
+            -v "count(//gateways/gateway_item[interface='${_bic_role}'])" -o "$PFCTX_FS" \
+            -v "count(//virtualip/vip[interface='${_bic_role}'])" -o "$PFCTX_FS" \
+            -v "count(//dhcpd/${_bic_role}[enable or normalize-space(range/from)!=''])" -o "$PFCTX_FS" \
+            -v "count(//dhcpdv6/${_bic_role}[enable or (normalize-space(ramode)!='' and ramode!='disabled') or normalize-space(range/from)!=''])" -o "$PFCTX_FS" \
+            -v "count(//staticroutes/route[interface='${_bic_role}'])" -o "${PFCTX_FS}END" \
+            "$backup_xml_file" 2>/dev/null); then
+            return 1
+        fi
+        case "$_bic_pack" in
+            *"$PFCTX_FS"END) _bic_pack="${_bic_pack%"${PFCTX_FS}END"}" ;;
+            *) return 1 ;;
+        esac
+        _bic_ip4="${_bic_pack%%"$PFCTX_FS"*}"; _bic_pack="${_bic_pack#*"$PFCTX_FS"}"
+        _bic_sub4="${_bic_pack%%"$PFCTX_FS"*}"; _bic_pack="${_bic_pack#*"$PFCTX_FS"}"
+        _bic_ip6="${_bic_pack%%"$PFCTX_FS"*}"; _bic_pack="${_bic_pack#*"$PFCTX_FS"}"
+        _bic_sub6="${_bic_pack%%"$PFCTX_FS"*}"; _bic_pack="${_bic_pack#*"$PFCTX_FS"}"
+        _bic_t6="${_bic_pack%%"$PFCTX_FS"*}"; _bic_pack="${_bic_pack#*"$PFCTX_FS"}"
+        _bic_gw4="${_bic_pack%%"$PFCTX_FS"*}"; _bic_pack="${_bic_pack#*"$PFCTX_FS"}"
+        _bic_gw6="${_bic_pack%%"$PFCTX_FS"*}"; _bic_pack="${_bic_pack#*"$PFCTX_FS"}"
+        _bic_gwi="${_bic_pack%%"$PFCTX_FS"*}"; _bic_pack="${_bic_pack#*"$PFCTX_FS"}"
+        _bic_vip="${_bic_pack%%"$PFCTX_FS"*}"; _bic_pack="${_bic_pack#*"$PFCTX_FS"}"
+        _bic_d4="${_bic_pack%%"$PFCTX_FS"*}"; _bic_pack="${_bic_pack#*"$PFCTX_FS"}"
+        _bic_d6="${_bic_pack%%"$PFCTX_FS"*}"; _bic_sr="${_bic_pack#*"$PFCTX_FS"}"
+        if [ -n "$_bic_ip4" ] || [ -n "$_bic_sub4" ] || [ -n "$_bic_ip6" ] || [ -n "$_bic_sub6" ] \
+            || [ -n "$_bic_t6" ] || [ -n "$_bic_gw4" ] || [ -n "$_bic_gw6" ] \
+            || [ "${_bic_gwi:-1}" != "0" ] || [ "${_bic_vip:-1}" != "0" ] \
+            || [ "${_bic_d4:-1}" != "0" ] || [ "${_bic_d6:-1}" != "0" ] || [ "${_bic_sr:-1}" != "0" ]; then
+            return 1
+        fi
+    fi
+    if [ -n "$_bic_ifout" ]; then
+        if printf '%s\n' "$_bic_ifout" | awk '
+            $1 == "inet" { exit 1 }
+            $1 == "inet6" {
+                a = tolower($2); sub(/%.*/, "", a)
+                if (a !~ /^fe80:/) exit 1
+            }
+        '; then
+            :
+        else
+            return 1
+        fi
+    fi
+    if [ -n "$_bic_dev" ] && [ -n "${_br_netstat_out:-}" ]; then
+        if printf '%s\n' "$_br_netstat_out" | awk -v dev="$_bic_dev" '
+            BEGIN { sec = 0; ifcol = 0 }
+            /^Internet:/ { sec = 4; ifcol = 0; next }
+            /^Internet6:/ { sec = 6; ifcol = 0; next }
+            /^Destination[[:space:]]/ {
+                for (i = 1; i <= NF; i++) if ($i == "Netif" || $i == "Iface") { ifcol = i; break }
+                next
+            }
+            sec > 0 && NF >= 3 {
+                nif = (ifcol > 0 && ifcol <= NF) ? $ifcol : $NF
+                if (nif != dev) next
+                dst = tolower($1)
+                if (sec == 4) exit 1
+                if (sec == 6 && dst !~ /^fe80:/ && dst !~ /^ff02:/ && dst !~ /^ff01:/) exit 1
+            }
+        '; then
+            :
+        else
+            return 1
+        fi
+    fi
+    return 0
+}
+
+# Reconcile saved bridges & ownership file, reserve all saved bridge member roles/MACs
+# BEFORE role planning and any ifconfig mutation, check missing NICs on owned bridges,
+# and parse/validate all BRIDGEn definitions when NETWORK="YES".
+# Args: none. Uses: _xml_roles_meta, _ctx_phys_nics, sys_ifaces, backup_xml_file, PFCTX_BRIDGES_FILE.
+# Sets: _br_active, _br_prepared, _br_reserved_roles, _br_reserved_macs, _br_accepted_*.
+# Returns: 0.
+_ctx_br_prepare() {
+    [ "${_br_prepared:-0}" -eq 0 ] || return 0
+    _br_prepared=1
+    [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ] || return 0
+    _ctx_br_needed || return 0
+    _br_active=1
+
+    # Ensure host physical NIC inventory is available even when context.sh had no ETHx_MAC.
+    if [ -z "${sys_ifaces:-}" ]; then
+        sys_ifaces=$(ifconfig -l 2>/dev/null || true)
+    fi
+    if [ -z "${_ctx_phys_nics:-}" ] && [ -n "${sys_ifaces:-}" ]; then
+        for _bp_if in $sys_ifaces; do
+            pfctx_net_is_virtual_iface "$_bp_if" && continue
+            _bp_io=$(ifconfig "$_bp_if" 2>/dev/null || true)
+            _bp_mac=$(printf '%s\n' "$_bp_io" | awk '$1=="hwaddr"{h=$2} $1=="ether"{e=$2} END{print tolower(h!="" ? h : e)}')
+            [ -n "$_bp_mac" ] || continue
+            _ctx_phys_nics="${_ctx_phys_nics}${_ctx_phys_nics:+
+}${_bp_if}|${_bp_mac}"
+        done
+    fi
+
+    # Read all saved <bridged> entries in one batched xml sel call (prefix count() so 0 bridges exits 0; fail-closed on error).
+    _br_xml_rows=""
+    _bp_raw_pack=""
+    if ! _bp_raw_pack=$(xml sel -t \
+        -v "count(//bridges/bridged)" -n \
+        -m "//bridges/bridged" \
+        -v "normalize-space(bridgeif[1])" -o "$PFCTX_FS" \
+        -v "normalize-space(members[1])" -o "$PFCTX_FS" \
+        -v "normalize-space(descr[1])" -o "$PFCTX_FS" \
+        -v "count(enablestp)" -o "$PFCTX_FS" \
+        -v "normalize-space(proto[1])" -o "$PFCTX_FS" \
+        -v "normalize-space(stp[1])" -o "$PFCTX_FS" \
+        -v "normalize-space(span[1])" -o "$PFCTX_FS" \
+        -v "normalize-space(edge[1])" -o "$PFCTX_FS" \
+        -v "normalize-space(autoedge[1])" -o "$PFCTX_FS" \
+        -v "normalize-space(ptp[1])" -o "$PFCTX_FS" \
+        -v "normalize-space(autoptp[1])" -o "$PFCTX_FS" \
+        -v "normalize-space(static[1])" -o "$PFCTX_FS" \
+        -v "normalize-space(private[1])" -o "$PFCTX_FS" \
+        -v "normalize-space(ifpriority[1])" -o "$PFCTX_FS" \
+        -v "normalize-space(ifpathcost[1])" -o "${PFCTX_FS}END" -n \
+        "$backup_xml_file" 2>/dev/null); then
+        _br_xml_err=1
+        XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
+        pfctx_set_error_class "TRANSIENT" "xml_bridges_read_failed"
+        pfctx_log "WARN" "ContextOnly" "ERROR" 1 "Failed reading <bridges> from $backup_xml_file; refusing network changes because saved bridge members are unknown"
+        return 0
+    fi
+    _bp_nl='
+'
+    _bp_cnt="${_bp_raw_pack%%"$_bp_nl"*}"
+    case "$_bp_cnt" in
+        ''|*[!0-9]*)
+            _br_xml_err=1
+            XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
+            pfctx_set_error_class "TRANSIENT" "xml_bridges_read_failed"
+            pfctx_log "WARN" "ContextOnly" "ERROR" 1 "Malformed <bridges> count from $backup_xml_file; refusing network changes because saved bridge members are unknown"
+            return 0
+            ;;
+    esac
+    if [ "$_bp_cnt" -gt 0 ]; then
+        case "$_bp_raw_pack" in
+            *"$_bp_nl"*) _br_xml_rows="${_bp_raw_pack#*"$_bp_nl"}" ;;
+            *) _br_xml_err=1 ;;
+        esac
+    fi
+
+    # Build normalized XML bridge table with resolved member MAC pairs, and reserve ALL saved bridge members.
+    _bp_bridges_meta=""
+    _bp_row_seen=0
+    while IFS= read -r _bp_line; do
+        [ -n "$_bp_line" ] || continue
+        case "$_bp_line" in
+            *"$PFCTX_FS"END) _bp_line="${_bp_line%"${PFCTX_FS}END"}" ;;
+            *) _br_xml_err=1; break ;;
+        esac
+        _bp_row_seen=$((_bp_row_seen + 1))
+        _bp_bif="${_bp_line%%"$PFCTX_FS"*}"; _bp_line="${_bp_line#*"$PFCTX_FS"}"
+        _bp_mems="${_bp_line%%"$PFCTX_FS"*}"; _bp_line="${_bp_line#*"$PFCTX_FS"}"
+        _bp_descr="${_bp_line%%"$PFCTX_FS"*}"; _bp_line="${_bp_line#*"$PFCTX_FS"}"
+        _bp_enst="${_bp_line%%"$PFCTX_FS"*}"; _bp_line="${_bp_line#*"$PFCTX_FS"}"
+        _bp_proto="${_bp_line%%"$PFCTX_FS"*}"; _bp_line="${_bp_line#*"$PFCTX_FS"}"
+        _bp_stp="${_bp_line%%"$PFCTX_FS"*}"; _bp_line="${_bp_line#*"$PFCTX_FS"}"
+        _bp_span="${_bp_line%%"$PFCTX_FS"*}"; _bp_line="${_bp_line#*"$PFCTX_FS"}"
+        _bp_edge="${_bp_line%%"$PFCTX_FS"*}"; _bp_line="${_bp_line#*"$PFCTX_FS"}"
+        _bp_aedge="${_bp_line%%"$PFCTX_FS"*}"; _bp_line="${_bp_line#*"$PFCTX_FS"}"
+        _bp_ptp="${_bp_line%%"$PFCTX_FS"*}"; _bp_line="${_bp_line#*"$PFCTX_FS"}"
+        _bp_aptp="${_bp_line%%"$PFCTX_FS"*}"; _bp_line="${_bp_line#*"$PFCTX_FS"}"
+        _bp_stat="${_bp_line%%"$PFCTX_FS"*}"; _bp_line="${_bp_line#*"$PFCTX_FS"}"
+        _bp_priv="${_bp_line%%"$PFCTX_FS"*}"; _bp_line="${_bp_line#*"$PFCTX_FS"}"
+        _bp_ifpri="${_bp_line%%"$PFCTX_FS"*}"; _bp_ifpc="${_bp_line#*"$PFCTX_FS"}"
+
+        # Reserve every member role and its MAC across ALL saved bridges (owned and foreign).
+        _bp_mcnt=0; _bp_rm1=""; _bp_rm2=""; _bp_r1=""; _bp_r2=""
+        _bp_old_ifs=$IFS; IFS=','
+        for _bp_mr in $_bp_mems; do
+            IFS=$_bp_old_ifs
+            _bp_mr=$(printf '%s' "$_bp_mr" | tr -d '[:space:]')
+            [ -n "$_bp_mr" ] || { IFS=','; continue; }
+            case " $_br_reserved_roles " in
+                *" $_bp_mr "*) ;;
+                *) _br_reserved_roles="${_br_reserved_roles}${_br_reserved_roles:+ }${_bp_mr}" ;;
+            esac
+            _bp_mm=$(_ctx_br_role_mac "$_bp_mr")
+            if [ -n "$_bp_mm" ]; then
+                case " $_br_reserved_macs " in
+                    *" $_bp_mm "*) ;;
+                    *) _br_reserved_macs="${_br_reserved_macs}${_br_reserved_macs:+ }${_bp_mm}" ;;
+                esac
+            fi
+            _bp_mcnt=$((_bp_mcnt + 1))
+            if [ "$_bp_mcnt" -eq 1 ]; then _bp_r1="$_bp_mr"; _bp_rm1="$_bp_mm"
+            elif [ "$_bp_mcnt" -eq 2 ]; then _bp_r2="$_bp_mr"; _bp_rm2="$_bp_mm"
+            fi
+            IFS=','
+        done
+        IFS=$_bp_old_ifs
+        _bp_pair=""
+        if [ "$_bp_mcnt" -eq 2 ] && [ -n "$_bp_rm1" ] && [ -n "$_bp_rm2" ] && [ "$_bp_rm1" != "$_bp_rm2" ]; then
+            _bp_pair=$(_ctx_br_sort_macs "$_bp_rm1" "$_bp_rm2")
+        fi
+        _bp_bridges_meta="${_bp_bridges_meta}${_bp_bridges_meta:+
+}${_bp_bif}|${_bp_mems}|${_bp_descr}|${_bp_pair}|${_bp_enst}|${_bp_proto}|${_bp_stp}|${_bp_span}|${_bp_edge}|${_bp_aedge}|${_bp_ptp}|${_bp_aptp}|${_bp_stat}|${_bp_priv}|${_bp_ifpri}|${_bp_ifpc}"
+    done <<EOF
+$_br_xml_rows
+EOF
+    if [ "$_br_xml_err" -eq 1 ] || [ "$_bp_row_seen" -ne "$_bp_cnt" ]; then
+        _br_xml_err=1
+        XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
+        pfctx_set_error_class "TRANSIENT" "xml_bridges_read_failed"
+        pfctx_log "WARN" "ContextOnly" "ERROR" 1 "Malformed <bridges> output from $backup_xml_file; refusing network changes because saved bridge members are unknown"
+        return 0
+    fi
+
+    # Read and validate ownership file ($PFCTX_BRIDGES_FILE); reject symlinks/non-regular files.
+    _bp_of="${PFCTX_BRIDGES_FILE:-/etc/context.d/bridges}"
+    _br_file_ok=1
+    _bp_orig_owner=""
+    if [ -L "$_bp_of" ] || { [ -e "$_bp_of" ] && [ ! -f "$_bp_of" ]; }; then
+        _br_file_ok=0
+        pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "Refusing non-regular bridges ownership file $_bp_of; leaving bridges untouched"
+    elif [ -f "$_bp_of" ]; then
+        _bp_orig_owner=$(cat "$_bp_of" 2>/dev/null) || {
+            _br_file_ok=0
+            pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "Failed reading bridges ownership file $_bp_of; leaving bridges untouched"
+        }
+    fi
+
+    # Startup reconciliation of intent/confirmed lines against saved XML bridges.
+    _br_owner_lines=""
+    _br_owned_rows=""
+    if [ "$_br_file_ok" -eq 1 ] && [ -n "$_bp_orig_owner" ]; then
+        _bp_prom_ns=""
+        _bp_prom_bifs=""
+        _bp_new_confirmed=""
+        # Pass 1: resolve intent lines (promote ONLY if XML has matching id + bridgeif + MAC pair).
+        while IFS='|' read -r _bo_st _bo_n _bo_id _bo_bif _bo_m1 _bo_m2 _bo_extra; do
+            [ "$_bo_st" = "intent" ] || continue
+            [ -z "$_bo_extra" ] || continue
+            case "$_bo_n" in 0|1|2|3|4|5|6|7|8|9|10) ;; *) continue ;; esac
+            case "$_bo_id" in [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;; *) continue ;; esac
+            _bp_want_d="pfcontext BRIDGE${_bo_n} #${_bo_id}"
+            _bp_hit=0
+            while IFS='|' read -r _xb_if _xb_m _xb_d _xb_p _xb_rest; do
+                if [ "$_xb_if" = "$_bo_bif" ] && [ "$_xb_d" = "$_bp_want_d" ] && [ "$_xb_p" = "${_bo_m1},${_bo_m2}" ]; then
+                    _bp_hit=1
+                    break
+                fi
+            done <<EOF
+$_bp_bridges_meta
+EOF
+            if [ "$_bp_hit" -eq 1 ]; then
+                _bp_new_confirmed="${_bp_new_confirmed}${_bp_new_confirmed:+
+}confirmed|${_bo_n}|${_bo_id}|${_bo_bif}|${_bo_m1}|${_bo_m2}"
+                _bp_prom_ns="${_bp_prom_ns} ${_bo_n}"
+                _bp_prom_bifs="${_bp_prom_bifs} ${_bo_bif}"
+            fi
+        done <<EOF
+$_bp_orig_owner
+EOF
+        # Pass 2: keep confirmed lines whose bridge (same id + bridgeif) still exists in XML and was not superseded.
+        _bp_kept_confirmed=""
+        while IFS='|' read -r _bo_st _bo_n _bo_id _bo_bif _bo_m1 _bo_m2 _bo_extra; do
+            [ "$_bo_st" = "confirmed" ] || continue
+            [ -z "$_bo_extra" ] || continue
+            case "$_bo_n" in 0|1|2|3|4|5|6|7|8|9|10) ;; *) continue ;; esac
+            case "$_bo_id" in [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;; *) continue ;; esac
+            case " $_bp_prom_ns " in *" $_bo_n "*) continue ;; esac
+            case " $_bp_prom_bifs " in *" $_bo_bif "*) continue ;; esac
+            _bp_want_d="pfcontext BRIDGE${_bo_n} #${_bo_id}"
+            _bp_exists=0
+            while IFS='|' read -r _xb_if _xb_m _xb_d _xb_p _xb_rest; do
+                if [ "$_xb_if" = "$_bo_bif" ] && [ "$_xb_d" = "$_bp_want_d" ]; then
+                    _bp_exists=1
+                    break
+                fi
+            done <<EOF
+$_bp_bridges_meta
+EOF
+            if [ "$_bp_exists" -eq 1 ]; then
+                _bp_kept_confirmed="${_bp_kept_confirmed}${_bp_kept_confirmed:+
+}confirmed|${_bo_n}|${_bo_id}|${_bo_bif}|${_bo_m1}|${_bo_m2}"
+            fi
+        done <<EOF
+$_bp_orig_owner
+EOF
+        _br_owner_lines="$_bp_kept_confirmed"
+        if [ -n "$_bp_new_confirmed" ]; then
+            _br_owner_lines="${_br_owner_lines}${_br_owner_lines:+
+}${_bp_new_confirmed}"
+        fi
+        if [ "$_br_owner_lines" != "$_bp_orig_owner" ]; then
+            if ! _ctx_br_write_owner_file "$_br_owner_lines"; then
+                _br_file_ok=0
+                pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "Failed reconciling bridges ownership file $_bp_of"
+            fi
+        fi
+    fi
+
+    # Classify every saved <bridged> as OWNED or FOREIGN; require unique bridgeif, unique
+    # pfcontext BRIDGE<n> label, and unique confirmed ownership record before claiming ownership.
+    _br_unowned_ns=""
+    _br_owned_bifs=""
+    while IFS='|' read -r _xb_if _xb_m _xb_d _xb_p _xb_rest; do
+        [ -n "${_xb_if:-}" ] || continue
+        _xb_ln=""
+        _xb_lid=""
+        case "$_xb_d" in
+            "pfcontext BRIDGE"[0-9]" #"[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]|"pfcontext BRIDGE10 #"[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f])
+                _xb_tmp="${_xb_d#pfcontext BRIDGE}"
+                _xb_ln="${_xb_tmp%% *}"
+                _xb_lid="${_xb_d##*#}"
+                ;;
+        esac
+        [ -n "$_xb_ln" ] || continue
+        # Count bridgeif and BRIDGE<n> label occurrences across ALL saved <bridged> rows.
+        _xb_if_cnt=0; _xb_lbl_cnt=0
+        while IFS='|' read -r _cb_if _cb_m _cb_d _cb_rest; do
+            [ -n "${_cb_if:-}" ] || continue
+            [ "$_cb_if" = "$_xb_if" ] && _xb_if_cnt=$((_xb_if_cnt + 1))
+            case "$_cb_d" in
+                "pfcontext BRIDGE${_xb_ln} #"*) _xb_lbl_cnt=$((_xb_lbl_cnt + 1)) ;;
+            esac
+        done <<EOF
+$_bp_bridges_meta
+EOF
+        _xb_rec_cnt=0; _xb_n_cnt=0; _xb_bif_rec_cnt=0; _xb_m1=""; _xb_m2=""
+        if [ "$_br_file_ok" -eq 1 ] && [ -n "$_br_owner_lines" ]; then
+            while IFS='|' read -r _bo_st _bo_n _bo_id _bo_bif _bo_m1 _bo_m2; do
+                [ "$_bo_st" = "confirmed" ] || continue
+                [ "$_bo_n" = "$_xb_ln" ] && _xb_n_cnt=$((_xb_n_cnt + 1))
+                [ "$_bo_bif" = "$_xb_if" ] && _xb_bif_rec_cnt=$((_xb_bif_rec_cnt + 1))
+                if [ "$_bo_n" = "$_xb_ln" ] && [ "$_bo_id" = "$_xb_lid" ] && [ "$_bo_bif" = "$_xb_if" ] \
+                    && [ -n "$_xb_p" ] && [ "$_xb_p" = "${_bo_m1},${_bo_m2}" ]; then
+                    _xb_rec_cnt=$((_xb_rec_cnt + 1))
+                    _xb_m1="$_bo_m1"; _xb_m2="$_bo_m2"
+                fi
+            done <<EOF
+$_br_owner_lines
+EOF
+        fi
+        if [ "$_xb_if_cnt" -eq 1 ] && [ "$_xb_lbl_cnt" -eq 1 ] \
+            && [ "$_xb_rec_cnt" -eq 1 ] && [ "$_xb_n_cnt" -eq 1 ] && [ "$_xb_bif_rec_cnt" -eq 1 ]; then
+            _br_owned_rows="${_br_owned_rows}${_br_owned_rows:+
+}${_xb_ln}|${_xb_lid}|${_xb_if}|${_xb_m1}|${_xb_m2}|${_xb_m}"
+            _br_owned_bifs="${_br_owned_bifs} ${_xb_if}"
+        else
+            _br_unowned_ns="${_br_unowned_ns} ${_xb_ln}"
+            pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "Bridge ${_xb_if} (BRIDGE${_xb_ln}, label '${_xb_d}'): non-unique bridgeif (${_xb_if_cnt}), label (${_xb_lbl_cnt}), or missing/duplicate ownership record (${_xb_rec_cnt}/${_xb_n_cnt}/${_xb_bif_rec_cnt}); leaving unmanaged"
+        fi
+    done <<EOF
+$_bp_bridges_meta
+EOF
+
+    # Section 5: warn if any owned bridge has a missing member NIC (leave XML and member roles unchanged).
+    while IFS='|' read -r _ow_n _ow_id _ow_bif _ow_m1 _ow_m2 _ow_mems; do
+        [ -n "${_ow_bif:-}" ] || continue
+        for _ow_cm in "$_ow_m1" "$_ow_m2"; do
+            _ow_found=0
+            while IFS='|' read -r _ow_pif _ow_pmac; do
+                if [ "${_ow_pmac:-}" = "$_ow_cm" ]; then
+                    _ow_found=1; break
+                fi
+            done <<EOF
+$_ctx_phys_nics
+EOF
+            if [ "$_ow_found" -eq 0 ]; then
+                pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "Owned bridge BRIDGE${_ow_n} (${_ow_bif}): member NIC (MAC=${_ow_cm}) is missing; leaving XML and member roles unchanged"
+                break
+            fi
+        done
+    done <<EOF
+$_br_owned_rows
+EOF
+
+    # Only parse/validate BRIDGEn when NETWORK="YES" and ownership file is valid.
+    [ "${NETWORK:-}" = "YES" ] || return 0
+    [ "$_br_file_ok" -eq 1 ] || return 0
+
+    # Warn and ignore any BRIDGE<num> outside 0..10 with non-empty value.
+    _bp_bad_nums=$(set | sed -n 's/^BRIDGE\([0-9][0-9]*\)=\(.*\)/\1|\2/p')
+    while IFS='|' read -r _bn_num _bn_raw; do
+        [ -n "${_bn_num:-}" ] || continue
+        case "$_bn_num" in
+            0|1|2|3|4|5|6|7|8|9|10) continue ;;
+        esac
+        _bn_val=$(printf '%s' "$_bn_raw" | tr -d "\"'[:space:]")
+        [ -n "$_bn_val" ] || continue
+        pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "BRIDGE${_bn_num}: unsupported bridge index (allowed: BRIDGE0..BRIDGE10); ignoring"
+    done <<EOF
+$_bp_bad_nums
+EOF
+
+    # Parse BRIDGE0..BRIDGE10 syntax and resolve MAC -> single physical NIC.
+    _bp_cands=""
+    _bp_used_toks=""
+    _bp_dup_toks=""
+    _bp_used_ifs=""
+    _bp_dup_ifs=""
+    for _bn in 0 1 2 3 4 5 6 7 8 9 10; do
+        _bv=$(_ctx_br_val_of "$_bn")
+        _bv_trim=$(printf '%s' "$_bv" | tr -d '[:space:]')
+        [ -n "$_bv_trim" ] || continue
+        case "$_bv" in
+            *,*,*) pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "BRIDGE${_bn}: expected exactly two comma-separated ETHx tokens; skipping"; continue ;;
+            *,*) ;;
+            *) pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "BRIDGE${_bn}: expected two comma-separated ETHx tokens; skipping"; continue ;;
+        esac
+        _bt1=$(printf '%s' "${_bv%%,*}" | tr -d '[:space:]')
+        _bt2=$(printf '%s' "${_bv#*,}" | tr -d '[:space:]')
+        _bi1=$(_ctx_ifvar_index "$_bt1" 2>/dev/null) || { pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "BRIDGE${_bn}: invalid token '${_bt1}'; skipping"; continue; }
+        _bi2=$(_ctx_ifvar_index "$_bt2" 2>/dev/null) || { pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "BRIDGE${_bn}: invalid token '${_bt2}'; skipping"; continue; }
+        if [ "$_bi1" = "$_bi2" ]; then
+            pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "BRIDGE${_bn}: both members refer to the same ETH${_bi1}; skipping"
+            continue
+        fi
+        _bm1=$(_ctx_eth_mac_of "$_bi1" | tr -d "\"'[:space:]" | tr '[:upper:]' '[:lower:]')
+        _bm2=$(_ctx_eth_mac_of "$_bi2" | tr -d "\"'[:space:]" | tr '[:upper:]' '[:lower:]')
+        if [ -z "$_bm1" ] || [ -z "$_bm2" ]; then
+            pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "BRIDGE${_bn}: missing ETH${_bi1}_MAC or ETH${_bi2}_MAC; skipping"
+            continue
+        fi
+        if [ "$_bm1" = "$_bm2" ]; then
+            pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "BRIDGE${_bn}: members resolve to identical MAC ${_bm1}; skipping"
+            continue
+        fi
+        _bf1=""; _bc1=0; _bf2=""; _bc2=0
+        while IFS='|' read -r _pif _pmac; do
+            [ -n "${_pif:-}" ] || continue
+            if [ "$_pmac" = "$_bm1" ]; then _bf1="$_pif"; _bc1=$((_bc1 + 1)); fi
+            if [ "$_pmac" = "$_bm2" ]; then _bf2="$_pif"; _bc2=$((_bc2 + 1)); fi
+        done <<EOF
+$_ctx_phys_nics
+EOF
+        if [ "$_bc1" -ne 1 ] || [ "$_bc2" -ne 1 ] || [ "$_bf1" = "$_bf2" ]; then
+            pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "BRIDGE${_bn}: members must resolve to two distinct physical NICs (found ${_bc1}/${_bc2}); skipping"
+            continue
+        fi
+        for _ut in "$_bi1" "$_bi2"; do
+            case " $_bp_used_toks " in
+                *" $_ut "*) _bp_dup_toks="${_bp_dup_toks} ${_ut}" ;;
+                *) _bp_used_toks="${_bp_used_toks} ${_ut}" ;;
+            esac
+        done
+        for _ui in "$_bf1" "$_bf2"; do
+            case " $_bp_used_ifs " in
+                *" $_ui "*) _bp_dup_ifs="${_bp_dup_ifs} ${_ui}" ;;
+                *) _bp_used_ifs="${_bp_used_ifs} ${_ui}" ;;
+            esac
+        done
+        _bp_cands="${_bp_cands}${_bp_cands:+
+}${_bn}|${_bi1}|${_bf1}|${_bm1}|${_bi2}|${_bf2}|${_bm2}"
+    done
+    [ -n "$_bp_cands" ] || return 0
+
+    # Collect shared XML/runtime dependency tables ONCE for all candidates.
+    _br_netstat_out=$(netstat -rnW 2>/dev/null || netstat -rn 2>/dev/null || true)
+    _bp_lagg_mems=$(xml sel -t -m "//laggs/lagg/members" -v "normalize-space(.)" -n "$backup_xml_file" 2>/dev/null | tr ',' '\n' | tr -d ' \t\r' || true)
+    _bp_vlan_ifs=$(xml sel -t -m "//vlans/vlan/if|//qinqs/qinqentry/if" -v "normalize-space(.)" -n "$backup_xml_file" 2>/dev/null | tr -d ' \t\r' || true)
+    _bp_ppp_ports=$(xml sel -t -m "//ppps/ppp/ports" -v "normalize-space(.)" -n "$backup_xml_file" 2>/dev/null | tr ',' '\n' | tr -d ' \t\r' || true)
+    _bp_live_br_mems=""
+    for _lb_if in $sys_ifaces; do
+        case "$_lb_if" in
+            bridge[0-9]*)
+                _lb_out=$(ifconfig "$_lb_if" 2>/dev/null || true)
+                _lb_ms=$(printf '%s\n' "$_lb_out" | awk '$1 == "member:" && NF >= 2 { print $2 }')
+                for _lb_m in $_lb_ms; do
+                    _bp_live_br_mems="${_bp_live_br_mems}${_bp_live_br_mems:+
+}${_lb_if}|${_lb_m}"
+                done
+                ;;
+        esac
+    done
+    _bp_iface_descrs=$(xml sel -t -m "//interfaces/*" \
+        -v "local-name()" -o "$PFCTX_FS" \
+        -v "normalize-space(if[1])" -o "$PFCTX_FS" \
+        -v "normalize-space(descr[1])" -o "$PFCTX_FS" \
+        -v "count(enable)" -o "${PFCTX_FS}END" -n "$backup_xml_file" 2>/dev/null || true)
+
+    # Validate every candidate without mutating anything; accept only fully valid bridges.
+    while IFS='|' read -r _cn _ci1 _cf1 _cm1 _ci2 _cf2 _cm2; do
+        [ -n "${_cn:-}" ] || continue
+        # 1. Cross-BRIDGEn duplicate member rejects BOTH bridges.
+        _c_dup=0
+        for _dt in "$_ci1" "$_ci2"; do
+            case " $_bp_dup_toks " in *" $_dt "*) _c_dup=1 ;; esac
+        done
+        for _di in "$_cf1" "$_cf2"; do
+            case " $_bp_dup_ifs " in *" $_di "*) _c_dup=1 ;; esac
+        done
+        if [ "$_c_dup" -eq 1 ]; then
+            pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "BRIDGE${_cn}: member NIC is also referenced in another BRIDGEn; skipping both"
+            continue
+        fi
+        # 2. Unowned pfcontext label for BRIDGE<n> blocks adoption.
+        case " $_br_unowned_ns " in
+            *" $_cn "*)
+                pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "BRIDGE${_cn}: existing unowned pfcontext bridge label blocks modification; skipping"
+                continue
+                ;;
+        esac
+        # Locate existing owned record for BRIDGE<n> (if any).
+        _c_own_id=""; _c_own_bif=""; _c_own_optm=""
+        while IFS='|' read -r _ow_n _ow_id _ow_bif _ow_m1 _ow_m2 _ow_mems; do
+            if [ "$_ow_n" = "$_cn" ]; then
+                _c_own_id="$_ow_id"; _c_own_bif="$_ow_bif"
+                break
+            fi
+        done <<EOF
+$_br_owned_rows
+EOF
+        # 3. Check both members: not LAN/WAN, not in other saved bridge, no live bridge membership outside own bridge,
+        #    not disabled, not LAGG/VLAN/QinQ/PPP, no address/gw/VIP/DHCP/RA/route.
+        _c_bad=""
+        _c_r1=""; _c_r2=""
+        _c_pos=0
+        for _cm_pair in "${_ci1}|${_cf1}|${_cm1}" "${_ci2}|${_cf2}|${_cm2}"; do
+            _c_pos=$((_c_pos + 1))
+            _mi="${_cm_pair%%|*}"; _mr="${_cm_pair#*|}"; _mf="${_mr%%|*}"; _mm="${_mr#*|}"
+            # Plan LAN/WAN check (WAN_IF/LAN_IF/TYPE) BEFORE excluding IP/MASK/GATEWAY.
+            if { [ -n "${_ctx_wan_if_idx:-}" ] && [ "$_mi" = "$_ctx_wan_if_idx" ]; } \
+                || { [ -n "${_ctx_lan_if_idx:-}" ] && [ "$_mi" = "$_ctx_lan_if_idx" ]; }; then
+                _c_bad="ETH${_mi} is selected as WAN/LAN by WAN_IF/LAN_IF"; break
+            fi
+            _mt=$(get_ctx_var "$_mi" "TYPE" | tr -d "\"'[:space:]" | tr '[:upper:]' '[:lower:]')
+            case "$_mt" in
+                wan|lan) _c_bad="ETH${_mi} has TYPE=${_mt}"; break ;;
+            esac
+            # Existing XML role of this member: must be at most ONE physical role with consistent
+            # <if> and <spoofmac>; reject virtual roles sharing the MAC, conflicting if/spoofmac,
+            # manual roles lacking spoofmac, or ambiguous multi-role matches without modifying them.
+            _m_role=""
+            _m_role_cnt=0
+            while IFS= read -r _xrl; do
+                [ -n "$_xrl" ] || continue
+                _xrl="${_xrl%"${PFCTX_FS}END"}"
+                _xr_n="${_xrl%%"$PFCTX_FS"*}"; _xrl="${_xrl#*"$PFCTX_FS"}"
+                _xr_i="${_xrl%%"$PFCTX_FS"*}"
+                _xr_m=$(printf '%s' "${_xrl#*"$PFCTX_FS"}" | tr -d "\"'[:space:]" | tr '[:upper:]' '[:lower:]')
+                if pfctx_net_is_virtual_iface "$_xr_i"; then
+                    if [ -n "$_xr_m" ] && [ "$_xr_m" = "$_mm" ]; then
+                        _c_bad="virtual role ${_xr_n} (${_xr_i}) shares MAC ${_mm}"
+                        break
+                    fi
+                    continue
+                fi
+                if { [ -n "$_xr_m" ] && [ "$_xr_m" = "$_mm" ]; } || { [ -n "$_xr_i" ] && [ "$_xr_i" = "$_mf" ]; }; then
+                    if [ "$_xr_n" = "wan" ] || [ "$_xr_n" = "lan" ]; then
+                        _c_bad="NIC ${_mf} is bound to ${_xr_n} in config.xml"
+                        break
+                    fi
+                    if [ "$_xr_i" != "$_mf" ] || [ "$_xr_m" != "$_mm" ]; then
+                        _c_bad="role ${_xr_n} has inconsistent binding (if=${_xr_i:-none}, spoofmac=${_xr_m:-none}) for ${_mf} (${_mm})"
+                        break
+                    fi
+                    _m_role_cnt=$((_m_role_cnt + 1))
+                    if [ "$_m_role_cnt" -gt 1 ]; then
+                        _c_bad="multiple XML roles match ${_mf} (${_mm})"
+                        break
+                    fi
+                    _m_role="$_xr_n"
+                fi
+            done <<EOF
+$_xml_roles_meta
+EOF
+            [ -z "$_c_bad" ] || break
+            # Check not in another saved bridge (any <bridged> other than our own _c_own_bif).
+            while IFS='|' read -r _xb_if _xb_m _xb_d _xb_p _xb_rest; do
+                [ -n "${_xb_if:-}" ] || continue
+                [ -n "$_c_own_bif" ] && [ "$_xb_if" = "$_c_own_bif" ] && continue
+                case ",${_xb_m}," in
+                    *",${_m_role},"*)
+                        [ -n "$_m_role" ] && _c_bad="role ${_m_role} belongs to another saved bridge ${_xb_if}"
+                        ;;
+                esac
+                case ",${_xb_p}," in
+                    *",${_mm},"*) _c_bad="MAC ${_mm} belongs to another saved bridge ${_xb_if}" ;;
+                esac
+                [ -z "$_c_bad" ] || break
+            done <<EOF
+$_bp_bridges_meta
+EOF
+            [ -z "$_c_bad" ] || break
+            # Check live bridge membership outside own saved bridge.
+            while IFS='|' read -r _lbi _lbm; do
+                if [ "${_lbm:-}" = "$_mf" ]; then
+                    if [ -z "$_c_own_bif" ] || [ "$_lbi" != "$_c_own_bif" ]; then
+                        _c_bad="NIC ${_mf} is already a live member of ${_lbi}"
+                        break
+                    fi
+                fi
+            done <<EOF
+$_bp_live_br_mems
+EOF
+            [ -z "$_c_bad" ] || break
+            # Check existing role not manually disabled.
+            if [ -n "$_m_role" ]; then
+                _m_en=$(xml sel -t -v "count(//interfaces/${_m_role}/enable)" "$backup_xml_file" 2>/dev/null || echo 0)
+                if [ "$_m_en" != "1" ]; then
+                    _c_bad="existing role ${_m_role} is disabled"; break
+                fi
+            fi
+            # Check not in LAGG / VLAN / QinQ / PPP.
+            if printf '%s\n' "$_bp_lagg_mems" | grep -qx "$_mf" 2>/dev/null; then
+                _c_bad="NIC ${_mf} is a LAGG member"; break
+            fi
+            if printf '%s\n' "$_bp_vlan_ifs" | grep -qx "$_mf" 2>/dev/null; then
+                _c_bad="NIC ${_mf} is a VLAN/QinQ parent"; break
+            fi
+            if printf '%s\n' "$_bp_ppp_ports" | grep -qx "$_mf" 2>/dev/null; then
+                _c_bad="NIC ${_mf} is a PPP port"; break
+            fi
+            # Check clean (no XML/live IPv4/IPv6/DHCP/RA/gateway/VIP/route).
+            _m_ifout=$(ifconfig "$_mf" 2>/dev/null || true)
+            if ! _ctx_br_iface_is_clean "$_m_role" "$_mf" "$_m_ifout"; then
+                _c_bad="NIC ${_mf} (${_m_role:-unassigned}) has an address, gateway, VIP, DHCP/RA, or route"; break
+            fi
+            if [ "$_c_pos" -eq 1 ]; then _c_r1="$_m_role"; else _c_r2="$_m_role"; fi
+        done
+        if [ -z "$_c_bad" ] && [ -n "$_c_r1" ] && [ "$_c_r1" = "$_c_r2" ]; then
+            _c_bad="both members resolved to the same role ${_c_r1}"
+        fi
+        if [ -n "$_c_bad" ]; then
+            pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "BRIDGE${_cn}: ${_c_bad}; skipping"
+            continue
+        fi
+        # 4. Check no foreign interface has descr == BRIDGE<n>, and locate/validate own optM.
+        _want_descr_lc="bridge${_cn}"
+        _c_optm_cnt=0
+        while IFS= read -r _idl; do
+            [ -n "$_idl" ] || continue
+            _idl="${_idl%"${PFCTX_FS}END"}"
+            _id_role="${_idl%%"$PFCTX_FS"*}"; _idl="${_idl#*"$PFCTX_FS"}"
+            _id_if="${_idl%%"$PFCTX_FS"*}"; _idl="${_idl#*"$PFCTX_FS"}"
+            _id_des="${_idl%%"$PFCTX_FS"*}"
+            _id_des_lc=$(printf '%s' "$_id_des" | tr '[:upper:]' '[:lower:]')
+            if [ -n "$_c_own_bif" ] && [ "$_id_if" = "$_c_own_bif" ]; then
+                _c_own_optm="$_id_role"
+                _c_optm_cnt=$((_c_optm_cnt + 1))
+            elif [ "$_id_des_lc" = "$_want_descr_lc" ]; then
+                _c_bad="foreign interface ${_id_role} (${_id_if}) already uses description '${_id_des}'"
+                break
+            fi
+        done <<EOF
+$_bp_iface_descrs
+EOF
+        if [ -z "$_c_bad" ] && [ "$_c_optm_cnt" -gt 1 ]; then
+            _c_bad="ambiguous interface assignments for ${_c_own_bif} (count=${_c_optm_cnt})"
+        fi
+        if [ -z "$_c_bad" ] && [ -n "$_c_own_optm" ]; then
+            _b_ifout=""
+            if [ -n "$_c_own_bif" ]; then
+                _b_ifout=$(ifconfig "$_c_own_bif" 2>/dev/null || true)
+            fi
+            if ! _ctx_br_iface_is_clean "$_c_own_optm" "$_c_own_bif" "$_b_ifout"; then
+                _c_bad="bridge interface ${_c_own_optm} (${_c_own_bif}) has an address, gateway, VIP, DHCP/RA, or route"
+            fi
+        fi
+        # 5. For own existing <bridged>, verify no span or per-interface list references roles outside the pair.
+        if [ -z "$_c_bad" ] && [ -n "$_c_own_bif" ]; then
+            while IFS='|' read -r _xb_if _xb_m _xb_d _xb_p _xb_en _xb_pr _xb_st _xb_sp _xb_ed _xb_ae _xb_pt _xb_ap _xb_sa _xb_pv _xb_ip _xb_ic; do
+                [ "$_xb_if" = "$_c_own_bif" ] || continue
+                if [ -n "$_xb_sp" ]; then
+                    _c_bad="bridge ${_c_own_bif} has span port '${_xb_sp}'"
+                    break
+                fi
+                for _xl in "$_xb_ed" "$_xb_ae" "$_xb_pt" "$_xb_ap" "$_xb_sa" "$_xb_pv" "$_xb_st"; do
+                    [ -n "$_xl" ] || continue
+                    _xo_ifs=$IFS; IFS=','
+                    for _xt in $_xl; do
+                        IFS=$_xo_ifs
+                        _xt=$(printf '%s' "$_xt" | tr -d '[:space:]')
+                        [ -n "$_xt" ] || { IFS=','; continue; }
+                        if [ "$_xt" != "$_c_r1" ] && [ "$_xt" != "$_c_r2" ]; then
+                            _c_bad="bridge ${_c_own_bif} references external role '${_xt}'"
+                            break
+                        fi
+                        IFS=','
+                    done
+                    IFS=$_xo_ifs
+                    [ -z "$_c_bad" ] || break
+                done
+                [ -z "$_c_bad" ] || break
+                for _xl in "$_xb_ip" "$_xb_ic"; do
+                    [ -n "$_xl" ] || continue
+                    _xo_ifs=$IFS; IFS=','
+                    for _xt in $_xl; do
+                        IFS=$_xo_ifs
+                        _xt=$(printf '%s' "${_xt%%:*}" | tr -d '[:space:]')
+                        [ -n "$_xt" ] || { IFS=','; continue; }
+                        if [ "$_xt" != "$_c_r1" ] && [ "$_xt" != "$_c_r2" ]; then
+                            _c_bad="bridge ${_c_own_bif} references external role '${_xt}'"
+                            break
+                        fi
+                        IFS=','
+                    done
+                    IFS=$_xo_ifs
+                    [ -z "$_c_bad" ] || break
+                done
+                break
+            done <<EOF
+$_bp_bridges_meta
+EOF
+        fi
+        if [ -n "$_c_bad" ]; then
+            pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "BRIDGE${_cn}: ${_c_bad}; skipping"
+            continue
+        fi
+
+        # Accepted! Parse BRIDGEn_RSTP (default YES; invalid -> WARN + YES).
+        _c_rstp_raw=$(_ctx_br_rstp_of "$_cn" | tr -d "\"'[:space:]")
+        _c_rstp_lc=$(printf '%s' "$_c_rstp_raw" | tr '[:upper:]' '[:lower:]')
+        case "$_c_rstp_lc" in
+            ""|yes) _c_rstp="YES" ;;
+            no) _c_rstp="NO" ;;
+            *)
+                pfctx_log "WARN" "ContextOnly" "OK" 0 "BRIDGE${_cn}_RSTP invalid value '${_c_rstp_raw}'; defaulting to YES"
+                _c_rstp="YES"
+                ;;
+        esac
+
+        # Exclude accepted bridge members from normal interface plan; warn if ETHx_IP was set.
+        _br_accepted_indices="${_br_accepted_indices} ${_ci1} ${_ci2}"
+        _br_accepted_macs="${_br_accepted_macs} ${_cm1} ${_cm2}"
+        for _ai in "$_ci1" "$_ci2"; do
+            _aip=$(get_ctx_var "$_ai" "IP" | tr -d "\"'[:space:]")
+            if [ -n "$_aip" ]; then
+                pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "ETH${_ai}_IP ignored: NIC is a member of BRIDGE${_cn}"
+            fi
+        done
+        for _ar in "$_c_r1" "$_c_r2"; do
+            [ -n "$_ar" ] || continue
+            case " $_br_reserved_roles " in
+                *" $_ar "*) ;;
+                *) _br_reserved_roles="${_br_reserved_roles}${_br_reserved_roles:+ }${_ar}" ;;
+            esac
+        done
+        _br_accepted_plan="${_br_accepted_plan}${_br_accepted_plan:+
+}${_cn}|${_ci1}|${_cf1}|${_cm1}|${_ci2}|${_cf2}|${_cm2}|${_c_rstp}|${_c_own_id}|${_c_own_bif}|${_c_own_optm}|${_c_r1}|${_c_r2}"
+    done <<EOF
+$_bp_cands
+EOF
+    return 0
+}
 
 if [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ]; then
     if ! pfctx_net_snapshot_init "${XML_BASELINE_FILE:-$xml_file}" "$PFCTX_RESOLV_CONF"; then
@@ -1512,6 +2423,8 @@ if [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ];
             # hwaddr is the permanent address when a spoofmac is applied; otherwise only ether is printed.
             sys_mac=$(printf '%s\n' "$_ctx_if_out" | awk '$1=="hwaddr"{h=$2} $1=="ether"{e=$2} END{print tolower(h!="" ? h : e)}')
             [ -n "$sys_mac" ] || continue
+            _ctx_phys_nics="${_ctx_phys_nics}${_ctx_phys_nics:+
+}${iface}|${sys_mac}"
             case " $_claimed_ctx_macs " in
                 *" $sys_mac "*) continue ;;
             esac
@@ -1606,6 +2519,7 @@ EOF
                 fi
             fi
         fi
+        _ctx_br_prepare
         _managed_xml_roles=""
         _unmanaged_roles=""
         _orig_wan_mac=""
@@ -1622,18 +2536,23 @@ EOF
                 _xr_if="${_xrm_rest%%"$PFCTX_FS"*}"; _xr_mac_raw="${_xrm_rest#*"$PFCTX_FS"}"
                 _xr_mac=$(printf '%s' "$_xr_mac_raw" | tr -d "\"'[:space:]" | tr '[:upper:]' '[:lower:]')
                 _xr_managed=0
+                _xr_br_res=0
+                case " $_br_reserved_roles " in *" $_xr "*) _xr_br_res=1 ;; esac
+                if [ -n "$_xr_mac" ]; then
+                    case " $_br_reserved_macs " in *" $_xr_mac "*) _xr_br_res=1 ;; esac
+                fi
                 # A VLAN or bridge may carry the parent's MAC: a spoofmac match never claims it.
-                if [ -n "$_xr_mac" ] && ! pfctx_net_is_virtual_iface "$_xr_if"; then
+                if [ "$_xr_br_res" -eq 0 ] && [ -n "$_xr_mac" ] && ! pfctx_net_is_virtual_iface "$_xr_if"; then
                     case " $_ctx_all_macs " in
                         *" $_xr_mac "*) _xr_managed=1 ;;
                     esac
                 fi
-                if [ "$_xr_managed" -eq 0 ] && [ -n "$_xr_if" ]; then
+                if [ "$_xr_br_res" -eq 0 ] && [ "$_xr_managed" -eq 0 ] && [ -n "$_xr_if" ]; then
                     case " $_matched_sys_ifs " in
                         *" $_xr_if "*) _xr_managed=1 ;;
                     esac
                 fi
-                if [ "$_xr_managed" -eq 0 ] && [ -n "$_xr_if" ] && [ -n "$_xr_mac" ] \
+                if [ "$_xr_br_res" -eq 0 ] && [ "$_xr_managed" -eq 0 ] && [ -n "$_xr_if" ] && [ -n "$_xr_mac" ] \
                     && ! pfctx_net_is_virtual_iface "$_xr_if" && ! pfctx_net_iface_exists "$_xr_if"; then
                     _xr_managed=1
                 fi
@@ -1757,6 +2676,19 @@ EOF
         # Build desired interface plan and validate IP/netmask BEFORE mutating any runtime NIC.
         while IFS='|' read -r iface sys_mac idx; do
             [ -n "${iface:-}" ] || continue
+            # Exclude accepted bridge members and reserved saved-bridge member NICs from the normal plan.
+            case " $_br_accepted_indices " in
+                *" $idx "*) continue ;;
+            esac
+            case " $_br_reserved_macs " in
+                *" $sys_mac "*)
+                    _br_skip_ip=$(get_ctx_var "$idx" "IP" | tr -d "\"'[:space:]")
+                    if [ -n "$_br_skip_ip" ]; then
+                        pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "ETH${idx}_IP ignored: NIC is reserved by an existing bridge"
+                    fi
+                    continue
+                    ;;
+            esac
             ip_addr=$(get_ctx_var "$idx" "IP" | tr -d "\"'[:space:]")
             mask=$(get_ctx_var "$idx" "MASK" | tr -d "\"'[:space:]")
             gw=$(get_ctx_var "$idx" "GATEWAY" | tr -d "\"'[:space:]")
@@ -2108,6 +3040,10 @@ EOF
         if [ "$_ctx_iface_runtime_changed" -eq 1 ] && [ "${XML_SYNC_FAILED:-NO}" != "YES" ]; then
             RC_RELOAD_IFACE="YES" # Interface restart is required
         fi
+    fi
+    # Handle BRIDGEn / saved bridges even when context.sh declared no ETHx_MAC.
+    if [ "$_br_prepared" -eq 0 ] && [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ]; then
+        _ctx_br_prepare
     fi
 fi
 pfctx_log "INFO" "ContextOnly" "OK" 0 "Total interfaces configured: $added_if_count"
@@ -3519,6 +4455,476 @@ _ctx_lan_gw_live_apply() {
 }
 
 _ctx_lan_gw_xml_apply
+# Write accepted BRIDGEn definitions into $backup_xml_file after pfctl.sh (so bridge edits
+# never trigger RC_RELOAD_IFACE/RC_RELOAD_ALL) and before sync-conf.sh (atomic commit).
+# Persists intent lines to $PFCTX_BRIDGES_FILE BEFORE writing XML; skips unchanged bridges.
+# Uses: _br_active, _br_accepted_plan, _br_owner_lines, backup_xml_file, sys_ifaces, PFCTX_BRIDGES_FILE.
+# Sets: _br_pending_commits. Returns: 0.
+_ctx_br_xml_apply() {
+    [ "${_br_active:-0}" -eq 1 ] && [ -n "${_br_accepted_plan:-}" ] || return 0
+    [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ] || return 0
+
+    _bxa_used_roles=$(xml sel -t -m "//interfaces/*" -v "local-name()" -n "$backup_xml_file" 2>/dev/null | tr '\n' ' ')
+    _bxa_used_bifs=$(xml sel -t -m "//bridges/bridged/bridgeif|//interfaces/*/if" -v "normalize-space(.)" -n "$backup_xml_file" 2>/dev/null | tr '\n' ' ')
+    for _bxa_si in ${sys_ifaces:-}; do
+        case "$_bxa_si" in bridge[0-9]*) _bxa_used_bifs="${_bxa_used_bifs} ${_bxa_si}" ;; esac
+    done
+    _bxa_alloc_opt() {
+        _bao_k=1
+        while :; do
+            case " $_bxa_used_roles " in
+                *" opt${_bao_k} "*) _bao_k=$((_bao_k + 1)) ;;
+                *)
+                    _bxa_used_roles="${_bxa_used_roles} opt${_bao_k}"
+                    _bxa_res="opt${_bao_k}"
+                    return 0
+                    ;;
+            esac
+        done
+    }
+    _bxa_alloc_bif() {
+        _bab_pref="bridge$1"
+        case " $_bxa_used_bifs " in
+            *" $_bab_pref "*) ;;
+            *)
+                _bxa_used_bifs="${_bxa_used_bifs} ${_bab_pref}"
+                _bxa_res="$_bab_pref"
+                return 0
+                ;;
+        esac
+        _bab_k=0
+        while :; do
+            case " $_bxa_used_bifs " in
+                *" bridge${_bab_k} "*) _bab_k=$((_bab_k + 1)) ;;
+                *)
+                    _bxa_used_bifs="${_bxa_used_bifs} bridge${_bab_k}"
+                    _bxa_res="bridge${_bab_k}"
+                    return 0
+                    ;;
+            esac
+        done
+    }
+
+    _bxa_cur_owner="$_br_owner_lines"
+    while IFS='|' read -r _bn _bi1 _bf1 _bm1 _bi2 _bf2 _bm2 _brstp _bown_id _bown_bif _bown_optm _br1 _br2; do
+        [ -n "${_bn:-}" ] || continue
+        _b_r1="$_br1"; _b_r1_new=0
+        if [ -z "$_b_r1" ]; then _bxa_alloc_opt; _b_r1="$_bxa_res"; _b_r1_new=1; fi
+        _b_r2="$_br2"; _b_r2_new=0
+        if [ -z "$_b_r2" ]; then _bxa_alloc_opt; _b_r2="$_bxa_res"; _b_r2_new=1; fi
+        _b_bif="$_bown_bif"; _b_new_br=0
+        if [ -z "$_b_bif" ]; then _bxa_alloc_bif "$_bn"; _b_bif="$_bxa_res"; _b_new_br=1; fi
+        _b_optm="$_bown_optm"; _b_optm_new=0
+        if [ -z "$_b_optm" ]; then _bxa_alloc_opt; _b_optm="$_bxa_res"; _b_optm_new=1; fi
+        if [ "$_b_r1" = "$_b_r2" ]; then
+            pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "BRIDGE${_bn}: refusing duplicate member role ${_b_r1}"
+            continue
+        fi
+        _b_mems="${_b_r1},${_b_r2}"
+        _b_sm=$(_ctx_br_sort_macs "$_bm1" "$_bm2")
+        _b_sm1="${_b_sm%%,*}"; _b_sm2="${_b_sm#*,}"
+
+        # Strict no-op check: if already owned and every managed field matches, do NOT rewrite or mint a new id.
+        if [ "$_b_new_br" -eq 0 ] && [ "$_b_r1_new" -eq 0 ] && [ "$_b_r2_new" -eq 0 ] && [ "$_b_optm_new" -eq 0 ]; then
+            _b_chk=$(xml sel -t \
+                -v "normalize-space(//bridges/bridged[bridgeif='${_b_bif}'][1]/members)" -o "$PFCTX_FS" \
+                -v "count(//bridges/bridged[bridgeif='${_b_bif}'][1]/enablestp)" -o "$PFCTX_FS" \
+                -v "normalize-space(//bridges/bridged[bridgeif='${_b_bif}'][1]/proto)" -o "$PFCTX_FS" \
+                -v "normalize-space(//bridges/bridged[bridgeif='${_b_bif}'][1]/stp)" -o "$PFCTX_FS" \
+                -v "normalize-space(//interfaces/${_b_optm}/if)" -o "$PFCTX_FS" \
+                -v "normalize-space(//interfaces/${_b_optm}/descr)" -o "$PFCTX_FS" \
+                -v "count(//interfaces/${_b_optm}/enable)" -o "$PFCTX_FS" \
+                -v "normalize-space(//interfaces/${_b_r1}/if)" -o "$PFCTX_FS" \
+                -v "normalize-space(//interfaces/${_b_r1}/spoofmac)" -o "$PFCTX_FS" \
+                -v "normalize-space(//interfaces/${_b_r2}/if)" -o "$PFCTX_FS" \
+                -v "normalize-space(//interfaces/${_b_r2}/spoofmac)" -o "${PFCTX_FS}END" \
+                "$backup_xml_file" 2>/dev/null || true)
+            _b_stp_ok=0
+            _b_exp_rstp="0${PFCTX_FS}${PFCTX_FS}"
+            [ "$_brstp" = "YES" ] && _b_exp_rstp="1${PFCTX_FS}rstp${PFCTX_FS}${_b_mems}"
+            _b_exp="${_b_mems}${PFCTX_FS}${_b_exp_rstp}${PFCTX_FS}${_b_bif}${PFCTX_FS}BRIDGE${_bn}${PFCTX_FS}1${PFCTX_FS}${_bf1}${PFCTX_FS}${_bm1}${PFCTX_FS}${_bf2}${PFCTX_FS}${_bm2}${PFCTX_FS}END"
+            if [ "$_b_chk" = "$_b_exp" ]; then
+                pfctx_log "INFO" "ContextOnly" "UNCHANGED" 0 "Bridge BRIDGE${_bn} (${_b_bif}) already matches $backup_xml_file"
+                _br_live_candidates="${_br_live_candidates}${_br_live_candidates:+
+}${_bn}|${_bown_id}|${_b_bif}|${_bf1}|${_bm1}|${_bf2}|${_bm2}|${_brstp}"
+                continue
+            fi
+        fi
+
+        # Mint fresh random 8-hex ownership id and write intent BEFORE mutating XML.
+        _b_id=$(_ctx_br_gen_id) || {
+            pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "BRIDGE${_bn}: failed generating ownership id; skipping"
+            continue
+        }
+        _b_intent_line="intent|${_bn}|${_b_id}|${_b_bif}|${_b_sm1}|${_b_sm2}"
+        _b_next_owner="${_bxa_cur_owner}${_bxa_cur_owner:+
+}${_b_intent_line}"
+        if ! _ctx_br_write_owner_file "$_b_next_owner"; then
+            pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "BRIDGE${_bn}: failed writing ownership intent to ${PFCTX_BRIDGES_FILE:-/etc/context.d/bridges}; skipping"
+            continue
+        fi
+        _bxa_cur_owner="$_b_next_owner"
+
+        # Stage copy of $backup_xml_file and apply member/bridge/optM XML edits atomically.
+        _b_tmp=$(umask 077 && mktemp "${TMPDIR:-/tmp}/pfctx_bridge_xml.XXXXXX" 2>/dev/null) || _b_tmp=""
+        if [ -z "$_b_tmp" ] || ! cp "$backup_xml_file" "$_b_tmp" 2>/dev/null; then
+            rm -f "$_b_tmp" 2>/dev/null || true
+            pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "BRIDGE${_bn}: failed staging config.xml; skipping"
+            continue
+        fi
+        _b_sec_cnt=$(xml sel -t -v "count(//bridges)" "$_b_tmp" 2>/dev/null || echo err)
+        if [ "$_b_sec_cnt" != "0" ] && [ "$_b_sec_cnt" != "1" ]; then
+            rm -f "$_b_tmp" 2>/dev/null || true
+            pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "BRIDGE${_bn}: ambiguous <bridges> section (count=$_b_sec_cnt); skipping"
+            continue
+        fi
+        _b_old_descr="pfcontext BRIDGE${_bn} #${_bown_id}"
+        if [ "$_b_new_br" -eq 0 ]; then
+            _b_bif_cnt=$(xml sel -t -v "count(//bridges/bridged[bridgeif='${_b_bif}'])" "$_b_tmp" 2>/dev/null || echo err)
+            _b_own_cnt=$(xml sel -t -v "count(//bridges/bridged[bridgeif='${_b_bif}' and descr='${_b_old_descr}'])" "$_b_tmp" 2>/dev/null || echo err)
+            if [ "$_b_bif_cnt" != "1" ] || [ "$_b_own_cnt" != "1" ]; then
+                rm -f "$_b_tmp" 2>/dev/null || true
+                pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "BRIDGE${_bn}: non-unique bridgeif (${_b_bif_cnt}) or missing confirmed node (${_b_own_cnt}) for ${_b_bif}; skipping"
+                continue
+            fi
+        fi
+        set -- -L
+        # Member roles: create ONLY newly allocated roles; existing physical roles were already
+        # verified to have consistent <if>, <spoofmac>, and <enable/> and are never rewritten.
+        if [ "$_b_r1_new" -eq 1 ]; then
+            _b_d1=$(printf '%s' "$_b_r1" | tr '[:lower:]' '[:upper:]')
+            set -- "$@" \
+                -s "//interfaces" -t elem -n "$_b_r1" -v "" \
+                -s "//interfaces/${_b_r1}" -t elem -n "descr" -v "$_b_d1" \
+                -s "//interfaces/${_b_r1}" -t elem -n "enable" -v "" \
+                -s "//interfaces/${_b_r1}" -t elem -n "if" -v "$_bf1" \
+                -s "//interfaces/${_b_r1}" -t elem -n "spoofmac" -v "$_bm1"
+        fi
+        if [ "$_b_r2_new" -eq 1 ]; then
+            _b_d2=$(printf '%s' "$_b_r2" | tr '[:lower:]' '[:upper:]')
+            set -- "$@" \
+                -s "//interfaces" -t elem -n "$_b_r2" -v "" \
+                -s "//interfaces/${_b_r2}" -t elem -n "descr" -v "$_b_d2" \
+                -s "//interfaces/${_b_r2}" -t elem -n "enable" -v "" \
+                -s "//interfaces/${_b_r2}" -t elem -n "if" -v "$_bf2" \
+                -s "//interfaces/${_b_r2}" -t elem -n "spoofmac" -v "$_bm2"
+        fi
+        # <bridges><bridged>
+        _b_descr="pfcontext BRIDGE${_bn} #${_b_id}"
+        if [ "$_b_new_br" -eq 1 ]; then
+            [ "$_b_sec_cnt" = "0" ] && set -- "$@" -s "//pfsense" -t elem -n "bridges" -v ""
+            set -- "$@" \
+                -s "//bridges" -t elem -n "bridged" -v "" \
+                -s "//bridges/bridged[last()]" -t elem -n "members" -v "$_b_mems" \
+                -s "//bridges/bridged[last()]" -t elem -n "descr" -v "$_b_descr" \
+                -s "//bridges/bridged[last()]" -t elem -n "bridgeif" -v "$_b_bif"
+            if [ "$_brstp" = "YES" ]; then
+                set -- "$@" \
+                    -s "//bridges/bridged[last()]" -t elem -n "enablestp" -v "" \
+                    -s "//bridges/bridged[last()]" -t elem -n "proto" -v "rstp" \
+                    -s "//bridges/bridged[last()]" -t elem -n "stp" -v "$_b_mems"
+            fi
+        else
+            # Target strictly the unique confirmed <bridged> node; update descr last so XPath stays valid.
+            _bp_node="//bridges/bridged[bridgeif='${_b_bif}' and descr='${_b_old_descr}']"
+            set -- "$@" \
+                -d "${_bp_node}/members" -s "$_bp_node" -t elem -n "members" -v "$_b_mems" \
+                -d "${_bp_node}/enablestp" -d "${_bp_node}/proto" -d "${_bp_node}/stp"
+            if [ "$_brstp" = "YES" ]; then
+                set -- "$@" \
+                    -s "$_bp_node" -t elem -n "enablestp" -v "" \
+                    -s "$_bp_node" -t elem -n "proto" -v "rstp" \
+                    -s "$_bp_node" -t elem -n "stp" -v "$_b_mems"
+            fi
+            set -- "$@" -u "${_bp_node}/descr" -v "$_b_descr"
+        fi
+        # Bridge interface optM
+        if [ "$_b_optm_new" -eq 1 ]; then
+            set -- "$@" \
+                -s "//interfaces" -t elem -n "$_b_optm" -v "" \
+                -s "//interfaces/${_b_optm}" -t elem -n "descr" -v "BRIDGE${_bn}" \
+                -s "//interfaces/${_b_optm}" -t elem -n "enable" -v "" \
+                -s "//interfaces/${_b_optm}" -t elem -n "if" -v "$_b_bif"
+        else
+            set -- "$@" \
+                -d "//interfaces/${_b_optm}/descr" -s "//interfaces/${_b_optm}" -t elem -n "descr" -v "BRIDGE${_bn}" \
+                -d "//interfaces/${_b_optm}/enable" -s "//interfaces/${_b_optm}" -t elem -n "enable" -v ""
+        fi
+        if ! xml ed "$@" "$_b_tmp" >/dev/null 2>&1; then
+            rm -f "$_b_tmp" 2>/dev/null || true
+            pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "BRIDGE${_bn}: xml ed failed; skipping"
+            continue
+        fi
+        _b_ver=$(xml sel -t \
+            -v "count(//bridges/bridged[bridgeif='${_b_bif}'])" -o "|" \
+            -v "count(//bridges/bridged[bridgeif='${_b_bif}' and descr='${_b_descr}'])" -o "|" \
+            -v "normalize-space(//bridges/bridged[bridgeif='${_b_bif}' and descr='${_b_descr}']/members)" -o "|" \
+            -v "normalize-space(//interfaces/${_b_optm}/if)" \
+            "$_b_tmp" 2>/dev/null || true)
+        if [ "$_b_ver" != "1|1|${_b_mems}|${_b_bif}" ] || ! mv -f "$_b_tmp" "$backup_xml_file" 2>/dev/null; then
+            rm -f "$_b_tmp" 2>/dev/null || true
+            pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "BRIDGE${_bn}: XML post-write verification failed; skipping"
+            continue
+        fi
+        _br_pending_commits="${_br_pending_commits}${_br_pending_commits:+
+}${_bn}|${_b_id}|${_b_bif}|${_b_sm1}|${_b_sm2}"
+        _br_live_candidates="${_br_live_candidates}${_br_live_candidates:+
+}${_bn}|${_b_id}|${_b_bif}|${_bf1}|${_bm1}|${_bf2}|${_bm2}|${_brstp}"
+        pfctx_log "INFO" "ContextOnly" "CHANGED" 0 "Staged bridge BRIDGE${_bn} (${_b_bif}, members=${_b_mems}, rstp=${_brstp}) in $backup_xml_file"
+    done <<EOF
+$_br_accepted_plan
+EOF
+    return 0
+}
+
+# Reconcile pending bridge ownership intent lines after sync-conf.sh commits (or rejects) config.xml.
+# Runs for both --early and normal runs: SAVED promotes intent -> confirmed (and normal run logs
+# INFO "after reboot"), NOT_SAVED drops this run's intent lines, SAVED_UNVERIFIED/UNKNOWN leaves intent.
+# Uses: _br_pending_commits, XML_COMMIT_STATE, _ctx_early, PFCTX_BRIDGES_FILE. Returns: 0.
+_ctx_br_post_commit() {
+    [ -n "${_br_pending_commits:-}" ] || return 0
+    _bpc_of="${PFCTX_BRIDGES_FILE:-/etc/context.d/bridges}"
+    _bpc_cur=$(cat "$_bpc_of" 2>/dev/null || true)
+    case "${XML_COMMIT_STATE:-}" in
+        SAVED)
+            _bpc_drop_ns=""
+            _bpc_drop_bifs=""
+            _bpc_add=""
+            while IFS='|' read -r _pn _pid _pbif _pm1 _pm2; do
+                [ -n "${_pbif:-}" ] || continue
+                _bpc_drop_ns="${_bpc_drop_ns} ${_pn}"
+                _bpc_drop_bifs="${_bpc_drop_bifs} ${_pbif}"
+                _bpc_add="${_bpc_add}${_bpc_add:+
+}confirmed|${_pn}|${_pid}|${_pbif}|${_pm1}|${_pm2}"
+            done <<EOF
+$_br_pending_commits
+EOF
+            _bpc_out=""
+            while IFS='|' read -r _os _on _oid _obif _om1 _om2; do
+                [ -n "${_os:-}" ] || continue
+                case " $_bpc_drop_ns " in *" $_on "*) continue ;; esac
+                case " $_bpc_drop_bifs " in *" $_obif "*) continue ;; esac
+                _bpc_out="${_bpc_out}${_bpc_out:+
+}${_os}|${_on}|${_oid}|${_obif}|${_om1}|${_om2}"
+            done <<EOF
+$_bpc_cur
+EOF
+            _bpc_out="${_bpc_out}${_bpc_out:+
+}${_bpc_add}"
+            if ! _ctx_br_write_owner_file "$_bpc_out"; then
+                pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "Failed confirming bridge ownership in $_bpc_of after config.xml save"
+            fi
+            if [ "${_ctx_early:-0}" -eq 0 ]; then
+                while IFS='|' read -r _pn _pid _pbif _pm1 _pm2; do
+                    [ -n "${_pbif:-}" ] || continue
+                    pfctx_log "INFO" "ContextOnly" "CHANGED" 0 "Bridge BRIDGE${_pn} (${_pbif}) confirmed in config.xml"
+                done <<EOF
+$_br_pending_commits
+EOF
+            fi
+            ;;
+        NOT_SAVED)
+            _bpc_out=""
+            while IFS= read -r _ol; do
+                [ -n "$_ol" ] || continue
+                _bpc_mine=0
+                while IFS='|' read -r _pn _pid _pbif _pm1 _pm2; do
+                    if [ "$_ol" = "intent|${_pn}|${_pid}|${_pbif}|${_pm1}|${_pm2}" ]; then
+                        _bpc_mine=1; break
+                    fi
+                done <<EOF
+$_br_pending_commits
+EOF
+                [ "$_bpc_mine" -eq 1 ] && continue
+                _bpc_out="${_bpc_out}${_bpc_out:+
+}${_ol}"
+            done <<EOF
+$_bpc_cur
+EOF
+            _ctx_br_write_owner_file "$_bpc_out" || true
+            ;;
+    esac
+    return 0
+}
+
+# Verify that live bridge $1 and its two member NICs ($2, $3) match the desired topology:
+# bridge UP without IPv4/non-link-local IPv6, exact member set {$2,$3}, STP flags matching $4
+# (YES -> both members have STP; NO -> neither has STP), and both member NICs UP without IP.
+# Args: $1 - bridgeif, $2 - if1, $3 - if2, $4 - rstp (YES|NO). Returns: 0 if matching, 1 otherwise.
+_ctx_br_live_check_topology() {
+    _blt_bif="$1"; _blt_if1="$2"; _blt_if2="$3"; _blt_rstp="$4"
+    _blt_bo=$(ifconfig "$_blt_bif" 2>/dev/null) || return 1
+    _blt_hdr=$(printf '%s\n' "$_blt_bo" | head -n 1)
+    case "$_blt_hdr" in
+        *'<UP,'*|*',UP,'*|*',UP>'*|*'<UP>'*) ;;
+        *) return 1 ;;
+    esac
+    # Bridge itself must have no IPv4 and no non-link-local IPv6.
+    printf '%s\n' "$_blt_bo" | awk '
+        $1 == "inet" { exit 1 }
+        $1 == "inet6" { a = tolower($2); sub(/%.*/, "", a); if (a !~ /^fe80:/) exit 1 }
+    ' || return 1
+    # Check exact member set and STP flags.
+    printf '%s\n' "$_blt_bo" | awk -v m1="$_blt_if1" -v m2="$_blt_if2" -v rstp="$_blt_rstp" '
+        $1 == "member:" && NF >= 2 {
+            cnt++
+            dev = $2
+            if (dev == m1) s1 = 1
+            else if (dev == m2) s2 = 1
+            else bad = 1
+            has_stp = 0
+            for (i = 3; i <= NF; i++) {
+                if ($i ~ /^flags=.*[<,]STP[,>]/) has_stp = 1
+                if ($i == "proto" && i < NF && tolower($(i+1)) != "rstp") bad_proto = 1
+            }
+            if (rstp == "YES" && !has_stp) stp_bad = 1
+            if (rstp == "NO" && has_stp) stp_bad = 1
+        }
+        END {
+            if (cnt != 2 || !s1 || !s2 || bad || stp_bad || (rstp == "YES" && bad_proto)) exit 1
+        }
+    ' || return 1
+    # Both member NICs must be UP without IPv4 or non-link-local IPv6.
+    for _blt_m in "$_blt_if1" "$_blt_if2"; do
+        _blt_mo=$(ifconfig "$_blt_m" 2>/dev/null) || return 1
+        _blt_mh=$(printf '%s\n' "$_blt_mo" | head -n 1)
+        case "$_blt_mh" in
+            *'<UP,'*|*',UP,'*|*',UP>'*|*'<UP>'*) ;;
+            *) return 1 ;;
+        esac
+        printf '%s\n' "$_blt_mo" | awk '
+            $1 == "inet" { exit 1 }
+            $1 == "inet6" { a = tolower($2); sub(/%.*/, "", a); if (a !~ /^fe80:/) exit 1 }
+        ' || return 1
+    done
+    return 0
+}
+
+# Live bridge creation (Part 2, contract §4): CREATE-ONLY for absent pfcontext-owned bridges
+# on a running VM after SAVED/UNCHANGED and completed reload. Never destroys or recreates an
+# existing live bridge (logs WARN "after reboot" if it differs). On failure sets TRANSIENT
+# error for queue retry without rolling back config.xml.
+# Uses: _ctx_early, _br_active, _br_live_candidates, XML_COMMIT_STATE, _ctx_reload_config_hash,
+#   xml_file, PFCTX_APPLY_PENDING_FILE, _ctx_ssh_ready_hash. Returns: 0.
+_ctx_br_live_apply() {
+    [ "${_ctx_early:-0}" -eq 0 ] && [ "${_br_active:-0}" -eq 1 ] && [ -n "${_br_live_candidates:-}" ] || return 0
+    [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${PASSWORD_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ] || return 0
+    case "${XML_COMMIT_STATE:-}" in
+        SAVED|UNCHANGED) ;;
+        *) return 0 ;;
+    esac
+    if [ -n "${PFCTX_APPLY_PENDING_FILE:-}" ] && { [ -e "$PFCTX_APPLY_PENDING_FILE" ] || [ -L "$PFCTX_APPLY_PENDING_FILE" ]; }; then
+        if [ -z "${_ctx_ssh_ready_hash:-}" ]; then
+            pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "Deferred service/interface reload still pending ($PFCTX_APPLY_PENDING_FILE); skipping live bridge creation"
+            return 0
+        fi
+    fi
+    if [ -z "${_ctx_reload_config_hash:-}" ] || [ "$(pfctx_file_hash "$xml_file" 2>/dev/null || echo '')" != "$_ctx_reload_config_hash" ]; then
+        pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "config.xml generation changed after commit; skipping live bridge creation"
+        return 0
+    fi
+
+    while IFS='|' read -r _bl_n _bl_id _bl_bif _bl_if1 _bl_m1 _bl_if2 _bl_m2 _bl_rstp; do
+        [ -n "${_bl_bif:-}" ] || continue
+        if [ "$(pfctx_file_hash "$xml_file" 2>/dev/null || echo '')" != "$_ctx_reload_config_hash" ]; then
+            pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "config.xml generation changed before live apply of BRIDGE${_bl_n} (${_bl_bif}); skipping"
+            return 0
+        fi
+        # Existing live bridge: NEVER destroy or recreate.
+        if ifconfig "$_bl_bif" >/dev/null 2>&1; then
+            if _ctx_br_live_check_topology "$_bl_bif" "$_bl_if1" "$_bl_if2" "$_bl_rstp"; then
+                pfctx_log "INFO" "ContextOnly" "UNCHANGED" 0 "Live bridge BRIDGE${_bl_n} (${_bl_bif}) already matches config.xml"
+            else
+                pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "Live bridge BRIDGE${_bl_n} (${_bl_bif}) already exists and differs from config.xml; changes will take effect after reboot"
+            fi
+            continue
+        fi
+        # Re-verify both member NICs exist, keep their expected MACs, and have no live IP.
+        _bl_bad=""
+        for _bl_pair in "${_bl_if1}|${_bl_m1}" "${_bl_if2}|${_bl_m2}"; do
+            _bl_ci="${_bl_pair%%|*}"; _bl_cm="${_bl_pair#*|}"
+            if ! pfctx_net_iface_exists "$_bl_ci"; then
+                _bl_bad="member NIC ${_bl_ci} is missing"; break
+            fi
+            _bl_curm=$(pfctx_net_iface_mac "$_bl_ci")
+            if [ "$_bl_curm" != "$_bl_cm" ]; then
+                _bl_bad="member NIC ${_bl_ci} MAC changed (${_bl_curm:-none} != ${_bl_cm})"; break
+            fi
+            _bl_cio=$(ifconfig "$_bl_ci" 2>/dev/null || true)
+            if ! printf '%s\n' "$_bl_cio" | awk '
+                $1 == "inet" { exit 1 }
+                $1 == "inet6" { a = tolower($2); sub(/%.*/, "", a); if (a !~ /^fe80:/) exit 1 }
+            '; then
+                _bl_bad="member NIC ${_bl_ci} acquired a live IP address"; break
+            fi
+        done
+        if [ -n "$_bl_bad" ]; then
+            pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "BRIDGE${_bl_n} (${_bl_bif}): ${_bl_bad}; skipping live bridge creation"
+            continue
+        fi
+        # Re-verify neither member NIC belongs to any live bridge device.
+        _bl_foreign=""
+        for _bl_dev in $(ifconfig -l 2>/dev/null); do
+            case "$_bl_dev" in
+                bridge[0-9]*)
+                    _bl_do=$(ifconfig "$_bl_dev" 2>/dev/null || true)
+                    if printf '%s\n' "$_bl_do" | awk -v m1="$_bl_if1" -v m2="$_bl_if2" '$1 == "member:" && ($2 == m1 || $2 == m2) { f=1; exit } END { exit (f ? 0 : 1) }'; then
+                        _bl_foreign="$_bl_dev"
+                        break
+                    fi
+                    ;;
+            esac
+        done
+        if [ -n "$_bl_foreign" ]; then
+            pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "BRIDGE${_bl_n} (${_bl_bif}): member NIC is already in live bridge ${_bl_foreign}; skipping live bridge creation"
+            continue
+        fi
+        # Final config.xml generation check right before bringing up members and calling pfctxBridgeCreate.
+        if [ "$(pfctx_file_hash "$xml_file" 2>/dev/null || echo '')" != "$_ctx_reload_config_hash" ]; then
+            pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "config.xml generation changed right before creating BRIDGE${_bl_n} (${_bl_bif}); skipping"
+            return 0
+        fi
+        # 1. Bring up member NICs without IP.
+        if ! ifconfig "$_bl_if1" up >/dev/null 2>&1 || ! ifconfig "$_bl_if2" up >/dev/null 2>&1; then
+            CONTEXT_ERROR="YES"; export CONTEXT_ERROR
+            pfctx_set_error_class "TRANSIENT" "bridge_create_failed"
+            pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Failed bringing up member NICs (${_bl_if1}, ${_bl_if2}) for BRIDGE${_bl_n} (${_bl_bif})"
+            continue
+        fi
+        # 2-4. Create bridge via interface_bridge_configure(), bring bridge up, reload rules (filter_configure).
+        _bl_rc=0
+        _bl_out=$(PFCTX_BRIDGE_IF="$_bl_bif" PFCTX_BRIDGE_N="$_bl_n" PFCTX_BRIDGE_ID="$_bl_id" \
+            pfSsh.php playback pfctxBridgeCreate 9>&- 2>&1) || _bl_rc=$?
+        case "$_bl_out" in
+            *PFCTX_BRIDGE:already_exists*)
+                if _ctx_br_live_check_topology "$_bl_bif" "$_bl_if1" "$_bl_if2" "$_bl_rstp"; then
+                    pfctx_log "INFO" "ContextOnly" "UNCHANGED" 0 "Live bridge BRIDGE${_bl_n} (${_bl_bif}) already matches config.xml"
+                else
+                    pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "Live bridge BRIDGE${_bl_n} (${_bl_bif}) already exists and differs from config.xml; changes will take effect after reboot"
+                fi
+                continue
+                ;;
+            *PFCTX_BRIDGE:ok*)
+                if [ "$_bl_rc" -eq 0 ] && _ctx_br_live_check_topology "$_bl_bif" "$_bl_if1" "$_bl_if2" "$_bl_rstp"; then
+                    pfctx_log "INFO" "ContextOnly" "CHANGED" 0 "Created live bridge BRIDGE${_bl_n} (${_bl_bif}) with members ${_bl_if1},${_bl_if2} (rstp=${_bl_rstp})"
+                    continue
+                fi
+                ;;
+        esac
+        # Creation or topology verification failed: never roll back config.xml; warn if device appeared incomplete.
+        if ifconfig "$_bl_bif" >/dev/null 2>&1; then
+            pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "Bridge BRIDGE${_bl_n} (${_bl_bif}) appeared incomplete after creation attempt; reboot required"
+        fi
+        CONTEXT_ERROR="YES"; export CONTEXT_ERROR
+        pfctx_set_error_class "TRANSIENT" "bridge_create_failed"
+        pfctx_log "ERROR" "ContextOnly" "ERROR" "${_bl_rc:-1}" "Failed creating live bridge BRIDGE${_bl_n} (${_bl_bif}) via pfctxBridgeCreate"
+    done <<EOF
+$_br_live_candidates
+EOF
+    return 0
+}
+
+_ctx_br_xml_apply
 # Early mode: the gateway that the WAN will really use (also an inherited one) must be enabled
 # and on-link for the planned WAN address; otherwise nothing is written.
 if [ "${_ctx_early:-0}" -eq 1 ] && [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ] \
@@ -3557,6 +4963,7 @@ case "${XML_COMMIT_STATE:-}" in
     SAVED) _ctx_network_committed=1; _ctx_reload_config_hash="$_cc_src_hash" ;;
     UNCHANGED) _ctx_network_committed=1; _ctx_reload_config_hash="$_PFCTX_COMMIT_BASELINE_HASH" ;;
 esac
+_ctx_br_post_commit
 if [ "${XML_COMMIT_STATE:-}" = "NOT_SAVED" ]; then
     if ! _ctx_cancel_unsaved_apply; then
         _ctx_apply_keep_prior=1
@@ -3677,6 +5084,7 @@ if [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${PASSWORD_SYNC_FAILED:-NO}" != "
     esac
 fi
 _ctx_lan_gw_live_apply
+_ctx_br_live_apply
 pfctx_net_gw_checkpoint "before_finish" >/dev/null
 # 4. SSH module for adding an SSH key
 # shellcheck disable=SC1091

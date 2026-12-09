@@ -12,14 +12,14 @@ Ready packages are in [`packages/`](../packages/) and in the GitHub release asse
 
 ```sh
 pkg install -y xmlstarlet
-VERSION=0.5.12   # the version to install
+VERSION=0.5.13   # the version to install
 pkg add "https://github.com/gohostkz/pfcontext/releases/download/v${VERSION}/pfcontext-${VERSION}-freebsd16.pkg"
 ```
 
 | Action | Command on pfSense (`root`) |
 | --- | --- |
 | Install | `pkg add` of the release package (above) |
-| Upgrade, reinstall (restores the 22 files) | `env PKG_UPGRADE=true pkg add -f "https://github.com/gohostkz/pfcontext/releases/download/v${VERSION}/pfcontext-${VERSION}-freebsd16.pkg"` |
+| Upgrade, reinstall (restores the 23 files) | `env PKG_UPGRADE=true pkg add -f "https://github.com/gohostkz/pfcontext/releases/download/v${VERSION}/pfcontext-${VERSION}-freebsd16.pkg"` |
 | Remove | `pkg delete -y pfcontext` |
 | Rollback (same ABI) | `env PKG_UPGRADE=true pkg add -f "$OLD_PKG"` |
 
@@ -38,7 +38,7 @@ Two steps on the template VM, as `root`. Do **not** reboot the template between 
 ```sh
 pkg delete -y pfcontext     # skip if not installed
 pkg install -y xmlstarlet
-VERSION=0.5.12   # the version to install
+VERSION=0.5.13   # the version to install
 pkg add "https://github.com/gohostkz/pfcontext/releases/download/v${VERSION}/pfcontext-${VERSION}-freebsd16.pkg"
 ```
 

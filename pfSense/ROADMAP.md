@@ -4,12 +4,12 @@ Status of the work on `pfcontext` for pfSense CE 2.9.x (FreeBSD 16 amd64). Work 
 
 Statuses: **done** (released), **in progress**, **open** (known, not done), **planned**.
 
-## 1. Current state (2026-12-07)
+## 1. Current state (2026-12-09)
 
 | Item | State |
 | --- | --- |
-| Version | `0.5.11` (branch `builds`, pre-release `v0.5.11`); full releases are made from `main`; update this row at every release |
-| Automated tests | 591 passed, 0 failed, 0 skipped (`FAIL_ON_SKIP=1 REQUIRE_REAL_XMLSTARLET=1 sh tests/run.sh`; Linux, mocked FreeBSD tools) |
+| Version | `0.5.13` (branch `builds`, pre-release `v0.5.13`); full releases are made from `main`; update this row at every release |
+| Automated tests | 632 passed, 0 failed, 0 skipped (`FAIL_ON_SKIP=1 REQUIRE_REAL_XMLSTARLET=1 sh tests/run.sh`; Linux, mocked FreeBSD tools) |
 | Checked on pfSense CE 2.9.2 | 0.4.33–0.4.37 (upgrade, repeated runs, NIC hot add and removal, reboot, device renaming at boot, boot after removing a NIC while powered off); 0.4.39 (DHCP/DHCPv6 cleanup of a fresh installation, `SSH_ENABLE=YES`); 0.4.40 (certificate replacement, `SSH_ENABLE` off and on, NIC hot add as OPT); 0.4.45 (`WAN_IF`/`LAN_IF` equal to the existing roles, rejection of `ETH51` and of an `ETH4` without MAC); 0.5.02 (early network context, address-free image; one template, two clones); 0.5.03 (swap of roles by `ETHx_MAC`, ignored wrong `WAN_IF` format; one clone); 0.5.04 (`--all`, log and backup cleanup, clone network, certificate, `--verify-clone`; one template, one clone); 0.5.08 (upgrade from 0.5.04, repeated runs, repair of a DNS server and the LAN description changed in `config.xml`, reboot; template with `--all --clean-backups`, first and second start of one clone); builds of the 0.5.09 code (`PF_CONTEXT=NO` with a changed context and a reboot, `YES` applied without a reboot; one clone); 0.5.10 (upgrade from 0.5.04 without `-f`, reinstall with `-f`, new installation records, reboot, rollback to 0.5.04; one VM); 0.5.11 (`PF_CONTEXT_LOG_LEVEL=OFF`: reboot, manual runs, level file kept by `env PKG_UPGRADE=true pkg add -f` and removed by `pkg delete`; one VM) |
 | Not checked on a real system | role conflicts of 0.5.03 (`ignored_<role>_if_conflict`, `role_nic_conflict`); ignored missing `ETHx_MAC` and invalid `LAN_IF`; `WAN_IF`/`LAN_IF`: moving one role, Realtek ↔ VirtIO, `ETH50`; the `hwaddr` path with an applied `spoofmac` (0.4.45); a comparison of two clones; disk expansion with the reworked `ResizeZfs` (0.4.42–0.4.44); access through a hot-added NIC; a DNS change through the context; `TYPE` validation; shared-MAC virtual interfaces; duplicated roles; recovery after an interrupted operation; the changes of 0.5.05 and 0.5.06; with 0.5.08 an address or gateway change, a NIC added; with 0.5.09 `PF_CONTEXT=NO` on a first boot from a template and with a disk to grow, an empty drive, a damaged context disc; with 0.5.10 the replacement on clones of an image made with 0.5.10, a repository upgrade, an installation whose kind cannot be confirmed; with 0.5.11 log levels other than `OFF` set by the context, the first start of a clone, `pfcontext-golden-image --all`, a repository upgrade |
 
@@ -39,6 +39,7 @@ Statuses: **done** (released), **in progress**, **open** (known, not done), **pl
 | 0.5.10 | `pkg add -f` over an installed package is no longer a new installation; warnings for installation records that could not be made | partly (released package, one VM) |
 | 0.5.11 | Stage 4: `PF_CONTEXT_LOG_LEVEL` | partly (released package, one VM, `OFF`) |
 | 0.5.12 | LAN gateway on a VM without WAN (needed before bridges) | partly (released package, one VM; gateway from a temporary context copy) |
+| 0.5.13 | Stages 5 and 6: bridges `BRIDGEn` (design, validation, creation at boot and live, golden image) | no (automated tests only) |
 
 ## 3. In progress and open
 
@@ -85,6 +86,12 @@ Goal: fewer processes, reads and `xml` calls with equivalent behaviour. Acceptan
 
 - [ ] **`PF_CONTEXT_LOG_LEVEL`, native check:** levels other than `OFF` set by the context, a change of the level on a running VM, the first start of a clone, `pfcontext-golden-image --all`.
 
+### Open after 0.5.13
+
+- [ ] **Bridges, native check (nothing was run on pfSense):** a bridge at boot with RSTP `YES` and `NO`, live creation (`pfctxBridgeCreate`, `ifconfig bridgeN` output, `filter_configure()`), the same-name race with a bridge from the web GUI, a cold boot without a member NIC, `pfcontext-golden-image --all`, whether a context update alone starts a run.
+- [ ] **Stage 7:** removing a bridge by omitting `BRIDGEn` and changing a running bridge in place (not implemented; a changed member pair or RSTP of an owned bridge is written to `config.xml` and applies after a reboot).
+- [ ] **Console prompt after the LAN NIC is replaced while `LAN_IF` stays without its `ETHx_MAC`:** seen on a VM with 0.5.04 (a `lan` role on a device that no longer exists; the context gave no MAC for the new NIC). A scratch case on mocks of the 0.5.13 code (not in the test suite; WAN fine, LAN NIC gone, `LAN_IF=ETH1` without `ETH1_MAC`) left `config.xml` unchanged in `iface-remap.sh` and in `ContextOnly --early`, so pfSense would ask for the interface assignment. The log line "the boot service applies the context" does not say that. Other combinations are not examined.
+
 ### Open after 0.5.12
 
 - [ ] **LAN gateway without WAN, native check:** a gateway taken from the context disc at boot and on the first start of a clone, a LAN subnet change, adding a WAN later, `pfcontext-golden-image --all`.
@@ -94,10 +101,10 @@ Goal: fewer processes, reads and `xml` calls with equivalent behaviour. Acceptan
 
 | # | Stage | Depends on |
 | --- | --- | --- |
-| 5 | Bridge design and validation (`BRIDGEn`) | 1, 3, 4 |
-| 6 | Bridge creation, persistence, recovery | 5 |
-| 7 | Bridge membership changes and removal | 6 |
+| 5 | Bridge design and validation (`BRIDGEn`): done in 0.5.13 | 1, 3, 4 |
+| 6 | Bridge creation, persistence, recovery: done in 0.5.13 | 5 |
+| 7 | Bridge removal and live (in-place) changes of members or RSTP; in 0.5.13 a changed pair or RSTP of an owned bridge is only written to `config.xml` and applies after a reboot | 6 |
 | 8 | Integration tests on pfSense and OpenNebula (clean install, DNS change, interruption, hard reset, event bursts, missing ISO; the default gateway during boot) | 1–7 |
 | 9 | Alignment of the documentation with the code; check of install, upgrade, rollback and removal | 1–8 |
 
-Stage 3 (`PF_CONTEXT`) is done in 0.5.09, stage 4 (`PF_CONTEXT_LOG_LEVEL`) in 0.5.11. None of stages 5–9 is implemented; their designs are in the git history of this file.
+Stage 3 (`PF_CONTEXT`) is done in 0.5.09, stage 4 (`PF_CONTEXT_LOG_LEVEL`) in 0.5.11. Stages 5 and 6 (bridges) are done in 0.5.13 without a pfSense check; stages 7–9 are not implemented, their designs are in the git history of this file.

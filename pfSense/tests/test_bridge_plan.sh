@@ -1,0 +1,1237 @@
+#!/bin/sh
+# =============================================================================
+# Script: test_bridge_plan.sh
+# Purpose: Isolated regression tests for BRIDGEn bridges part 1 (ContextOnly:
+#   parsing, validation, reservation, config.xml generation, ownership file
+#   intent/confirmed lifecycle, no live creation/reload/sysctl, rerun cleanup).
+# Inputs:
+#   PFCTX_SRC_DIR (optional, defaults to repo root), PHP_BINARY, XMLSTARLET_BINARY,
+#   PFCTX_CASE_JOBS (default 4).
+# Outputs / Exit codes:
+#   PASS/FAIL/SKIP per scenario and SUMMARY line; exits 0 when FAIL=0.
+# Dependencies: tests/lib_common.sh, tests/lib_netmock.sh, php, xmlstarlet, md5sum, flock.
+# Modified files: only its own mktemp directory (removed on exit).
+# Side effects: none outside sandbox; all OS mutators are mocks.
+# FreeBSD / pfSense specifics: ifconfig/netstat/route/sysctl/pfSsh.php/xml mocks
+#   emulate pfSense CE 2.9.2 bridge XML and FreeBSD ifconfig bridge member output.
+# =============================================================================
+set -u
+
+SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+# shellcheck source=tests/lib_common.sh
+. "$SCRIPT_DIR/lib_common.sh"
+# shellcheck source=tests/lib_netmock.sh
+. "$SCRIPT_DIR/lib_netmock.sh"
+REPO_DIR=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)
+SRC_DIR="${PFCTX_SRC_DIR:-$REPO_DIR}"
+
+CONTEXT_ONLY="$SRC_DIR/etc/context.d/ContextOnly"
+FIXTURE_XML="$SCRIPT_DIR/fixtures/config.xml"
+
+PASS_COUNT=0
+FAIL_COUNT=0
+SKIP_COUNT=0
+
+PHP_REAL=$(first_executable "${PHP_BINARY:-php}" php php8.3 /opt/pf/php-tools/extracted/usr/bin/php8.3 || true)
+REAL_XMLSTARLET=$(first_executable "${XMLSTARLET_BINARY:-xmlstarlet}" xmlstarlet xml /opt/pf/php-tools/extracted/usr/bin/xmlstarlet || true)
+REAL_MD5SUM=$(first_executable md5sum || true)
+REAL_FLOCK=$(first_executable flock || true)
+if [ -z "$PHP_REAL" ] || [ -z "$REAL_XMLSTARLET" ] || [ -z "$REAL_MD5SUM" ] || [ -z "$REAL_FLOCK" ]; then
+    report_case "0" "Dependencies (php, xmlstarlet, md5sum, flock)" "SKIP" "dependency_missing"
+    echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
+    exit 0
+fi
+for _req in "$CONTEXT_ONLY" "$FIXTURE_XML"; do
+    if [ ! -f "$_req" ]; then
+        report_case "0" "Project file $_req" "FAIL" "missing_required_file"
+        echo "SUMMARY: PASS=$PASS_COUNT FAIL=1 SKIP=$SKIP_COUNT"
+        exit 1
+    fi
+done
+
+PFCTX_CASE_JOBS="${PFCTX_CASE_JOBS:-4}"
+TMPDIR_ROOT=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/pfctx_bridge.XXXXXX")
+trap 'rm -rf "$TMPDIR_ROOT"' EXIT
+MOCK_BIN="$TMPDIR_ROOT/bin"
+mkdir -p "$MOCK_BIN"
+
+netmock_install "$MOCK_BIN"
+
+# Extend ifconfig mock to print IPv6 addresses (IP6=...) and bridge members (MEMBER=...)
+# stored in the per-interface state file, while delegating mutations to the base netmock.
+mv "$MOCK_BIN/ifconfig" "$MOCK_BIN/ifconfig.base"
+cat > "$MOCK_BIN/ifconfig" <<EOF
+#!/bin/sh
+if [ "\$#" -eq 1 ] && [ "\$1" != "-l" ] && [ -n "\${MOCK_NET_DIR:-}" ] && [ -f "\$MOCK_NET_DIR/ifaces/\$1" ]; then
+    "$MOCK_BIN/ifconfig.base" "\$1" || exit \$?
+    _f="\$MOCK_NET_DIR/ifaces/\$1"
+    sed -n 's/^IP6=//p' "\$_f" | while IFS= read -r _ip6; do
+        printf '\tinet6 %s prefixlen 64\n' "\$_ip6"
+    done
+    sed -n 's/^MEMBER=//p' "\$_f" | while IFS='|' read -r _mem _mflags; do
+        [ -n "\$_mflags" ] || _mflags="143<LEARNING,DISCOVER,AUTOEDGE,AUTOPTP>"
+        printf '\tmember: %s flags=%s\n' "\$_mem" "\$_mflags"
+    done
+    exit 0
+fi
+if [ "\$#" -eq 2 ] && [ "\$2" = "up" ] && [ -n "\${MOCK_NET_DIR:-}" ] && [ -f "\$MOCK_NET_DIR/ifaces/\$1" ]; then
+    echo "ifconfig \$1 up" >> "\${IFACE_LOG:-/dev/null}"
+    _f="\$MOCK_NET_DIR/ifaces/\$1"
+    _tmp="\${_f}.tmp.\$\$"
+    sed 's/^FLAGS=.*/FLAGS=UP/' "\$_f" > "\$_tmp" && mv "\$_tmp" "\$_f"
+    exit 0
+fi
+exec "$MOCK_BIN/ifconfig.base" "\$@"
+EOF
+chmod +x "$MOCK_BIN/ifconfig"
+
+cat > "$MOCK_BIN/xml" <<EOF
+#!/bin/sh
+if [ "\${1:-}" = "sel" ] && [ -n "\${MOCK_XML_FAIL_MATCH:-}" ]; then
+    case "\$*" in *"\$MOCK_XML_FAIL_MATCH"*) exit 1 ;; esac
+fi
+if [ "\${1:-}" = "ed" ]; then
+    echo "xml \$*" >> "\${XML_ED_LOG:-/dev/null}"
+    if [ -n "\${MOCK_CONCURRENT_EDIT_XML:-}" ] && [ -f "\$MOCK_CONCURRENT_EDIT_XML" ] && [ -n "\${MOCK_XML_FILE:-}" ] && [ -f "\$MOCK_XML_FILE" ]; then
+        rm -f "\$MOCK_CONCURRENT_EDIT_XML"
+        printf '\n<!-- concurrent WebGUI edit -->\n' >> "\$MOCK_XML_FILE"
+    fi
+fi
+exec "$REAL_XMLSTARLET" "\$@"
+EOF
+cat > "$MOCK_BIN/php" <<EOF
+#!/bin/sh
+exec "$PHP_REAL" "\$@"
+EOF
+cat > "$MOCK_BIN/flock" <<EOF
+#!/bin/sh
+exec "$REAL_FLOCK" "\$@"
+EOF
+cat > "$MOCK_BIN/pfSsh.php" <<EOF
+#!/bin/sh
+echo "pfSsh.php \$*" >> "\${PFSSH_LOG:-/dev/null}"
+if [ "\${1:-}" = "playback" ] && [ "\${2:-}" = "pfctxBridgeCreate" ]; then
+    _bif="\${PFCTX_BRIDGE_IF:-}"
+    [ -n "\$_bif" ] || { echo "PFCTX_BRIDGE:bad_request"; exit 1; }
+    _mroles=\$("$REAL_XMLSTARLET" sel -t -v "//bridges/bridged[bridgeif='\${_bif}'][1]/members" "\${MOCK_XML_FILE:-}" 2>/dev/null || true)
+    _enst=\$("$REAL_XMLSTARLET" sel -t -v "count(//bridges/bridged[bridgeif='\${_bif}'][1]/enablestp)" "\${MOCK_XML_FILE:-}" 2>/dev/null || echo 0)
+    _mflags="143<LEARNING,DISCOVER,AUTOEDGE,AUTOPTP>"
+    [ "\$_enst" = "1" ] && _mflags="1c7<LEARNING,DISCOVER,STP,AUTOEDGE,PTP,AUTOPTP>"
+    _bf="\${MOCK_NET_DIR:?}/ifaces/\${_bif}"
+    {
+        printf 'MAC=58:9c:fc:10:00:01\n'
+        printf 'FLAGS=UP\n'
+        printf 'DESCR=\n'
+    } > "\$_bf"
+    grep -qx "\$_bif" "\${MOCK_NET_DIR}/if_order" 2>/dev/null || printf '%s\n' "\$_bif" >> "\${MOCK_NET_DIR}/if_order"
+    _oifs=\$IFS; IFS=','
+    for _r in \$_mroles; do
+        IFS=\$_oifs
+        _dev=\$("$REAL_XMLSTARLET" sel -t -v "//interfaces/\${_r}/if[1]" "\${MOCK_XML_FILE:-}" 2>/dev/null || true)
+        [ -n "\$_dev" ] && printf 'MEMBER=%s|%s\n' "\$_dev" "\$_mflags" >> "\$_bf"
+        IFS=','
+    done
+    IFS=\$_oifs
+    echo "PFCTX_BRIDGE:ok"
+    exit 0
+fi
+exit 0
+EOF
+cat > "$MOCK_BIN/rc.reload_all" <<'EOF'
+#!/bin/sh
+echo "rc.reload_all $*" >> "${PFSSH_LOG:-/dev/null}"
+exit 0
+EOF
+cat > "$MOCK_BIN/dns-reload" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+cat > "$MOCK_BIN/sysctl" <<'EOF'
+#!/bin/sh
+echo "sysctl $*" >> "${SYSCTL_LOG:-/dev/null}"
+echo "FORBIDDEN sysctl $*" >> "${FORBIDDEN_OPS_LOG:-/dev/null}"
+exit 0
+EOF
+cat > "$MOCK_BIN/netstat" <<'EOF'
+#!/bin/sh
+PATH="/usr/bin:/bin"
+echo "Routing tables"
+echo "Internet:"
+echo "Destination        Gateway            Netif"
+if [ -f "${MOCK_ROUTES_FILE:-}" ]; then
+    cat "$MOCK_ROUTES_FILE"
+fi
+if [ -f "${MOCK_ROUTES6_FILE:-}" ] && [ -s "${MOCK_ROUTES6_FILE:-}" ]; then
+    echo ""
+    echo "Internet6:"
+    echo "Destination        Gateway            Netif"
+    cat "$MOCK_ROUTES6_FILE"
+fi
+exit 0
+EOF
+chmod +x "$MOCK_BIN/xml" "$MOCK_BIN/php" "$MOCK_BIN/flock" \
+    "$MOCK_BIN/pfSsh.php" "$MOCK_BIN/rc.reload_all" "$MOCK_BIN/dns-reload" \
+    "$MOCK_BIN/sysctl" "$MOCK_BIN/netstat"
+
+# Helpers
+xsel() { "$REAL_XMLSTARLET" sel -t -v "$1" "$2" 2>/dev/null || true; }
+file_md5() { "$REAL_MD5SUM" "$1" | awk '{print $1}'; }
+count_lines() { [ -f "$1" ] || { echo 0; return; }; wc -l < "$1" | tr -d '[:space:]'; }
+file_mode() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1" 2>/dev/null; }
+
+# Write pfSense config.xml fixture with optional interfaces and extra top-level sections.
+# Args: $1 - output path, $2 - interfaces XML body, $3 - extra sections XML body.
+write_xml() {
+    _wx_out="$1"; _wx_if="${2:-}"; _wx_extra="${3:-}"
+    {
+        printf '<?xml version="1.0" encoding="utf-8"?>\n<pfsense>\n'
+        printf '  <system>\n    <hostname>pfsense-br</hostname>\n    <domain>localdomain</domain>\n'
+        printf '    <dnsserver>1.1.1.1</dnsserver>\n    <dnsallowoverride></dnsallowoverride>\n'
+        # shellcheck disable=SC2016 # Literal bcrypt hash string in XML fixture.
+        printf '    <user><name>admin</name><scope>system</scope><groupname>admins</groupname><bcrypt-hash>$2y$10$abcdefghijklmnopqrstuuABCDEFGHIJKLMNOPQRSTUVWXYZ01234</bcrypt-hash><uid>0</uid></user>\n'
+        printf '  </system>\n'
+        if [ -n "$_wx_if" ]; then
+            printf '  <interfaces>\n%s\n  </interfaces>\n' "$_wx_if"
+        else
+            printf '  <interfaces/>\n'
+        fi
+        [ -n "$_wx_extra" ] && printf '%s\n' "$_wx_extra"
+        printf '</pfsense>\n'
+    } > "$_wx_out"
+}
+
+# Add a clean UP physical NIC with no IP to the mock network dir.
+# Args: $1 - net dir, $2 - iface name, $3 - MAC, $4 - optional IP, $5 - optional mask.
+add_nic() {
+    netmock_add_iface "$1" "$2" "$3" UP "" "${4:-}" "${5:-}"
+}
+
+# Add a live bridge device to the mock network dir with optional member lines.
+# Args: $1 - net dir, $2 - bridge name (e.g. bridge0), $3.. - member iface names.
+add_live_bridge() {
+    _alb_dir="$1"; _alb_name="$2"; shift 2
+    netmock_add_iface "$_alb_dir" "$_alb_name" "58:9c:fc:10:00:01" UP "" "" ""
+    for _alb_m in "$@"; do
+        printf 'MEMBER=%s\n' "$_alb_m" >> "$_alb_dir/ifaces/$_alb_name"
+    done
+}
+
+# Initialize an isolated per-case sandbox with LAN vtnet0 (192.168.1.10/24) + clean vtnet1/vtnet2.
+# Args: $1 - case name, $2 - optional interfaces XML, $3 - optional extra top-level XML.
+sandbox() {
+    d="$TMPDIR_ROOT/$1"
+    mkdir -p "$d/backup" "$d/tmp" "$d/mnt" "$d/modules" "$d/events" "$d/net/ifaces" "$d/var_etc" "$d/ssh"
+    for _v in PFCTX_EVENT_TYPE PFCTX_RERUN_COUNT PFCTX_LOCK_INHERITED _pfctx_rl_dir _pfctx_rl_pid \
+              PFCTX_CLAIMED_EVENTS PFCTX_ERROR_CLASS PFCTX_ERROR_REASON PF_CONTEXT PF_CONTEXT_LOG_LEVEL \
+              NETWORK WAN_GATEWAY WAN_IF LAN_IF RC_RELOAD_ALL RC_RELOAD_IFACE \
+              MOCK_XML_FAIL_MATCH MOCK_CONCURRENT_EDIT_XML; do
+        unset "$_v" 2>/dev/null || true
+    done
+    xml_file="$d/config.xml"
+    BRIDGES_FILE="$d/bridges"
+    LOG="$d/ctx.log"
+    _def_ifaces='    <lan>
+      <descr>LAN</descr>
+      <enable/>
+      <if>vtnet0</if>
+      <spoofmac>02:00:00:00:00:11</spoofmac>
+      <ipaddr>192.168.1.10</ipaddr>
+      <subnet>24</subnet>
+    </lan>'
+    write_xml "$xml_file" "${2-$_def_ifaces}" "${3:-}" || return 1
+    : > "$LOG"
+    : > "$d/firstboot"
+    : > "$d/cd0"
+    : > "$d/net/if_order"
+    : > "$d/net/routes6"
+    printf 'nameserver 1.1.1.1\n' > "$d/resolv.conf"
+    printf 'pfsense-br\n' > "$d/net/hostname"
+    printf '192.168.1.0/24\tlink#1\tvtnet0\n' > "$d/net/routes"
+    echo "Enabled" > "$d/pfctl.state"
+    netmock_add_iface "$d/net" vtnet0 "02:00:00:00:00:11" UP "LAN" "192.168.1.10" "255.255.255.0"
+    add_nic "$d/net" vtnet1 "02:00:00:00:00:22"
+    add_nic "$d/net" vtnet2 "02:00:00:00:00:33"
+    # shellcheck disable=SC2031
+    export TMPDIR="$d/tmp" PFCTX_LOG="$LOG" PFCTX_LOGLEVEL_FILE="$d/loglevel" \
+        PFCTX_BRIDGES_FILE="$BRIDGES_FILE" \
+        PFCTX_CONFIG_LOCK="$d/config.lock" PFCTX_CONFIG_CACHE="$d/config.cache" \
+        PFCTX_RUN_LOCK="$d/pfcontext.lock" PFCTX_EVENT_DIR="$d/events" PFCTX_LOCK_TIMEOUT=5 \
+        PFCTX_MODULES_DIR="$d/modules" PFCTX_CONTEXT_BIN="$d/ContextOnly" \
+        PFCTX_FIRSTBOOT_FLAG="$d/firstboot" PFCTX_RESIZE_LOCK="$d/resize.lock" PFCTX_PKG_BUSY_FILE="$d/pkg.busy" \
+        PFCTX_BOOTING_FILE="$d/booting" PFCTX_VAR_ETC_DIR="$d/var_etc" PFCTX_RESOLV_CONF="$d/resolv.conf" \
+        PFCTX_DNS_PENDING_FILE="$d/pfcontext.dns.pending" PFCTX_APPLY_PENDING_FILE="$d/pfcontext.apply.pending" \
+        PFCTX_DNS_RELOAD_CMD="$MOCK_BIN/dns-reload" PFCTX_PF_PID_FILE="$d/pfctlcontext.pid" \
+        AUTHORIZED_KEYS_FILE="$d/authorized_keys" MOCK_XML_FILE="$xml_file" MOCK_NET_DIR="$d/net" \
+        MOCK_HOSTNAME_FILE="$d/net/hostname" MOCK_ROUTES_FILE="$d/net/routes" MOCK_ROUTES6_FILE="$d/net/routes6" \
+        MOCK_PFCTL_STATE_FILE="$d/pfctl.state" \
+        IFACE_LOG="$d/iface.log" ROUTE_LOG="$d/route.log" SYSCTL_LOG="$d/sysctl.log" \
+        HOSTNAME_LOG="$d/hostname.log" PFCTL_LOG="$d/pfctl.log" \
+        XML_ED_LOG="$d/xmled.log" PFSSH_LOG="$d/pfssh.log" FORBIDDEN_OPS_LOG="$d/forbidden.log"
+    netmock_patch_tree "$d" "$SRC_DIR" "$CONTEXT_ONLY" "$MOCK_BIN" "$MOCK_BIN:/usr/bin:/bin" || return 1
+}
+
+write_ctx() {
+    printf '%s\n' "$1" > "$d/mnt/context.sh"
+}
+
+run_ctx() { sh "$d/ContextOnly" "$@"; }
+
+# ---------------------------------------------------------------- 1
+# Happy path: create BRIDGE0 with spaces and default RSTP=YES; verify XML,
+# 0644 ownership file, INFO "after reboot", zero reload/sysctl, and strict
+# repeat idempotency (same id, zero xml ed, identical file hashes).
+t01() {
+    sandbox t01 || return 1
+    write_ctx "NETWORK='YES'
+ETH0_MAC='02:00:00:00:00:11'
+ETH0_IP='192.168.1.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='lan'
+ETH1_MAC='02:00:00:00:00:22'
+ETH2_MAC='02:00:00:00:00:33'
+BRIDGE0=' ETH1 , ETH2 '"
+    run_ctx || return 1
+
+    _br_if=$(xsel '//bridges/bridged[1]/bridgeif' "$xml_file")
+    _br_mem=$(xsel '//bridges/bridged[1]/members' "$xml_file")
+    _br_descr=$(xsel '//bridges/bridged[1]/descr' "$xml_file")
+    _br_stp=$(xsel '//bridges/bridged[1]/stp' "$xml_file")
+    _br_proto=$(xsel '//bridges/bridged[1]/proto' "$xml_file")
+    _br_enst=$(xsel 'count(//bridges/bridged[1]/enablestp)' "$xml_file")
+    if [ "$_br_if" != "bridge0" ] || [ "$_br_mem" != "opt1,opt2" ] \
+        || [ "$_br_enst" != "1" ] || [ "$_br_proto" != "rstp" ] || [ "$_br_stp" != "opt1,opt2" ]; then
+        echo "t01 bridged XML mismatch: if=$_br_if mem=$_br_mem enst=$_br_enst proto=$_br_proto stp=$_br_stp"; return 1
+    fi
+    case "$_br_descr" in
+        "pfcontext BRIDGE0 #"[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
+        *) echo "t01 bad bridged descr: $_br_descr"; return 1 ;;
+    esac
+    _id="${_br_descr#pfcontext BRIDGE0 \#}"
+
+    # Member roles opt1/opt2 enabled without IP; bridge opt3 has if=bridge0, descr=BRIDGE0, enable, no IP.
+    if [ "$(xsel '//interfaces/opt1/if' "$xml_file")" != "vtnet1" ] \
+        || [ "$(xsel '//interfaces/opt1/spoofmac' "$xml_file")" != "02:00:00:00:00:22" ] \
+        || [ "$(xsel 'count(//interfaces/opt1/enable)' "$xml_file")" != "1" ] \
+        || [ "$(xsel 'count(//interfaces/opt1/ipaddr)' "$xml_file")" != "0" ] \
+        || [ "$(xsel '//interfaces/opt2/if' "$xml_file")" != "vtnet2" ] \
+        || [ "$(xsel '//interfaces/opt2/spoofmac' "$xml_file")" != "02:00:00:00:00:33" ] \
+        || [ "$(xsel 'count(//interfaces/opt2/enable)' "$xml_file")" != "1" ] \
+        || [ "$(xsel 'count(//interfaces/opt2/ipaddr)' "$xml_file")" != "0" ] \
+        || [ "$(xsel '//interfaces/opt3/if' "$xml_file")" != "bridge0" ] \
+        || [ "$(xsel '//interfaces/opt3/descr' "$xml_file")" != "BRIDGE0" ] \
+        || [ "$(xsel 'count(//interfaces/opt3/enable)' "$xml_file")" != "1" ] \
+        || [ "$(xsel 'count(//interfaces/opt3/ipaddr)' "$xml_file")" != "0" ]; then
+        echo "t01 member/bridge interface XML mismatch"; return 1
+    fi
+
+    # Ownership file: 0644, exact confirmed line with sorted MACs.
+    if [ ! -f "$BRIDGES_FILE" ] || [ "$(file_mode "$BRIDGES_FILE")" != "644" ] \
+        || [ "$(cat "$BRIDGES_FILE")" != "confirmed|0|${_id}|bridge0|02:00:00:00:00:22|02:00:00:00:00:33" ]; then
+        echo "t01 ownership file mismatch: $(cat "$BRIDGES_FILE" 2>/dev/null)"; return 1
+    fi
+
+    # No reload (restartallwan/rc.reload_all), no sysctl, no filter rules, live bridge created.
+    if grep -qE 'restartallwan|rc\.reload_all' "$PFSSH_LOG" 2>/dev/null \
+        || [ "$(count_lines "$SYSCTL_LOG")" -ne 0 ] \
+        || [ "$(xsel 'count(//sysctl)' "$xml_file")" != "0" ] \
+        || [ "$(xsel 'count(//filter)' "$xml_file")" != "0" ] \
+        || ! grep -q '\[INFO\].*Created live bridge BRIDGE0' "$LOG"; then
+        echo "t01 side-effect or live-create INFO mismatch"; return 1
+    fi
+
+    # Repeat run: zero XML writes, identical XML and ownership file, same id, no reload.
+    _xmd5=$(file_md5 "$xml_file")
+    _bmd5=$(file_md5 "$BRIDGES_FILE")
+    : > "$XML_ED_LOG"
+    : > "$PFSSH_LOG"
+    run_ctx || return 1
+    if [ "$(file_md5 "$xml_file")" != "$_xmd5" ] \
+        || [ "$(file_md5 "$BRIDGES_FILE")" != "$_bmd5" ] \
+        || [ "$(count_lines "$XML_ED_LOG")" -ne 0 ] \
+        || [ "$(count_lines "$PFSSH_LOG")" -ne 0 ]; then
+        echo "t01 repeat not strictly idempotent"; return 1
+    fi
+}
+
+# ---------------------------------------------------------------- 2
+# BRIDGEn_RSTP: NO removes enablestp/proto/stp; case-insensitive Yes restores them
+# while preserving optM, filter rules, and unrelated bridged tags (maxaddr);
+# invalid RSTP logs WARN and defaults to YES.
+t02() {
+    sandbox t02 || return 1
+    write_ctx "NETWORK='YES'
+ETH0_MAC='02:00:00:00:00:11'
+ETH0_IP='192.168.1.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='lan'
+ETH1_MAC='02:00:00:00:00:22'
+ETH2_MAC='02:00:00:00:00:33'
+BRIDGE0='ETH1,ETH2'
+BRIDGE0_RSTP='no'"
+    run_ctx || return 1
+    if [ "$(xsel 'count(//bridges/bridged[1]/enablestp)' "$xml_file")" != "0" ] \
+        || [ "$(xsel 'count(//bridges/bridged[1]/proto)' "$xml_file")" != "0" ] \
+        || [ "$(xsel 'count(//bridges/bridged[1]/stp)' "$xml_file")" != "0" ]; then
+        echo "t02 RSTP=no kept STP tags"; return 1
+    fi
+    _id1=$(xsel '//bridges/bridged[1]/descr' "$xml_file")
+    _id1="${_id1#pfcontext BRIDGE0 \#}"
+
+    # Add custom maxaddr on bridged and a firewall rule on opt3.
+    "$REAL_XMLSTARLET" ed -L \
+        -s '//bridges/bridged[1]' -t elem -n 'maxaddr' -v '500' \
+        -s '/pfsense' -t elem -n 'filter' -v '' \
+        -s '/pfsense/filter' -t elem -n 'rule' -v '' \
+        -s '/pfsense/filter/rule[1]' -t elem -n 'interface' -v 'opt3' \
+        -s '/pfsense/filter/rule[1]' -t elem -n 'descr' -v 'keep-bridge-rule' \
+        "$xml_file" || return 1
+
+    # Switch to RSTP='Yes' -> updates STP, generates new id, preserves opt3/rule/maxaddr, no reload.
+    : > "$PFSSH_LOG"
+    write_ctx "NETWORK='YES'
+ETH0_MAC='02:00:00:00:00:11'
+ETH0_IP='192.168.1.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='lan'
+ETH1_MAC='02:00:00:00:00:22'
+ETH2_MAC='02:00:00:00:00:33'
+BRIDGE0='ETH1,ETH2'
+BRIDGE0_RSTP='Yes'"
+    run_ctx || return 1
+    _id2=$(xsel '//bridges/bridged[1]/descr' "$xml_file")
+    _id2="${_id2#pfcontext BRIDGE0 \#}"
+    if [ "$_id2" = "$_id1" ] \
+        || [ "$(xsel 'count(//bridges/bridged[1]/enablestp)' "$xml_file")" != "1" ] \
+        || [ "$(xsel '//bridges/bridged[1]/proto' "$xml_file")" != "rstp" ] \
+        || [ "$(xsel '//bridges/bridged[1]/stp' "$xml_file")" != "opt1,opt2" ] \
+        || [ "$(xsel '//bridges/bridged[1]/maxaddr' "$xml_file")" != "500" ] \
+        || [ "$(xsel '//interfaces/opt3/if' "$xml_file")" != "bridge0" ] \
+        || [ "$(xsel '//filter/rule[1]/descr' "$xml_file")" != "keep-bridge-rule" ] \
+        || [ "$(count_lines "$PFSSH_LOG")" -ne 0 ] \
+        || ! grep -qx "confirmed|0|${_id2}|bridge0|02:00:00:00:00:22|02:00:00:00:00:33" "$BRIDGES_FILE"; then
+        echo "t02 RSTP=Yes update failed"; return 1
+    fi
+
+    # Invalid RSTP -> WARN and defaults to YES (no change needed since already YES).
+    _xmd5=$(file_md5 "$xml_file")
+    : > "$LOG"
+    write_ctx "NETWORK='YES'
+ETH0_MAC='02:00:00:00:00:11'
+ETH0_IP='192.168.1.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='lan'
+ETH1_MAC='02:00:00:00:00:22'
+ETH2_MAC='02:00:00:00:00:33'
+BRIDGE0='ETH1,ETH2'
+BRIDGE0_RSTP='maybe'"
+    run_ctx || return 1
+    if [ "$(file_md5 "$xml_file")" != "$_xmd5" ] || ! grep -q '\[WARN\].*BRIDGE0_RSTP' "$LOG"; then
+        echo "t02 invalid RSTP mismatch"; return 1
+    fi
+}
+
+# ---------------------------------------------------------------- 3
+# Early mode (--early), NOT_SAVED intent rollback, and startup reconciliation
+# (promote matching intent, drop unmatched intent keeping old confirmed, delete stale confirmed).
+t03() {
+    # (a) --early creates bridge atomically and confirms ownership with zero live mutations.
+    sandbox t03a || return 1
+    write_ctx "NETWORK='YES'
+ETH0_MAC='02:00:00:00:00:11'
+ETH0_IP='192.168.1.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='lan'
+ETH1_MAC='02:00:00:00:00:22'
+ETH2_MAC='02:00:00:00:00:33'
+BRIDGE0='ETH1,ETH2'"
+    run_ctx --early || return 1
+    if [ "$(xsel '//bridges/bridged[1]/bridgeif' "$xml_file")" != "bridge0" ] \
+        || [ "$(count_lines "$IFACE_LOG")" -ne 0 ] \
+        || [ "$(count_lines "$SYSCTL_LOG")" -ne 0 ] \
+        || ! grep -q '^confirmed|0|[0-9a-f]\{8\}|bridge0|02:00:00:00:00:22|02:00:00:00:00:33$' "$BRIDGES_FILE"; then
+        echo "t03a early bridge creation failed"; return 1
+    fi
+
+    # (b) NOT_SAVED rolls back intent and preserves existing confirmed entry.
+    sandbox t03b || return 1
+    printf 'confirmed|5|aaaa1111|bridge5|02:00:00:00:00:88|02:00:00:00:00:99\n' > "$BRIDGES_FILE"
+    # Keep a matching bridge5 in XML so startup reconciliation keeps confirmed|5.
+    _b5_if='    <lan><descr>LAN</descr><enable/><if>vtnet0</if><spoofmac>02:00:00:00:00:11</spoofmac><ipaddr>192.168.1.10</ipaddr><subnet>24</subnet></lan>
+    <opt8><descr>OPT8</descr><enable/><if>vtnet8</if><spoofmac>02:00:00:00:00:88</spoofmac></opt8>
+    <opt9><descr>OPT9</descr><enable/><if>vtnet9</if><spoofmac>02:00:00:00:00:99</spoofmac></opt9>'
+    _b5_ex='  <bridges><bridged><members>opt8,opt9</members><descr>pfcontext BRIDGE5 #aaaa1111</descr><bridgeif>bridge5</bridgeif></bridged></bridges>'
+    write_xml "$xml_file" "$_b5_if" "$_b5_ex"
+    add_nic "$d/net" vtnet8 "02:00:00:00:00:88"
+    add_nic "$d/net" vtnet9 "02:00:00:00:00:99"
+    : > "$d/concurrent.trig"
+    write_ctx "NETWORK='YES'
+ETH0_MAC='02:00:00:00:00:11'
+ETH0_IP='192.168.1.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='lan'
+ETH1_MAC='02:00:00:00:00:22'
+ETH2_MAC='02:00:00:00:00:33'
+BRIDGE0='ETH1,ETH2'"
+    _rc=0
+    MOCK_CONCURRENT_EDIT_XML="$d/concurrent.trig" run_ctx || _rc=$?
+    if [ "$_rc" -eq 0 ] \
+        || grep -q '^intent|' "$BRIDGES_FILE" \
+        || ! grep -qx 'confirmed|5|aaaa1111|bridge5|02:00:00:00:00:88|02:00:00:00:00:99' "$BRIDGES_FILE"; then
+        echo "t03b NOT_SAVED intent rollback failed (rc=$_rc)"; return 1
+    fi
+
+    # (c) Startup reconciliation:
+    # - intent|0 matching XML -> promoted to confirmed|0
+    # - intent|1 NOT matching XML -> dropped, existing confirmed|1 kept
+    # - confirmed|2 without bridge in XML -> deleted
+    _rc_if='    <lan><descr>LAN</descr><enable/><if>vtnet0</if><spoofmac>02:00:00:00:00:11</spoofmac><ipaddr>192.168.1.10</ipaddr><subnet>24</subnet></lan>
+    <opt1><descr>OPT1</descr><enable/><if>vtnet1</if><spoofmac>02:00:00:00:00:22</spoofmac></opt1>
+    <opt2><descr>OPT2</descr><enable/><if>vtnet2</if><spoofmac>02:00:00:00:00:33</spoofmac></opt2>
+    <opt3><descr>OPT3</descr><enable/><if>vtnet3</if><spoofmac>02:00:00:00:00:44</spoofmac></opt3>
+    <opt4><descr>OPT4</descr><enable/><if>vtnet4</if><spoofmac>02:00:00:00:00:55</spoofmac></opt4>'
+    _rc_ex='  <bridges>
+    <bridged><members>opt1,opt2</members><descr>pfcontext BRIDGE0 #11112222</descr><bridgeif>bridge0</bridgeif></bridged>
+    <bridged><members>opt3,opt4</members><descr>pfcontext BRIDGE1 #33334444</descr><bridgeif>bridge1</bridgeif></bridged>
+  </bridges>'
+    sandbox t03c "$_rc_if" "$_rc_ex" || return 1
+    add_nic "$d/net" vtnet3 "02:00:00:00:00:44"
+    add_nic "$d/net" vtnet4 "02:00:00:00:00:55"
+    cat > "$BRIDGES_FILE" <<'EOF'
+intent|0|11112222|bridge0|02:00:00:00:00:22|02:00:00:00:00:33
+confirmed|1|33334444|bridge1|02:00:00:00:00:44|02:00:00:00:00:55
+intent|1|9999aaaa|bridge1|02:00:00:00:00:44|02:00:00:00:00:55
+confirmed|2|55556666|bridge2|02:00:00:00:00:66|02:00:00:00:00:77
+EOF
+    write_ctx "NETWORK='YES'
+ETH0_MAC='02:00:00:00:00:11'
+ETH0_IP='192.168.1.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='lan'"
+    run_ctx || return 1
+    if ! grep -qx 'confirmed|0|11112222|bridge0|02:00:00:00:00:22|02:00:00:00:00:33' "$BRIDGES_FILE" \
+        || ! grep -qx 'confirmed|1|33334444|bridge1|02:00:00:00:00:44|02:00:00:00:00:55' "$BRIDGES_FILE" \
+        || grep -q '9999aaaa' "$BRIDGES_FILE" \
+        || grep -q '55556666' "$BRIDGES_FILE" \
+        || grep -q '^intent|' "$BRIDGES_FILE"; then
+        echo "t03c startup reconciliation mismatch: $(cat "$BRIDGES_FILE")"; return 1
+    fi
+}
+
+# ---------------------------------------------------------------- 4
+# Section 1 parsing & gating: NETWORK!=YES, BRIDGE11 WARN, syntax errors,
+# ETHx_IP ignored with WARN on accepted member, rejected bridge leaves normal plan intact.
+t04() {
+    # (a) NETWORK!=YES -> BRIDGE0 skipped.
+    sandbox t04a || return 1
+    write_ctx "NETWORK='NO'
+ETH0_MAC='02:00:00:00:00:11'
+ETH0_IP='192.168.1.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='lan'
+ETH1_MAC='02:00:00:00:00:22'
+ETH2_MAC='02:00:00:00:00:33'
+BRIDGE0='ETH1,ETH2'"
+    run_ctx || return 1
+    if [ "$(xsel 'count(//bridges/bridged)' "$xml_file")" != "0" ]; then
+        echo "t04a created bridge when NETWORK!=YES"; return 1
+    fi
+
+    # (b) Out-of-range BRIDGE11 -> WARN and ignored.
+    sandbox t04b || return 1
+    write_ctx "NETWORK='YES'
+ETH0_MAC='02:00:00:00:00:11'
+ETH0_IP='192.168.1.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='lan'
+ETH1_MAC='02:00:00:00:00:22'
+ETH2_MAC='02:00:00:00:00:33'
+BRIDGE11='ETH1,ETH2'"
+    run_ctx || return 1
+    if [ "$(xsel 'count(//bridges/bridged)' "$xml_file")" != "0" ] \
+        || ! grep -q '\[WARN\].*BRIDGE11' "$LOG"; then
+        echo "t04b BRIDGE11 not warned/ignored"; return 1
+    fi
+
+    # (c) Bad syntax tokens -> WARN and rejected, rc=0.
+    _n=0
+    for _bad in "ETH1" "ETH1,ETH2,ETH3" "ETH1,ETH1" "eth1,ETH2" "ETH1,ETH51"; do
+        _n=$((_n + 1))
+        sandbox "t04c_$_n" || return 1
+        write_ctx "NETWORK='YES'
+ETH0_MAC='02:00:00:00:00:11'
+ETH0_IP='192.168.1.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='lan'
+ETH1_MAC='02:00:00:00:00:22'
+ETH2_MAC='02:00:00:00:00:33'
+BRIDGE0='${_bad}'"
+        run_ctx || { echo "t04c_$_n rc!=0"; return 1; }
+        if [ "$(xsel 'count(//bridges/bridged)' "$xml_file")" != "0" ] \
+            || [ "$(grep -c '\[WARN\].*BRIDGE0' "$LOG")" -ne 1 ]; then
+            echo "t04c_$_n ($_bad) mismatch"; return 1
+        fi
+    done
+
+    # (d) Accepted bridge: ETH1_IP is ignored with WARN; member gets no IP in XML or ifconfig.
+    sandbox t04d || return 1
+    write_ctx "NETWORK='YES'
+ETH0_MAC='02:00:00:00:00:11'
+ETH0_IP='192.168.1.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='lan'
+ETH1_MAC='02:00:00:00:00:22'
+ETH1_IP='10.5.0.10'
+ETH1_MASK='255.255.255.0'
+ETH2_MAC='02:00:00:00:00:33'
+BRIDGE0='ETH1,ETH2'"
+    run_ctx || return 1
+    if [ "$(xsel '//bridges/bridged[1]/bridgeif' "$xml_file")" != "bridge0" ] \
+        || [ "$(xsel 'count(//interfaces/opt1/ipaddr)' "$xml_file")" != "0" ] \
+        || grep -q '10\.5\.0\.10' "$IFACE_LOG" 2>/dev/null \
+        || ! grep -q '\[WARN\].*ETH1_IP' "$LOG"; then
+        echo "t04d member IP not ignored properly"; return 1
+    fi
+
+    # (e) Rejected bridge (missing ETH9_MAC) does NOT drop ETH1 from the normal plan!
+    sandbox t04e || return 1
+    write_ctx "NETWORK='YES'
+ETH0_MAC='02:00:00:00:00:11'
+ETH0_IP='192.168.1.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='lan'
+ETH1_MAC='02:00:00:00:00:22'
+ETH1_IP='10.5.0.10'
+ETH1_MASK='255.255.255.0'
+BRIDGE0='ETH1,ETH9'"
+    run_ctx || return 1
+    if [ "$(xsel 'count(//bridges/bridged)' "$xml_file")" != "0" ] \
+        || [ "$(xsel '//interfaces/opt1/ipaddr' "$xml_file")" != "10.5.0.10" ] \
+        || ! grep -q '\[WARN\].*BRIDGE0' "$LOG"; then
+        echo "t04e rejected bridge broke normal ETH1 plan"; return 1
+    fi
+}
+
+# ---------------------------------------------------------------- 5
+# LAN/WAN forbidden as bridge members (XML, LAN_IF, WAN_IF/TYPE); duplicate member
+# across two BRIDGEn rejects BOTH while an independent valid BRIDGE2 still applies.
+t05() {
+    # (a) LAN by original XML -> rejected, LAN untouched.
+    sandbox t05a || return 1
+    write_ctx "NETWORK='YES'
+ETH0_MAC='02:00:00:00:00:11'
+ETH0_IP='192.168.1.10'
+ETH0_MASK='255.255.255.0'
+ETH1_MAC='02:00:00:00:00:22'
+BRIDGE0='ETH0,ETH1'"
+    run_ctx || return 1
+    if [ "$(xsel 'count(//bridges/bridged)' "$xml_file")" != "0" ] \
+        || [ "$(xsel '//interfaces/lan/ipaddr' "$xml_file")" != "192.168.1.10" ] \
+        || ! grep -q '\[WARN\].*BRIDGE0' "$LOG"; then
+        echo "t05a LAN in XML allowed in bridge"; return 1
+    fi
+
+    # (b) LAN by LAN_IF and WAN by ETHx_TYPE=wan -> both rejected, roles intact.
+    sandbox t05b "" "" || return 1
+    add_nic "$d/net" vtnet3 "02:00:00:00:00:44"
+    write_ctx "NETWORK='YES'
+LAN_IF='ETH0'
+ETH0_MAC='02:00:00:00:00:11'
+ETH0_IP='192.168.1.10'
+ETH0_MASK='255.255.255.0'
+ETH1_MAC='02:00:00:00:00:22'
+ETH1_IP='198.51.100.10'
+ETH1_MASK='255.255.255.0'
+ETH1_TYPE='wan'
+ETH2_MAC='02:00:00:00:00:33'
+ETH3_MAC='02:00:00:00:00:44'
+BRIDGE0='ETH0,ETH2'
+BRIDGE1='ETH1,ETH3'"
+    run_ctx || return 1
+    if [ "$(xsel 'count(//bridges/bridged)' "$xml_file")" != "0" ] \
+        || [ "$(xsel '//interfaces/lan/ipaddr' "$xml_file")" != "192.168.1.10" ] \
+        || [ "$(xsel '//interfaces/wan/ipaddr' "$xml_file")" != "198.51.100.10" ] \
+        || ! grep -q '\[WARN\].*BRIDGE0' "$LOG" \
+        || ! grep -q '\[WARN\].*BRIDGE1' "$LOG"; then
+        echo "t05b LAN_IF/WAN TYPE allowed in bridge"; return 1
+    fi
+
+    # (c) Duplicate member across BRIDGE0 & BRIDGE1 rejects BOTH; disjoint BRIDGE2 succeeds.
+    sandbox t05c || return 1
+    add_nic "$d/net" vtnet3 "02:00:00:00:00:44"
+    add_nic "$d/net" vtnet4 "02:00:00:00:00:55"
+    add_nic "$d/net" vtnet5 "02:00:00:00:00:66"
+    write_ctx "NETWORK='YES'
+ETH0_MAC='02:00:00:00:00:11'
+ETH0_IP='192.168.1.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='lan'
+ETH1_MAC='02:00:00:00:00:22'
+ETH2_MAC='02:00:00:00:00:33'
+ETH3_MAC='02:00:00:00:00:44'
+ETH4_MAC='02:00:00:00:00:55'
+ETH5_MAC='02:00:00:00:00:66'
+BRIDGE0='ETH1,ETH2'
+BRIDGE1='ETH2,ETH3'
+BRIDGE2='ETH4,ETH5'"
+    run_ctx || return 1
+    if [ "$(xsel 'count(//bridges/bridged)' "$xml_file")" != "1" ] \
+        || [ "$(xsel '//bridges/bridged[1]/bridgeif' "$xml_file")" != "bridge2" ] \
+        || ! grep -q '\[WARN\].*BRIDGE0' "$LOG" \
+        || ! grep -q '\[WARN\].*BRIDGE1' "$LOG"; then
+        echo "t05c duplicate member handling failed"; return 1
+    fi
+}
+
+# ---------------------------------------------------------------- 6
+# Member structural blockers: disabled role, LAGG, VLAN parent, QinQ parent,
+# PPP port, live bridge membership outside XML, another saved bridge.
+t06() {
+    _base_if='    <lan><descr>LAN</descr><enable/><if>vtnet0</if><spoofmac>02:00:00:00:00:11</spoofmac><ipaddr>192.168.1.10</ipaddr><subnet>24</subnet></lan>'
+    _clean_o1='    <opt1><descr>OPT1</descr><enable/><if>vtnet1</if><spoofmac>02:00:00:00:00:22</spoofmac></opt1>'
+    _dis_o1='    <opt1><descr>OPT1</descr><if>vtnet1</if><spoofmac>02:00:00:00:00:22</spoofmac></opt1>'
+    _ctx_br0="NETWORK='YES'
+ETH0_MAC='02:00:00:00:00:11'
+ETH0_IP='192.168.1.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='lan'
+ETH1_MAC='02:00:00:00:00:22'
+ETH2_MAC='02:00:00:00:00:33'
+BRIDGE0='ETH1,ETH2'"
+
+    for _k in disabled lagg vlan qinq ppp live_br other_br; do
+        _if="$_base_if"
+        _ex=""
+        case "$_k" in
+            disabled) _if="$_base_if
+$_dis_o1" ;;
+            lagg) _if="$_base_if
+$_clean_o1"; _ex='  <laggs><lagg><members>vtnet1,vtnet9</members><laggif>lagg0</laggif></lagg></laggs>' ;;
+            vlan) _if="$_base_if
+$_clean_o1"; _ex='  <vlans><vlan><if>vtnet1</if><tag>10</tag><vlanif>vtnet1.10</vlanif></vlan></vlans>' ;;
+            qinq) _if="$_base_if
+$_clean_o1"; _ex='  <qinqs><qinqentry><if>vtnet1</if><tag>20</tag></qinqentry></qinqs>' ;;
+            ppp) _if="$_base_if
+$_clean_o1"; _ex='  <ppps><ppp><ports>vtnet1</ports><if>pppoe0</if></ppp></ppps>' ;;
+            live_br) _if="$_base_if
+$_clean_o1" ;;
+            other_br)
+                _if="$_base_if
+$_clean_o1
+    <opt9><descr>OPT9</descr><enable/><if>vtnet9</if><spoofmac>02:00:00:00:00:99</spoofmac></opt9>"
+                _ex='  <bridges><bridged><members>opt1,opt9</members><descr>manual</descr><bridgeif>bridge9</bridgeif></bridged></bridges>' ;;
+        esac
+        sandbox "t06_$_k" "$_if" "$_ex" || return 1
+        [ "$_k" = "other_br" ] && add_nic "$d/net" vtnet9 "02:00:00:00:00:99"
+        [ "$_k" = "live_br" ] && add_live_bridge "$d/net" bridge7 vtnet1
+        _md5=$(file_md5 "$xml_file")
+        write_ctx "$_ctx_br0"
+        run_ctx || { echo "t06_$_k rc!=0"; return 1; }
+        if [ "$(file_md5 "$xml_file")" != "$_md5" ] || ! grep -q '\[WARN\].*BRIDGE0' "$LOG"; then
+            echo "t06_$_k modified XML or missing WARN"; return 1
+        fi
+    done
+}
+
+# ---------------------------------------------------------------- 7
+# Member address/service blockers (XML IPv4/DHCP/IPv6/track6, live IPv4/IPv6,
+# gateway, VIP, DHCP/RA server, live route), foreign descr=BRIDGE0,
+# owned bridge interface with IP, and bridged extra fields (span/edge).
+t07() {
+    _base_if='    <lan><descr>LAN</descr><enable/><if>vtnet0</if><spoofmac>02:00:00:00:00:11</spoofmac><ipaddr>192.168.1.10</ipaddr><subnet>24</subnet></lan>'
+    _clean_o1='    <opt1><descr>OPT1</descr><enable/><if>vtnet1</if><spoofmac>02:00:00:00:00:22</spoofmac></opt1>'
+    _ctx_br0="NETWORK='YES'
+ETH0_MAC='02:00:00:00:00:11'
+ETH0_IP='192.168.1.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='lan'
+ETH1_MAC='02:00:00:00:00:22'
+ETH2_MAC='02:00:00:00:00:33'
+BRIDGE0='ETH1,ETH2'"
+
+    for _k in xml_ipv4 xml_dhcp xml_ipv6 live_ipv4 live_ipv6 gw vip dhcpd dhcpdv6_ra live_rt foreign_descr; do
+        _if="$_base_if
+$_clean_o1"
+        _ex=""
+        case "$_k" in
+            xml_ipv4) _if="$_base_if
+    <opt1><descr>OPT1</descr><enable/><if>vtnet1</if><spoofmac>02:00:00:00:00:22</spoofmac><ipaddr>10.1.0.1</ipaddr><subnet>24</subnet></opt1>" ;;
+            xml_dhcp) _if="$_base_if
+    <opt1><descr>OPT1</descr><enable/><if>vtnet1</if><spoofmac>02:00:00:00:00:22</spoofmac><ipaddr>dhcp</ipaddr></opt1>" ;;
+            xml_ipv6) _if="$_base_if
+    <opt1><descr>OPT1</descr><enable/><if>vtnet1</if><spoofmac>02:00:00:00:00:22</spoofmac><ipaddrv6>track6</ipaddrv6></opt1>" ;;
+            gw) _ex='  <gateways><gateway_item><interface>opt1</interface><gateway>10.1.0.254</gateway><name>O1GW</name><ipprotocol>inet</ipprotocol></gateway_item></gateways>' ;;
+            vip) _ex='  <virtualip><vip><interface>opt1</interface><subnet>10.1.0.99</subnet></vip></virtualip>' ;;
+            dhcpd) _ex='  <dhcpd><opt1><enable/><range><from>10.1.0.10</from><to>10.1.0.50</to></range></opt1></dhcpd>' ;;
+            dhcpdv6_ra) _ex='  <dhcpdv6><opt1><ramode>assist</ramode></opt1></dhcpdv6>' ;;
+            foreign_descr) _if="$_base_if
+    <opt9><descr>BRIDGE0</descr><enable/><if>vtnet9</if><spoofmac>02:00:00:00:00:99</spoofmac></opt9>" ;;
+        esac
+        sandbox "t07_$_k" "$_if" "$_ex" || return 1
+        [ "$_k" = "foreign_descr" ] && add_nic "$d/net" vtnet9 "02:00:00:00:00:99"
+        [ "$_k" = "live_ipv4" ] && add_nic "$d/net" vtnet1 "02:00:00:00:00:22" "10.2.0.5" "255.255.255.0"
+        [ "$_k" = "live_ipv6" ] && printf 'IP6=2001:db8::1\n' >> "$d/net/ifaces/vtnet1"
+        [ "$_k" = "live_rt" ] && printf '10.8.0.0/24\t10.8.0.1\tvtnet1\n' >> "$d/net/routes"
+        _md5=$(file_md5 "$xml_file")
+        write_ctx "$_ctx_br0"
+        run_ctx || { echo "t07_$_k rc!=0"; return 1; }
+        if [ "$(file_md5 "$xml_file")" != "$_md5" ] || ! grep -q '\[WARN\].*BRIDGE0' "$LOG"; then
+            echo "t07_$_k modified XML or missing WARN"; return 1
+        fi
+    done
+
+    # Live link-local IPv6 ONLY (fe80::) on member NIC MUST be allowed!
+    sandbox t07_ll6 || return 1
+    printf 'IP6=fe80::200:ff:fe00:22%%vtnet1\n' >> "$d/net/ifaces/vtnet1"
+    write_ctx "$_ctx_br0"
+    run_ctx || return 1
+    if [ "$(xsel '//bridges/bridged[1]/bridgeif' "$xml_file")" != "bridge0" ]; then
+        echo "t07_ll6 rejected link-local IPv6"; return 1
+    fi
+
+    # Owned bridge with IP on optM or <span/edge> referencing external role -> rejected with WARN, untouched!
+    for _k in bridge_ip span_ext edge_ext; do
+        _o3='<opt3><descr>BRIDGE0</descr><enable/><if>bridge0</if></opt3>'
+        _bextra=""
+        case "$_k" in
+            bridge_ip) _o3='<opt3><descr>BRIDGE0</descr><enable/><if>bridge0</if><ipaddr>10.9.9.1</ipaddr><subnet>24</subnet></opt3>' ;;
+            span_ext) _bextra='<span>opt9</span' ; _bextra='<span>opt9</span>' ;;
+            edge_ext) _bextra='<edge>opt1,opt9</edge>' ;;
+        esac
+        _if="$_base_if
+    <opt1><descr>OPT1</descr><enable/><if>vtnet1</if><spoofmac>02:00:00:00:00:22</spoofmac></opt1>
+    <opt2><descr>OPT2</descr><enable/><if>vtnet2</if><spoofmac>02:00:00:00:00:33</spoofmac></opt2>
+    $_o3"
+        _ex="  <bridges><bridged><members>opt1,opt2</members><descr>pfcontext BRIDGE0 #a1b2c3d4</descr><bridgeif>bridge0</bridgeif>${_bextra}</bridged></bridges>"
+        sandbox "t07_$_k" "$_if" "$_ex" || return 1
+        printf 'confirmed|0|a1b2c3d4|bridge0|02:00:00:00:00:22|02:00:00:00:00:33\n' > "$BRIDGES_FILE"
+        _md5=$(file_md5 "$xml_file")
+        write_ctx "${_ctx_br0}
+BRIDGE0_RSTP='NO'"
+        run_ctx || return 1
+        if [ "$(file_md5 "$xml_file")" != "$_md5" ] || ! grep -q '\[WARN\].*BRIDGE0' "$LOG"; then
+            echo "t07_$_k modified owned bridge despite blocker"; return 1
+        fi
+    done
+}
+
+# ---------------------------------------------------------------- 8
+# Foreign bridges & bridgeif allocation:
+# - existing manual bridge0 in XML -> BRIDGE0 picks bridge1, foreign bridge0 untouched;
+# - live bridge0 in ifconfig -> BRIDGE0 picks bridge1;
+# - unowned pfcontext label (no record or mismatched MAC pair) -> WARN, never adopted/modified;
+# - admin removes pfcontext label -> ownership record removed, bridge treated as foreign.
+t08() {
+    _base_if='    <lan><descr>LAN</descr><enable/><if>vtnet0</if><spoofmac>02:00:00:00:00:11</spoofmac><ipaddr>192.168.1.10</ipaddr><subnet>24</subnet></lan>'
+    _ctx_br0="NETWORK='YES'
+ETH0_MAC='02:00:00:00:00:11'
+ETH0_IP='192.168.1.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='lan'
+ETH1_MAC='02:00:00:00:00:22'
+ETH2_MAC='02:00:00:00:00:33'
+BRIDGE0='ETH1,ETH2'"
+
+    # (a) Foreign manual bridge0 in XML -> new BRIDGE0 allocates bridge1, manual bridge0 untouched.
+    _f_if="$_base_if
+    <opt8><descr>OPT8</descr><enable/><if>vtnet8</if><spoofmac>02:00:00:00:00:88</spoofmac></opt8>
+    <opt9><descr>OPT9</descr><enable/><if>vtnet9</if><spoofmac>02:00:00:00:00:99</spoofmac></opt9>"
+    _f_ex='  <bridges><bridged><members>opt8,opt9</members><descr>Admin Bridge</descr><bridgeif>bridge0</bridgeif></bridged></bridges>'
+    sandbox t08a "$_f_if" "$_f_ex" || return 1
+    add_nic "$d/net" vtnet8 "02:00:00:00:00:88"
+    add_nic "$d/net" vtnet9 "02:00:00:00:00:99"
+    write_ctx "$_ctx_br0"
+    run_ctx || return 1
+    if [ "$(xsel "//bridges/bridged[bridgeif='bridge0']/descr" "$xml_file")" != "Admin Bridge" ] \
+        || [ "$(xsel "count(//bridges/bridged[bridgeif='bridge1'])" "$xml_file")" != "1" ]; then
+        echo "t08a bridge0 collision handling failed"; return 1
+    fi
+
+    # (b) Live bridge0 in ifconfig -> new BRIDGE0 allocates bridge1.
+    sandbox t08b || return 1
+    add_live_bridge "$d/net" bridge0
+    write_ctx "$_ctx_br0"
+    run_ctx || return 1
+    if [ "$(xsel '//bridges/bridged[1]/bridgeif' "$xml_file")" != "bridge1" ]; then
+        echo "t08b live bridge0 collision not avoided"; return 1
+    fi
+
+    # (c) Unowned pfcontext label (no ownership record) -> WARN, NOT adopted/modified!
+    _u_if="$_base_if
+    <opt1><descr>OPT1</descr><enable/><if>vtnet1</if><spoofmac>02:00:00:00:00:22</spoofmac></opt1>
+    <opt2><descr>OPT2</descr><enable/><if>vtnet2</if><spoofmac>02:00:00:00:00:33</spoofmac></opt2>"
+    _u_ex='  <bridges><bridged><members>opt1,opt2</members><descr>pfcontext BRIDGE0 #deadbeef</descr><bridgeif>bridge0</bridgeif></bridged></bridges>'
+    sandbox t08c "$_u_if" "$_u_ex" || return 1
+    _md5=$(file_md5 "$xml_file")
+    write_ctx "$_ctx_br0"
+    run_ctx || return 1
+    if [ "$(file_md5 "$xml_file")" != "$_md5" ] || [ -s "$BRIDGES_FILE" ] \
+        || ! grep -q '\[WARN\].*bridge0' "$LOG"; then
+        echo "t08c unowned label adopted/modified"; return 1
+    fi
+
+    # (d) Label with ownership record whose MAC pair differs -> WARN, NOT adopted/modified!
+    sandbox t08d "$_u_if" "$_u_ex" || return 1
+    printf 'confirmed|0|deadbeef|bridge0|02:00:00:00:00:22|02:00:00:00:00:99\n' > "$BRIDGES_FILE"
+    _md5=$(file_md5 "$xml_file")
+    write_ctx "$_ctx_br0"
+    run_ctx || return 1
+    if [ "$(file_md5 "$xml_file")" != "$_md5" ] || ! grep -q '\[WARN\].*bridge0' "$LOG"; then
+        echo "t08d mismatched MAC pair adopted/modified"; return 1
+    fi
+
+    # (e) Admin removed pfcontext label -> stale confirmed record deleted, manual bridge untouched!
+    _m_ex='  <bridges><bridged><members>opt1,opt2</members><descr>My Custom Bridge</descr><bridgeif>bridge0</bridgeif></bridged></bridges>'
+    sandbox t08e "$_u_if" "$_m_ex" || return 1
+    printf 'confirmed|0|deadbeef|bridge0|02:00:00:00:00:22|02:00:00:00:00:33\n' > "$BRIDGES_FILE"
+    _md5=$(file_md5 "$xml_file")
+    write_ctx "$_ctx_br0"
+    run_ctx || return 1
+    if [ "$(file_md5 "$xml_file")" != "$_md5" ] \
+        || grep -q 'deadbeef' "$BRIDGES_FILE" 2>/dev/null; then
+        echo "t08e admin-claimed bridge still owned/modified"; return 1
+    fi
+}
+
+# ---------------------------------------------------------------- 9
+# Reservation of ALL saved bridge members before role planning (even without BRIDGEn),
+# optN ordering after physical/explicit/user roles, and reuse of existing clean member role.
+t09() {
+    # (a) Saved foreign bridge members opt1/opt2 reserved when context has NO BRIDGEn and tries to assign IP to ETH1.
+    _if='    <lan><descr>LAN</descr><enable/><if>vtnet0</if><spoofmac>02:00:00:00:00:11</spoofmac><ipaddr>192.168.1.10</ipaddr><subnet>24</subnet></lan>
+    <opt1><descr>OPT1</descr><enable/><if>vtnet1</if><spoofmac>02:00:00:00:00:22</spoofmac></opt1>
+    <opt2><descr>OPT2</descr><enable/><if>vtnet2</if><spoofmac>02:00:00:00:00:33</spoofmac></opt2>'
+    _ex='  <bridges><bridged><members>opt1,opt2</members><descr>Admin Bridge</descr><bridgeif>bridge0</bridgeif></bridged></bridges>'
+    sandbox t09a "$_if" "$_ex" || return 1
+    _md5=$(file_md5 "$xml_file")
+    write_ctx "NETWORK='YES'
+ETH0_MAC='02:00:00:00:00:11'
+ETH0_IP='192.168.1.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='lan'
+ETH1_MAC='02:00:00:00:00:22'
+ETH1_IP='10.9.0.10'
+ETH1_MASK='255.255.255.0'"
+    run_ctx || return 1
+    if [ "$(file_md5 "$xml_file")" != "$_md5" ] \
+        || [ "$(xsel 'count(//interfaces/opt1/ipaddr)' "$xml_file")" != "0" ] \
+        || [ "$(xsel 'count(//interfaces/opt2)' "$xml_file")" != "1" ] \
+        || grep -q '10\.9\.0\.10' "$IFACE_LOG" 2>/dev/null; then
+        echo "t09a reserved bridge member was modified/deleted/assigned IP"; return 1
+    fi
+
+    # (b) optN ordering: user opt1 + explicit ETH3_TYPE=opt2 -> BRIDGE0 members get opt3,opt4 and bridge gets opt5.
+    _uif='    <lan><descr>LAN</descr><enable/><if>vtnet0</if><spoofmac>02:00:00:00:00:11</spoofmac><ipaddr>192.168.1.10</ipaddr><subnet>24</subnet></lan>
+    <opt1><descr>USEROPT</descr><enable/><if>vlan10</if></opt1>'
+    sandbox t09b "$_uif" || return 1
+    add_nic "$d/net" vtnet3 "02:00:00:00:00:44"
+    write_ctx "NETWORK='YES'
+ETH0_MAC='02:00:00:00:00:11'
+ETH0_IP='192.168.1.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='lan'
+ETH1_MAC='02:00:00:00:00:22'
+ETH2_MAC='02:00:00:00:00:33'
+ETH3_MAC='02:00:00:00:00:44'
+ETH3_IP='10.20.0.10'
+ETH3_MASK='255.255.255.0'
+ETH3_TYPE='opt2'
+BRIDGE0='ETH1,ETH2'"
+    run_ctx || return 1
+    if [ "$(xsel '//interfaces/opt2/ipaddr' "$xml_file")" != "10.20.0.10" ] \
+        || [ "$(xsel '//bridges/bridged[1]/members' "$xml_file")" != "opt3,opt4" ] \
+        || [ "$(xsel '//interfaces/opt5/if' "$xml_file")" != "bridge0" ]; then
+        echo "t09b optN ordering wrong: mem=$(xsel '//bridges/bridged[1]/members' "$xml_file") opt5=$(xsel '//interfaces/opt5/if' "$xml_file")"; return 1
+    fi
+
+    # (c) Existing clean enabled role opt7 on vtnet1 is reused (not duplicated).
+    _o7if='    <lan><descr>LAN</descr><enable/><if>vtnet0</if><spoofmac>02:00:00:00:00:11</spoofmac><ipaddr>192.168.1.10</ipaddr><subnet>24</subnet></lan>
+    <opt7><descr>MYPORT</descr><enable/><if>vtnet1</if><spoofmac>02:00:00:00:00:22</spoofmac></opt7>'
+    sandbox t09c "$_o7if" || return 1
+    write_ctx "NETWORK='YES'
+ETH0_MAC='02:00:00:00:00:11'
+ETH0_IP='192.168.1.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='lan'
+ETH1_MAC='02:00:00:00:00:22'
+ETH2_MAC='02:00:00:00:00:33'
+BRIDGE0='ETH1,ETH2'"
+    run_ctx || return 1
+    if [ "$(xsel '//bridges/bridged[1]/members' "$xml_file")" != "opt7,opt1" ] \
+        || [ "$(xsel '//interfaces/opt7/descr' "$xml_file")" != "MYPORT" ] \
+        || [ "$(xsel '//interfaces/opt2/if' "$xml_file")" != "bridge0" ]; then
+        echo "t09c did not reuse existing opt7"; return 1
+    fi
+}
+
+# ---------------------------------------------------------------- 10
+# Section 5: omitting BRIDGEn deletes nothing; owned bridge with missing member NIC
+# logs WARN, leaves XML unchanged, and does NOT delete member roles.
+t10() {
+    sandbox t10 || return 1
+    write_ctx "NETWORK='YES'
+ETH0_MAC='02:00:00:00:00:11'
+ETH0_IP='192.168.1.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='lan'
+ETH1_MAC='02:00:00:00:00:22'
+ETH2_MAC='02:00:00:00:00:33'
+BRIDGE0='ETH1,ETH2'"
+    run_ctx || return 1
+    _md5=$(file_md5 "$xml_file")
+    _bmd5=$(file_md5 "$BRIDGES_FILE")
+
+    # Run 2: remove BRIDGE0 from context -> nothing deleted!
+    write_ctx "NETWORK='YES'
+ETH0_MAC='02:00:00:00:00:11'
+ETH0_IP='192.168.1.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='lan'
+ETH1_MAC='02:00:00:00:00:22'
+ETH2_MAC='02:00:00:00:00:33'"
+    run_ctx || return 1
+    if [ "$(file_md5 "$xml_file")" != "$_md5" ] || [ "$(file_md5 "$BRIDGES_FILE")" != "$_bmd5" ]; then
+        echo "t10 omitting BRIDGE0 modified XML or ownership"; return 1
+    fi
+
+    # Run 3: remove vtnet2 from host inventory -> WARN about missing NIC, XML untouched, opt1/opt2/opt3 kept!
+    rm -f "$d/net/ifaces/vtnet2"
+    : > "$LOG"
+    run_ctx || return 1
+    if [ "$(file_md5 "$xml_file")" != "$_md5" ] \
+        || [ "$(xsel 'count(//interfaces/opt1)' "$xml_file")" != "1" ] \
+        || [ "$(xsel 'count(//interfaces/opt2)' "$xml_file")" != "1" ] \
+        || [ "$(xsel 'count(//interfaces/opt3)' "$xml_file")" != "1" ] \
+        || ! grep -q '\[WARN\].*BRIDGE0' "$LOG"; then
+        echo "t10 missing member NIC modified XML or missed WARN"; return 1
+    fi
+}
+
+# ---------------------------------------------------------------- 11
+# _ctx_exec_rerun clears BRIDGE* and NETWORK variables before re-exec while preserving unrelated vars.
+t11() {
+    _f="$TMPDIR_ROOT/t11.rerun.$$.sh"
+    awk '/^_ctx_exec_rerun\(\)/,/^}/' "$CONTEXT_ONLY" | sed 's/^[[:space:]]*exec[[:space:]].*$/    return 0/' > "$_f"
+    [ "$(grep -c '^_ctx_exec_rerun()' "$_f")" -eq 1 ] || return 1
+    cat >> "$_f" <<'T11EOF'
+PFCTX_RERUN_COUNT=0
+_gone="BRIDGE0 BRIDGE10 BRIDGE0_RSTP BRIDGE99 BRIDGE_CUSTOM NETWORK"
+_kept="NOTBRIDGE MY_BRIDGE_VAR"
+for _n in $_gone $_kept; do
+    eval "$_n=v_$_n; export $_n"
+done
+BRIDGE3="local_only"
+_ctx_exec_rerun "test" || exit 1
+for _n in $_gone BRIDGE3; do
+    eval "[ \"\${${_n}+set}\" != set ]" || { echo "t11 not cleared: $_n"; exit 1; }
+done
+for _n in $_kept; do
+    eval "[ \"\${${_n}:-}\" = \"v_${_n}\" ]" || { echo "t11 wrongly cleared: $_n"; exit 1; }
+done
+T11EOF
+    sh "$_f"
+}
+
+# ---------------------------------------------------------------- 12
+# PFCTX_BRIDGES_FILE is protected from context.sh override (_pfctx_ctl_vars)
+# and a symlink target is rejected with WARN without touching the target.
+t12() {
+    # (a) context.sh attempts to override PFCTX_BRIDGES_FILE -> protected, real file used.
+    sandbox t12a || return 1
+    _evil="$d/evil_bridges"
+    write_ctx "NETWORK='YES'
+PFCTX_BRIDGES_FILE='${_evil}'
+ETH0_MAC='02:00:00:00:00:11'
+ETH0_IP='192.168.1.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='lan'
+ETH1_MAC='02:00:00:00:00:22'
+ETH2_MAC='02:00:00:00:00:33'
+BRIDGE0='ETH1,ETH2'"
+    run_ctx || return 1
+    if [ -e "$_evil" ] || [ ! -s "$BRIDGES_FILE" ]; then
+        echo "t12a PFCTX_BRIDGES_FILE was overridden by context.sh"; return 1
+    fi
+
+    # (b) PFCTX_BRIDGES_FILE is a symlink -> WARN, symlink target untouched, bridge skipped, rc=0.
+    sandbox t12b || return 1
+    _tgt="$d/symlink_target"
+    printf 'keep\n' > "$_tgt"
+    ln -s "$_tgt" "$BRIDGES_FILE"
+    _md5=$(file_md5 "$xml_file")
+    write_ctx "NETWORK='YES'
+ETH0_MAC='02:00:00:00:00:11'
+ETH0_IP='192.168.1.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='lan'
+ETH1_MAC='02:00:00:00:00:22'
+ETH2_MAC='02:00:00:00:00:33'
+BRIDGE0='ETH1,ETH2'"
+    run_ctx || return 1
+    if [ "$(cat "$_tgt")" != "keep" ] || [ "$(file_md5 "$xml_file")" != "$_md5" ] \
+        || ! grep -q '\[WARN\].*bridges' "$LOG"; then
+        echo "t12b symlink PFCTX_BRIDGES_FILE not rejected safely"; return 1
+    fi
+}
+
+# ---------------------------------------------------------------- 13
+# Blocker 1 regressions: member role must be a single physical role with consistent
+# <if> and <spoofmac>; virtual roles (manual VLAN with spoofmac), contradictory if/MAC
+# (would cause members=opt7,opt7), and manual role without spoofmac reject bridge without edits.
+t13() {
+    _base_if='    <lan><descr>LAN</descr><enable/><if>vtnet0</if><spoofmac>02:00:00:00:00:11</spoofmac><ipaddr>192.168.1.10</ipaddr><subnet>24</subnet></lan>'
+    _ctx_br0="NETWORK='YES'
+ETH0_MAC='02:00:00:00:00:11'
+ETH0_IP='192.168.1.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='lan'
+ETH1_MAC='02:00:00:00:00:22'
+ETH2_MAC='02:00:00:00:00:33'
+BRIDGE0='ETH1,ETH2'"
+
+    # (a) Manual VLAN role opt7 (if=vlan9, spoofmac=ETH1_MAC) -> rejected, opt7 NOT overwritten!
+    _if_vlan="$_base_if
+    <opt7><descr>MANVLAN</descr><enable/><if>vlan9</if><spoofmac>02:00:00:00:00:22</spoofmac></opt7>"
+    sandbox t13a "$_if_vlan" || return 1
+    _md5=$(file_md5 "$xml_file")
+    write_ctx "$_ctx_br0"
+    run_ctx || return 1
+    if [ "$(file_md5 "$xml_file")" != "$_md5" ] \
+        || [ "$(xsel '//interfaces/opt7/if' "$xml_file")" != "vlan9" ] \
+        || ! grep -q '\[WARN\].*BRIDGE0' "$LOG"; then
+        echo "t13a manual VLAN opt7 was overwritten or bridge not rejected"; return 1
+    fi
+
+    # (b) Contradictory opt7 (if=vtnet1, spoofmac=ETH2_MAC) -> rejected, NO members=opt7,opt7!
+    _if_conf="$_base_if
+    <opt7><descr>CONFLICT</descr><enable/><if>vtnet1</if><spoofmac>02:00:00:00:00:33</spoofmac></opt7>"
+    sandbox t13b "$_if_conf" || return 1
+    _md5=$(file_md5 "$xml_file")
+    write_ctx "$_ctx_br0"
+    run_ctx || return 1
+    if [ "$(file_md5 "$xml_file")" != "$_md5" ] \
+        || [ "$(xsel 'count(//bridges/bridged)' "$xml_file")" != "0" ] \
+        || ! grep -q '\[WARN\].*BRIDGE0' "$LOG"; then
+        echo "t13b conflicting if/spoofmac was accepted or overwrote opt7"; return 1
+    fi
+
+    # (c) Manual physical role opt7 without spoofmac -> rejected, manual role NOT rewritten!
+    _if_nomac="$_base_if
+    <opt7><descr>MANUALPORT</descr><enable/><if>vtnet1</if></opt7>"
+    sandbox t13c "$_if_nomac" || return 1
+    _md5=$(file_md5 "$xml_file")
+    write_ctx "$_ctx_br0"
+    run_ctx || return 1
+    if [ "$(file_md5 "$xml_file")" != "$_md5" ] \
+        || [ "$(xsel 'count(//bridges/bridged)' "$xml_file")" != "0" ] \
+        || ! grep -q '\[WARN\].*BRIDGE0' "$LOG"; then
+        echo "t13c manual role without spoofmac was rewritten"; return 1
+    fi
+}
+
+# ---------------------------------------------------------------- 14
+# Blocker 2 regressions: non-unique bridgeif (manual bridged sharing bridge0 with own bridge)
+# or duplicate ownership records/labels -> refused, neither bridged modified.
+t14() {
+    _if='    <lan><descr>LAN</descr><enable/><if>vtnet0</if><spoofmac>02:00:00:00:00:11</spoofmac><ipaddr>192.168.1.10</ipaddr><subnet>24</subnet></lan>
+    <opt1><descr>OPT1</descr><enable/><if>vtnet1</if><spoofmac>02:00:00:00:00:22</spoofmac></opt1>
+    <opt2><descr>OPT2</descr><enable/><if>vtnet2</if><spoofmac>02:00:00:00:00:33</spoofmac></opt2>
+    <opt3><descr>BRIDGE0</descr><enable/><if>bridge0</if></opt3>
+    <opt8><descr>OPT8</descr><enable/><if>vtnet8</if><spoofmac>02:00:00:00:00:88</spoofmac></opt8>
+    <opt9><descr>OPT9</descr><enable/><if>vtnet9</if><spoofmac>02:00:00:00:00:99</spoofmac></opt9>'
+    _ex='  <bridges>
+    <bridged><members>opt1,opt2</members><descr>pfcontext BRIDGE0 #a1b2c3d4</descr><bridgeif>bridge0</bridgeif><enablestp/><proto>rstp</proto><stp>opt1,opt2</stp></bridged>
+    <bridged><members>opt8,opt9</members><descr>Manual Dup</descr><bridgeif>bridge0</bridgeif></bridged>
+  </bridges>'
+    sandbox t14a "$_if" "$_ex" || return 1
+    add_nic "$d/net" vtnet8 "02:00:00:00:00:88"
+    add_nic "$d/net" vtnet9 "02:00:00:00:00:99"
+    printf 'confirmed|0|a1b2c3d4|bridge0|02:00:00:00:00:22|02:00:00:00:00:33\n' > "$BRIDGES_FILE"
+    _md5=$(file_md5 "$xml_file")
+    write_ctx "NETWORK='YES'
+ETH0_MAC='02:00:00:00:00:11'
+ETH0_IP='192.168.1.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='lan'
+ETH1_MAC='02:00:00:00:00:22'
+ETH2_MAC='02:00:00:00:00:33'
+BRIDGE0='ETH1,ETH2'
+BRIDGE0_RSTP='NO'"
+    run_ctx || return 1
+    if [ "$(file_md5 "$xml_file")" != "$_md5" ] \
+        || [ "$(xsel '//bridges/bridged[2]/descr' "$xml_file")" != "Manual Dup" ] \
+        || ! grep -q '\[WARN\].*bridge0' "$LOG"; then
+        echo "t14a duplicate bridgeif modified XML or manual bridged"; return 1
+    fi
+
+    # (b) Duplicate confirmed ownership records for BRIDGE0/bridge0 -> refused, XML untouched.
+    _if_one='    <lan><descr>LAN</descr><enable/><if>vtnet0</if><spoofmac>02:00:00:00:00:11</spoofmac><ipaddr>192.168.1.10</ipaddr><subnet>24</subnet></lan>
+    <opt1><descr>OPT1</descr><enable/><if>vtnet1</if><spoofmac>02:00:00:00:00:22</spoofmac></opt1>
+    <opt2><descr>OPT2</descr><enable/><if>vtnet2</if><spoofmac>02:00:00:00:00:33</spoofmac></opt2>
+    <opt3><descr>BRIDGE0</descr><enable/><if>bridge0</if></opt3>'
+    _ex_one='  <bridges><bridged><members>opt1,opt2</members><descr>pfcontext BRIDGE0 #a1b2c3d4</descr><bridgeif>bridge0</bridgeif><enablestp/><proto>rstp</proto><stp>opt1,opt2</stp></bridged></bridges>'
+    sandbox t14b "$_if_one" "$_ex_one" || return 1
+    printf 'confirmed|0|a1b2c3d4|bridge0|02:00:00:00:00:22|02:00:00:00:00:33\nconfirmed|0|a1b2c3d4|bridge0|02:00:00:00:00:22|02:00:00:00:00:33\n' > "$BRIDGES_FILE"
+    _md5=$(file_md5 "$xml_file")
+    write_ctx "NETWORK='YES'
+ETH0_MAC='02:00:00:00:00:11'
+ETH0_IP='192.168.1.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='lan'
+ETH1_MAC='02:00:00:00:00:22'
+ETH2_MAC='02:00:00:00:00:33'
+BRIDGE0='ETH1,ETH2'
+BRIDGE0_RSTP='NO'"
+    run_ctx || return 1
+    if [ "$(file_md5 "$xml_file")" != "$_md5" ] || ! grep -q '\[WARN\].*BRIDGE0' "$LOG"; then
+        echo "t14b duplicate ownership records modified XML"; return 1
+    fi
+}
+
+# ---------------------------------------------------------------- 15
+# Blocker 3 regression: failure reading //bridges/bridged (xml sel) leaves saved bridge
+# membership unknown -> MUST fail closed (rc!=0, WARN, no IP applied to opt1, XML untouched).
+t15() {
+    _if='    <lan><descr>LAN</descr><enable/><if>vtnet0</if><spoofmac>02:00:00:00:00:11</spoofmac><ipaddr>192.168.1.10</ipaddr><subnet>24</subnet></lan>
+    <opt1><descr>OPT1</descr><enable/><if>vtnet1</if><spoofmac>02:00:00:00:00:22</spoofmac></opt1>
+    <opt2><descr>OPT2</descr><enable/><if>vtnet2</if><spoofmac>02:00:00:00:00:33</spoofmac></opt2>'
+    _ex='  <bridges><bridged><members>opt1,opt2</members><descr>Admin Bridge</descr><bridgeif>bridge0</bridgeif></bridged></bridges>'
+    sandbox t15 "$_if" "$_ex" || return 1
+    _md5=$(file_md5 "$xml_file")
+    write_ctx "NETWORK='YES'
+ETH0_MAC='02:00:00:00:00:11'
+ETH0_IP='192.168.1.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='lan'
+ETH1_MAC='02:00:00:00:00:22'
+ETH1_IP='10.9.0.10'
+ETH1_MASK='255.255.255.0'"
+    _rc=0
+    MOCK_XML_FAIL_MATCH="bridges/bridged" run_ctx || _rc=$?
+    if [ "$_rc" -eq 0 ] \
+        || [ "$(file_md5 "$xml_file")" != "$_md5" ] \
+        || [ "$(xsel 'count(//interfaces/opt1/ipaddr)' "$xml_file")" != "0" ] \
+        || grep -q '10\.9\.0\.10' "$IFACE_LOG" 2>/dev/null \
+        || ! grep -q '\[WARN\].*<bridges>' "$LOG"; then
+        echo "t15 bridged read failure did not fail closed (rc=$_rc)"; return 1
+    fi
+}
+
+run_case 1  "Создание BRIDGE0 (RSTP=YES по умолчанию), владение 0644, без reload/sysctl, повтор UNCHANGED" t01
+run_case 2  "BRIDGEn_RSTP (NO/Yes/неверный->WARN+YES), сохранение optM, правил и прочих полей bridged" t02
+run_case 3  "Режим --early, откат intent при NOT_SAVED, сверка intent/confirmed при старте" t03
+run_case 4  "Разбор и шлюзы: NETWORK!=YES, BRIDGE11 WARN, синтаксис, ETHx_IP игнор с WARN, отклонённый мост не ломает план" t04
+run_case 5  "Запрет LAN/WAN (XML, LAN_IF, WAN/TYPE), дубль карты отклоняет оба BRIDGEn, независимый BRIDGE2 проходит" t05
+run_case 6  "Запреты на участнике: disabled, LAGG, VLAN, QinQ, PPP, живой мост вне XML, другой сохранённый мост" t06
+run_case 7  "Запреты: адреса/DHCP/IPv6/track6/GW/VIP/DHCP-сервер/RA/маршрут, чужой descr=BRIDGE0, IP на optM, span/edge" t07
+run_case 8  "Чужие мосты, коллизия bridgeif (XML/live), чужая метка без записи/с другой парой MAC, снятие метки админом" t08
+run_case 9  "Резерв участников сохранённых мостов без BRIDGEn, порядок optN после остальных ролей, повторное использование opt7" t09
+run_case 10 "Нет BRIDGEn (ничего не удаляется) и пропавшая карта своего моста (WARN, XML/роли не трогаются)" t10
+run_case 11 "Очистка BRIDGE* и NETWORK в _ctx_exec_rerun перед повторным чтением контекста" t11
+run_case 12 "Защита PFCTX_BRIDGES_FILE в _pfctx_ctl_vars и отказ при симлинке без порчи цели" t12
+run_case 13 "Блокер 1: выбор роли участника (ручной VLAN, противоречие if/spoofmac, роль без spoofmac -> отказ без правки)" t13
+run_case 14 "Блокер 2: неуникальный bridgeif и дубль записи владения -> отказ, чужой bridged не трогается" t14
+run_case 15 "Блокер 3: ошибка чтения //bridges/bridged -> fail-closed (rc!=0, WARN, opt1 не получает IP)" t15
+run_cases_wait
+
+echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
+[ "$FAIL_COUNT" -eq 0 ]

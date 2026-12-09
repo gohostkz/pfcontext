@@ -2,7 +2,7 @@
 # Stage 5.3 (0.4.12): ContextOnly idempotency, zero redundant rebuilds/restarts/writes,
 # ETHx/ETHERNETx deduplication, MAC-based multi-driver matching, runtime<->XML drift
 # detection without net.pid, SIGKILL recovery without net.pid, and third-party/DHCP/VIP
-# preservation (79 cases).
+# preservation (81 cases).
 set -u
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -1901,10 +1901,13 @@ t41() {
     t40_xml OPT2 '<vlans><vlan><if>re2</if><tag>5</tag></vlan></vlans>'
     t40_ctx 11 22 13 17
     t39_unchanged || return 1
-    # A bridge that lists the removed role as a member blocks every change too.
+    # A bridge member is never removed (its bridge would keep a dangling member), but it no longer
+    # blocks the other roles: opt3 goes, opt1 and opt4 follow their MAC, opt2 keeps its free name.
     t40_xml OPT2 '<bridges><bridged><members>opt2,lan</members><bridgeif>bridge0</bridgeif></bridged></bridges>'
     t40_ctx 11 22 13 17
-    t39_unchanged || return 1
+    t38_run || return 1
+    [ "$(t40_roles)" = "wan=vtnet0 lan=vtnet1 opt1=vtnet2 opt2=re2 opt4=vtnet3 " ] \
+        && [ "$(xsel '//bridges/bridged/members' "$xml_file")" = "opt2,lan" ] || return 1
     # WAN, LAN and roles without spoofmac stay even when their NIC is gone.
     t40_xml; t40_ctx 11 22 13 17
     "$REAL_XMLSTARLET" ed -L -u '//interfaces/lan/spoofmac' -v '02:00:00:00:00:99' \
@@ -3421,6 +3424,136 @@ EOF
         && [ "$(file_md5 "$xml_file")" = "$_t79_md5" ]
 }
 
+# ---------------------------------------------------------------- 80
+# Bridges, cold boot without a member NIC: the other roles (LAN first) follow their MAC, the
+# member role is kept and is never put on a NIC with another MAC (it keeps its old name while
+# no NIC has it, otherwise it gets a free name of the same driver); its bridge stays as it is.
+t80_xml() {
+    # Args: if of opt1 (member, MAC 0c), if of opt2 (member, MAC 0d), if of lan (MAC 0e).
+    cat > "$xml_file" <<EOF2
+<?xml version="1.0"?>
+<pfsense>
+  <system><hostname>pfsense-test</hostname><domain>localdomain</domain></system>
+  <interfaces>
+    <wan><descr>WAN</descr><enable/><if>vtnet0</if><spoofmac>02:00:00:00:00:11</spoofmac></wan>
+    <opt1><descr>OPT1</descr><enable/><if>$1</if><spoofmac>02:00:00:00:00:0c</spoofmac></opt1>
+    <opt2><descr>OPT2</descr><enable/><if>$2</if><spoofmac>02:00:00:00:00:0d</spoofmac></opt2>
+    <lan><descr>LAN</descr><enable/><if>$3</if><spoofmac>02:00:00:00:00:0e</spoofmac></lan>
+    <opt3><descr>BRIDGE0</descr><enable/><if>bridge0</if></opt3>
+  </interfaces>
+  <bridges><bridged><members>opt1,opt2</members><descr>pfcontext BRIDGE0 #0123abcd</descr><bridgeif>bridge0</bridgeif><enablestp/><proto>rstp</proto><stp>opt1,opt2</stp></bridged></bridges>
+</pfsense>
+EOF2
+}
+t80() {
+    # The NIC of opt1 (0c, was vtnet1) is gone: FreeBSD renumbered 0d to vtnet1 and 0e to vtnet2.
+    for _t80_ctx in declared gone; do
+        setup_sandbox "t80$_t80_ctx"
+        add_iface vtnet0 "02:00:00:00:00:11" UP "" "" ""
+        add_iface vtnet1 "02:00:00:00:00:0d" UP "" "" ""
+        add_iface vtnet2 "02:00:00:00:00:0e" UP "" "" ""
+        t80_xml vtnet1 vtnet2 vtnet3
+        # The context still declares 0c, or no longer does (a removable OPTn of pfcontext).
+        if [ "$_t80_ctx" = declared ]; then t40_ctx 11 0c 0d 0e; else t40_ctx 11 0d 0e; fi
+        _t80_br=$("$REAL_XMLSTARLET" sel -t -c '/pfsense/bridges' -c '/pfsense/interfaces/opt3' "$xml_file" | tr -d ' \n')
+        t38_run || return 1
+        # shellcheck disable=SC2015 # the echo only names the failed step before return 1.
+        [ "$(t40_roles)" = "wan=vtnet0 opt1=vtnet3 opt2=vtnet1 lan=vtnet2 opt3=bridge0 " ] \
+            && [ "$("$REAL_XMLSTARLET" sel -t -c '/pfsense/bridges' -c '/pfsense/interfaces/opt3' "$xml_file" | tr -d ' \n')" = "$_t80_br" ] \
+            && [ "$(xsel '//interfaces/opt1/spoofmac' "$xml_file")" = "02:00:00:00:00:0c" ] \
+            && grep -q '\[iface-remap\] \[RES:CHANGED\].*lan:vtnet3->vtnet2' "$LOG" \
+            && grep -q '\[WARN\].*opt1.*02:00:00:00:00:0c' "$LOG" || { echo "park: $_t80_ctx"; return 1; }
+        # (xml ed indents the file: the bridge is compared without white space.)
+        # Repeated boot: nothing more to change.
+        xml_md5=$(file_md5 "$xml_file")
+        t38_run && [ "$(file_md5 "$xml_file")" = "$xml_md5" ] || { echo "repeat: $_t80_ctx"; return 1; }
+    done
+    # The member NIC was the last one: no NIC took its name, so it is kept; LAN is still fixed.
+    setup_sandbox t80b
+    add_iface vtnet0 "02:00:00:00:00:11" UP "" "" ""
+    add_iface vtnet1 "02:00:00:00:00:0d" UP "" "" ""
+    add_iface vtnet2 "02:00:00:00:00:0e" UP "" "" ""
+    t80_xml vtnet5 vtnet1 vtnet9
+    t40_ctx 11 0c 0d 0e
+    t38_run || return 1
+    [ "$(t40_roles)" = "wan=vtnet0 opt1=vtnet5 opt2=vtnet1 lan=vtnet2 opt3=bridge0 " ] || { echo "keep"; return 1; }
+    # A member whose NIC is present follows its MAC like any role.
+    setup_sandbox t80c
+    add_iface vtnet0 "02:00:00:00:00:11" UP "" "" ""
+    add_iface vtnet1 "02:00:00:00:00:0c" UP "" "" ""
+    add_iface vtnet2 "02:00:00:00:00:0d" UP "" "" ""
+    add_iface vtnet3 "02:00:00:00:00:0e" UP "" "" ""
+    t80_xml vtnet2 vtnet3 vtnet1
+    t40_ctx 11 0c 0d 0e
+    t38_run || return 1
+    [ "$(t40_roles)" = "wan=vtnet0 opt1=vtnet1 opt2=vtnet2 lan=vtnet3 opt3=bridge0 " ] || { echo "present"; return 1; }
+}
+
+# ---------------------------------------------------------------- 81
+# A member of a hand-made bridge without spoofmac (its MAC is unknown) does not cancel a proven
+# move of LAN: when that move takes its device name, the member gets a free name of the same
+# driver (never another NIC), with a warning; no NIC is ever assigned to two roles. Without a
+# free name the whole repair is refused. A member whose name nobody takes is left as it is.
+t81_xml() {
+    # Args: if of opt1 (member without spoofmac), if of lan (MAC 0e).
+    cat > "$xml_file" <<EOF2
+<?xml version="1.0"?>
+<pfsense>
+  <system><hostname>pfsense-test</hostname><domain>localdomain</domain></system>
+  <interfaces>
+    <wan><descr>WAN</descr><enable/><if>vtnet0</if><spoofmac>02:00:00:00:00:11</spoofmac></wan>
+    <opt1><descr>DMZ1</descr><enable/><if>$1</if></opt1>
+    <opt2><descr>DMZ2</descr><enable/><if>vtnet1</if><spoofmac>02:00:00:00:00:0d</spoofmac></opt2>
+    <lan><descr>LAN</descr><enable/><if>$2</if><spoofmac>02:00:00:00:00:0e</spoofmac></lan>
+    <opt3><descr>MYBR</descr><enable/><if>bridge0</if></opt3>
+  </interfaces>
+  <bridges><bridged><members>opt1,opt2</members><descr>my bridge</descr><bridgeif>bridge0</bridgeif></bridged></bridges>
+</pfsense>
+EOF2
+}
+# No physical device name is used by two roles. Returns: 0 if unique.
+t81_unique() {
+    [ -z "$("$REAL_XMLSTARLET" sel -t -m '/pfsense/interfaces/*[not(starts-with(if,"bridge"))]' -v if -n "$xml_file" | awk 'NF && seen[$0]++')" ]
+}
+t81() {
+    setup_sandbox t81
+    add_iface vtnet0 "02:00:00:00:00:11" UP "" "" ""
+    add_iface vtnet1 "02:00:00:00:00:0d" UP "" "" ""
+    add_iface vtnet2 "02:00:00:00:00:0e" UP "" "" ""
+    t81_xml vtnet2 vtnet3
+    t40_ctx 11 0d 0e
+    t38_run || return 1
+    # shellcheck disable=SC2015 # the echo only names the failed step before return 1.
+    [ "$(t40_roles)" = "wan=vtnet0 opt1=vtnet3 opt2=vtnet1 lan=vtnet2 opt3=bridge0 " ] && t81_unique \
+        && grep -q '\[WARN\].*opt1.*no spoofmac.*vtnet2.*vtnet3' "$LOG" \
+        && grep -q 'lan:vtnet3->vtnet2' "$LOG" || { echo "moved"; return 1; }
+    # Nobody takes its name: it stays, LAN still moves.
+    setup_sandbox t81k
+    add_iface vtnet0 "02:00:00:00:00:11" UP "" "" ""
+    add_iface vtnet1 "02:00:00:00:00:0d" UP "" "" ""
+    add_iface vtnet2 "02:00:00:00:00:0e" UP "" "" ""
+    t81_xml vtnet7 vtnet5
+    t40_ctx 11 0d 0e
+    t38_run || return 1
+    # shellcheck disable=SC2015 # the echo only names the failed step before return 1.
+    [ "$(t40_roles)" = "wan=vtnet0 opt1=vtnet7 opt2=vtnet1 lan=vtnet2 opt3=bridge0 " ] && t81_unique \
+        && grep -q '\[WARN\].*opt1.*no spoofmac.*left on vtnet7' "$LOG" || { echo "kept"; return 1; }
+    # No free name of the driver (vtnet0..vtnet63 all exist): the whole repair is refused.
+    setup_sandbox t81n
+    add_iface vtnet0 "02:00:00:00:00:11" UP "" "" ""
+    add_iface vtnet1 "02:00:00:00:00:0d" UP "" "" ""
+    add_iface vtnet2 "02:00:00:00:00:0e" UP "" "" ""
+    _t81_k=3
+    while [ "$_t81_k" -le 63 ]; do
+        add_iface "vtnet$_t81_k" "$(printf '02:00:00:00:01:%02x' "$_t81_k")" UP "" "" ""
+        _t81_k=$((_t81_k + 1))
+    done
+    t81_xml vtnet2 vtnet3
+    t40_ctx 11 0d 0e
+    # shellcheck disable=SC2015 # the echo only names the failed step before return 1.
+    t39_unchanged && grep -q '\[RES:SKIPPED\].*no free device name.*opt1' "$LOG" || { echo "nofree"; return 1; }
+}
+
 run_case 1  "Полная идемпотентность повторного неизменённого контекста" t01
 run_case 2  "Идемпотентность с WebGUI-форматированием и дополнительными тегами XML" t02
 run_case 3  "Неизменный контекст при наличии net.pid без пересборки и рестарта" t03
@@ -3500,6 +3633,8 @@ run_case 76 "Список служебных переменных ContextOnly: �
 run_case 77 "Повторный запуск сбрасывает ETHx_*/ETHERNETx_* и WAN_IF/LAN_IF/WAN_GATEWAY, чужие имена не трогает" t77
 run_case 78 "O2 (H1): пакетное обновление NIC с дублями тегов, спецсимволами descr, сохранением VLAN и отказом на дубле ролей" t78
 run_case 79 "libxml2 2.15: управляющий символ в выводе xml sel заменён на &#xFFFD;, все пакетные чтения работают; без случайных разделителей отказ до изменений" t79
+run_case 80 "Мосты: холодная загрузка без карты участника - LAN и прочие роли по MAC, роль участника не занимает чужую карту" t80
+run_case 81 "Мосты: ручной участник без spoofmac остаётся как есть и не отменяет перенос LAN" t81
 
 run_cases_wait
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"

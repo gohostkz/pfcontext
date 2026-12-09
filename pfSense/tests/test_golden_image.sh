@@ -28,7 +28,14 @@ trap 'rm -rf "${TMPDIR_ROOT:?}"' EXIT
 BIN="$TMPDIR_ROOT/bin"
 mkdir -p "$BIN"
 
-printf '#!/bin/sh\nexec "%s" "$@"\n' "$XML_REAL" > "$BIN/xml"
+# MOCK_GEN_CHANGE=1: another writer changes config.xml just before an edit that removes a bridge.
+cat > "$BIN/xml" <<EOF
+#!/bin/sh
+if [ "\${MOCK_GEN_CHANGE:-0}" = 1 ] && [ "\$1" = ed ]; then
+    case "\$*" in *bridged*) "$XML_REAL" ed -L -s /pfsense/system -t elem -n hostname -v other-writer "\$PFCTX_XML_FILE" ;; esac
+fi
+exec "$XML_REAL" "\$@"
+EOF
 printf '#!/bin/sh\nexec "%s" "$@"\n' "$PHP_REAL" > "$BIN/php"
 cat > "$BIN/pkg" <<'EOF'
 #!/bin/sh
@@ -54,6 +61,7 @@ case "${MOCK_CP_MODE:-ok}" in
     slow) : > "$MOCK_DIR/cp.started"; sleep 3; exit 1 ;;
 esac
 [ -n "$pw" ] || exit 1
+xml sel -t -v "count(//bridges/bridged)" "$PFCTX_XML_FILE" > "$MOCK_DIR/cp.bridges"
 cp "$PFCTX_XML_FILE" "$(dirname "$PFCTX_XML_FILE")/backup/config-cp.xml"
 xml ed -L -u "//user[name='admin']/bcrypt-hash" -v '$2y$10$ZZZZZZZZZZZZZZZZZZZZZuK5Rr4mAmKQmTfBu1eQXqJ0nYKPyU2eO' "$PFCTX_XML_FILE" || exit 1
 xml ed -L -u "/pfsense/revision/username" -v "(system)" -u "/pfsense/revision/description" -v "password changed" "$PFCTX_XML_FILE" || exit 1
@@ -829,6 +837,168 @@ t27() {
     [ "$RC" -eq 1 ] && grep -q 'cannot empty' "$OUT" && grep -q 'cleanup incomplete' "$OUT" && [ ! -e "$S/mock/shutdown.calls" ]
 }
 
+# ---------------------------------------------------------------- 28-31: bridges BRIDGEn
+BR_LABEL='pfcontext BRIDGE0 #0123abcd'
+BR_REC='confirmed|0|0123abcd|bridge0|02:00:00:00:00:0c|02:00:00:00:00:0d'
+BR_OTHER='confirmed|1|89abcdef|bridge1|02:00:00:00:00:0e|02:00:00:00:00:0f'
+# Add two member roles, the bridge role opt3 and the bridge of pfcontext; write the records.
+# Args: $1 - descr of the bridge (default: the pfcontext label). Returns: 0.
+br_add() {
+    xml ed -L \
+        -s "//interfaces" -t elem -n opt1 -v "" -s "//interfaces/opt1" -t elem -n descr -v OPT1 \
+        -s "//interfaces/opt1" -t elem -n if -v vtnet2 -s "//interfaces/opt1" -t elem -n enable -v "" \
+        -s "//interfaces/opt1" -t elem -n spoofmac -v "02:00:00:00:00:0C" \
+        -s "//interfaces" -t elem -n opt2 -v "" -s "//interfaces/opt2" -t elem -n descr -v OPT2 \
+        -s "//interfaces/opt2" -t elem -n if -v vtnet3 -s "//interfaces/opt2" -t elem -n enable -v "" \
+        -s "//interfaces/opt2" -t elem -n spoofmac -v "02:00:00:00:00:0d" \
+        -s "//interfaces" -t elem -n opt3 -v "" -s "//interfaces/opt3" -t elem -n descr -v BRIDGE0 \
+        -s "//interfaces/opt3" -t elem -n if -v bridge0 -s "//interfaces/opt3" -t elem -n enable -v "" \
+        -s "/pfsense" -t elem -n bridges -v "" -s "//bridges" -t elem -n bridged -v "" \
+        -s "//bridges/bridged" -t elem -n members -v "opt1,opt2" \
+        -s "//bridges/bridged" -t elem -n descr -v "${1:-$BR_LABEL}" \
+        -s "//bridges/bridged" -t elem -n bridgeif -v bridge0 \
+        -s "//bridges/bridged" -t elem -n enablestp -v "" \
+        -s "//bridges/bridged" -t elem -n proto -v rstp \
+        -s "//bridges/bridged" -t elem -n stp -v "opt1,opt2" \
+        "$S/conf/config.xml"
+    printf '%s\n%s\n' "$BR_REC" "$BR_OTHER" > "$S/state/bridges"
+    chmod 0644 "$S/state/bridges"
+}
+br_md5() { md5sum < "$1" | awk '{print $1}'; }
+br_count() { xml sel -t -v "count($1)" "$S/conf/config.xml"; }
+
+# 28: own bridge: --check reports it, --all removes it as the first changing step (before the
+# password), the member roles stay, only its record line goes, a repeat finds nothing.
+t28() {
+    mk_sandbox t28
+    br_add
+    _before=$(tree_sum)
+    gi --check
+    [ "$RC" -eq 0 ] && grep -q "own bridge BRIDGE0 (bridge0, role opt3) will be removed" "$OUT" \
+        && [ "$_before" = "$(tree_sum)" ] || { echo "check"; return 1; }
+    gi --all --yes --dry-run
+    [ "$RC" -eq 0 ] && grep -q 'remove the own bridges BRIDGE0' "$OUT" && [ "$_before" = "$(tree_sum)" ] || { echo "dry"; return 1; }
+    gi --all --yes --no-poweroff
+    [ "$RC" -eq 0 ] || { echo "all rc=$RC"; cat "$OUT"; return 1; }
+    # shellcheck disable=SC2015 # the echo only names the failed step before return 1.
+    [ "$(br_count '//bridges/bridged')" = 0 ] && [ "$(br_count '//interfaces/opt3')" = 0 ] \
+        && [ "$(br_count '//interfaces/opt1/enable') $(br_count '//interfaces/opt2/enable')" = "1 1" ] \
+        && [ "$(cat "$S/state/bridges")" = "$BR_OTHER" ] \
+        && [ "$(stat -c %a "$S/state/bridges")" = 644 ] \
+        && [ "$(cat "$S/mock/cp.bridges")" = 0 ] && [ "$(admin_hash)" != "$OLD_HASH" ] \
+        && grep -q 'removed own bridge BRIDGE0' "$OUT" || { echo "removed"; return 1; }
+    gi --all --yes --no-poweroff --keep-admin-password
+    [ "$RC" -eq 0 ] && ! grep -q 'own bridge' "$OUT" && [ "$(cat "$S/state/bridges")" = "$BR_OTHER" ]
+}
+
+# Expect a refusal before any change: exit 1, the message, config.xml, the records and the password
+# as they were. Args: $1 - message (grep). Returns: 0 or 1.
+br_refused() {
+    _brr_x=$(br_md5 "$S/conf/config.xml")
+    _brr_r=$(br_md5 "$S/state/bridges")
+    gi --check
+    # shellcheck disable=SC2015 # the echo only names the failed step before return 1.
+    [ "$RC" -eq 1 ] && grep -q "$1" "$OUT" || { echo "check: $1"; return 1; }
+    gi --all --yes --no-poweroff
+    [ "$RC" -eq 1 ] && grep -q "$1" "$OUT" && [ "$_brr_x" = "$(br_md5 "$S/conf/config.xml")" ] \
+        && [ "$_brr_r" = "$(br_md5 "$S/state/bridges")" ] && [ ! -e "$S/mock/cp.pwlen" ] \
+        && [ "$(admin_hash)" = "$OLD_HASH" ] && [ -e "$S/state/firstboot" ] || { echo "all: $1"; return 1; }
+}
+
+# 29: a reference to the bridge role or device anywhere in config.xml refuses the run, with the list.
+t29() {
+    for _t29_c in \
+        'filter|rule|interface|opt3' \
+        'filter|rule|interface|lan,opt3' \
+        'filter|rule|source|opt3ip' \
+        'nat|rule|interface|opt3' \
+        'vlans|vlan|if|bridge0' \
+        'ifgroups|ifgroupentry|members|lan opt3' \
+        'gifs|gif|if|opt3' \
+        'dhcpd|opt3|enable|' \
+        'bridges|bridged|members|opt3,lan'; do
+        mk_sandbox t29
+        br_add
+        _t29_p="${_t29_c%%|*}"; _t29_r="${_t29_c#*|}"
+        _t29_e="${_t29_r%%|*}"; _t29_r="${_t29_r#*|}"
+        _t29_l="${_t29_r%%|*}"; _t29_v="${_t29_r#*|}"
+        if [ "$(br_count "/pfsense/$_t29_p")" = 0 ]; then
+            xml ed -L -s /pfsense -t elem -n "$_t29_p" -v "" "$S/conf/config.xml"
+        fi
+        xml ed -L -s "/pfsense/$_t29_p" -t elem -n "$_t29_e" -v "" \
+            -s "/pfsense/$_t29_p/${_t29_e}[last()]" -t elem -n "$_t29_l" -v "$_t29_v" "$S/conf/config.xml"
+        br_refused "BRIDGE0.*still referenced.*${_t29_p}/${_t29_e}" || { echo "case: $_t29_c"; return 1; }
+    done
+}
+
+# 30: what is not provably own is never removed: a bridge without the label, the label without a
+# record (or with another id or device), and a record that is only an intent.
+t30() {
+    for _t30_c in foreign norecord otherid otherif; do
+        mk_sandbox t30
+        case "$_t30_c" in
+            foreign) br_add "my bridge" ;;
+            *) br_add ;;
+        esac
+        case "$_t30_c" in
+            norecord) printf '%s\n' "$BR_OTHER" > "$S/state/bridges" ;;
+            otherid) printf '%s\n' "confirmed|0|0123abce|bridge0|02:00:00:00:00:0c|02:00:00:00:00:0d" > "$S/state/bridges" ;;
+            otherif) printf '%s\n' "confirmed|0|0123abcd|bridge5|02:00:00:00:00:0c|02:00:00:00:00:0d" > "$S/state/bridges" ;;
+        esac
+        _t30_r=$(br_md5 "$S/state/bridges")
+        gi --check
+        # shellcheck disable=SC2015 # the echo only names the failed step before return 1.
+        [ "$RC" -eq 0 ] && ! grep -q 'own bridge.*will be removed' "$OUT" || { echo "check: $_t30_c"; return 1; }
+        [ "$_t30_c" = foreign ] || grep -q 'WARN.*pfcontext label but no matching record' "$OUT" || { echo "warn: $_t30_c"; return 1; }
+        gi --all --yes --no-poweroff
+        [ "$RC" -eq 0 ] && [ "$(br_count '//bridges/bridged')" = 1 ] && [ "$(br_count '//interfaces/opt3')" = 1 ] \
+            && [ "$_t30_r" = "$(br_md5 "$S/state/bridges")" ] || { echo "all: $_t30_c"; return 1; }
+    done
+    mk_sandbox t30i
+    br_add
+    printf '%s\n' "intent|0|0123abcd|bridge0|02:00:00:00:00:0c|02:00:00:00:00:0d" > "$S/state/bridges"
+    br_refused 'BRIDGE0.*not confirmed' || return 1
+    # The MAC pair of the record differs from the members (a card was swapped): refused.
+    mk_sandbox t30m
+    br_add
+    xml ed -L -u "//interfaces/opt2/spoofmac" -v "02:00:00:00:00:99" "$S/conf/config.xml"
+    br_refused 'BRIDGE0.*MAC pair.*does not match' || return 1
+    # A member without a known MAC (no spoofmac, no such device here): refused.
+    mk_sandbox t30u
+    br_add
+    xml ed -L -d "//interfaces/opt2/spoofmac" -u "//interfaces/opt2/if" -v pfctxnone9 "$S/conf/config.xml"
+    br_refused 'BRIDGE0.*MAC pair.*does not match' || return 1
+    # LAN or WAN assigned to the bridge device by hand: never removed, refused.
+    for _t30_r in lan wan; do
+        mk_sandbox "t30$_t30_r"
+        br_add
+        xml ed -L -d "//interfaces/opt3" -u "//interfaces/$_t30_r/if" -v bridge0 "$S/conf/config.xml"
+        br_refused "BRIDGE0.*bridge0 is assigned to $_t30_r" || return 1
+    done
+    # The records cannot be rewritten safely: refused before any change.
+    mk_sandbox t30l
+    br_add
+    mv "$S/state/bridges" "$S/state/bridges.real"
+    ln -s bridges.real "$S/state/bridges"
+    br_refused 'bridges is not a regular file' || return 1
+}
+
+# 31: config.xml changes between the copy that was checked and the commit: refused, the bridge is
+# kept, the records and the password are as they were.
+t31() {
+    mk_sandbox t31
+    br_add
+    _t31_r=$(br_md5 "$S/state/bridges")
+    MOCK_GEN_CHANGE=1
+    export MOCK_GEN_CHANGE
+    gi --all --yes --no-poweroff
+    [ "$RC" -eq 1 ] && grep -q 'config.xml changed' "$OUT" && grep -q 'admin password is unchanged' "$OUT" \
+        && [ "$(br_count '//bridges/bridged')" = 1 ] && [ "$(br_count '//interfaces/opt3')" = 1 ] \
+        && [ "$(xml sel -t -v '/pfsense/system/hostname' "$S/conf/config.xml")" = other-writer ] \
+        && [ "$_t31_r" = "$(br_md5 "$S/state/bridges")" ] && [ ! -e "$S/mock/cp.pwlen" ] \
+        && [ "$(admin_hash)" = "$OLD_HASH" ] && [ -e "$S/state/firstboot" ]
+}
+
 run_case 1  "Без параметров и -h/--help: справка, код 0, ничего не меняется" t1
 run_case 2  "Неизвестные и конфликтующие параметры, модификаторы без --all: код 2" t2
 run_case 3  "--check на готовом шаблоне: код 0, только чтение, без секретов в выводе" t3
@@ -856,6 +1026,10 @@ run_case 24 "0.5.04: --all опустошает журналы /var/log и nginx
 run_case 25 "0.5.04: --clean-backups удаляет копии конфигурации, по умолчанию они остаются с пометкой; только с --all" t25
 run_case 26 "0.5.04: сбой очистки не выключает ВМ; жёсткие ссылки, ссылка вместо каталога и похожие имена не трогаются; состояние на входе в shutdown" t26
 run_case 27 "0.5.04: сбой усечения лога (только чтение) даёт ошибку; под root случай пропускается (SKIP)" t27
+run_case 28 "Мосты: свой мост удаляется первым шагом до смены пароля, роли участников и чужие записи остаются" t28
+run_case 29 "Мосты: ссылки на optM/bridgeN (правила, NAT, VLAN, группы, туннели, DHCP, другой мост) - отказ с перечнем без изменений" t29
+run_case 30 "Мосты: чужой мост, метка без записи, другой id или bridgeif не удаляются; намерение и ссылка вместо записи - отказ" t30
+run_case 31 "Мосты: смена поколения config.xml между проверкой и записью - отказ, пароль прежний" t31
 
 run_cases_wait
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"

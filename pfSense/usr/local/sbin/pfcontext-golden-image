@@ -15,7 +15,7 @@
 # Inputs (optional overrides for tests): PFCTX_MODULES_DIR, PFCTX_STATE_DIR,
 #   PFCTX_XML_FILE, PFCTX_RUN_LOCK, PFCTX_RESIZE_LOCK, PFCTX_CONFIG_LOCK,
 #   PFCTX_EVENT_DIR, PFCTX_FIRSTBOOT_FLAG, PFCTX_LOGLEVEL_FILE, PFCTX_PKG_BUSY_FILE, PFCTX_CERT_HOLD,
-#   PFCTX_CERT_STATE, PFCTX_SSHKEY_STATE, PFCTX_SSH_DIR, PFCTX_APPLY_PENDING_FILE,
+#   PFCTX_CERT_STATE, PFCTX_SSHKEY_STATE, PFCTX_BRIDGE_STATE, PFCTX_SSH_DIR, PFCTX_APPLY_PENDING_FILE,
 #   PFCTX_DNS_PENDING_FILE, PFCTX_CHANGEPASS, PFCTX_ROOT_HOME, PFCTX_LOG, PFCTX_LOG_DIR,
 #   PFCTX_GI_ALLOW_NONROOT=1, PFCTX_GI_ASSUME_TTY=1.
 # Outputs / Exit codes:
@@ -26,7 +26,9 @@
 # Modified system files (--all): /cf/conf/config.xml (via _cfg_commit_file under
 #   /tmp/config.lock), the admin password, /root/.ssh/authorized_keys, root shell
 #   history, the logs of /var/log, pkg cache, pfcontext one-time state files,
-#   /etc/context.d/golden-image.manifest and (--clean-backups) /cf/conf/backup/*.
+#   /etc/context.d/golden-image.manifest, the lines of removed own bridges in /etc/context.d/bridges
+#   and (--clean-backups) /cf/conf/backup/*. The own bridges BRIDGEn (pfcontext label and a
+#   confirmed record) are removed first, before the admin password; their member roles stay.
 # Never touched: webgui.cert.installed, sshkeys.installed, pfcontext.cert.hold,
 #   lock files, /etc/rc.custom_boot_early, dhcp.cleanup.done and /tmp. /cf/conf/backup/* is
 #   removed only with --clean-backups; the logs of /var/log (and /var/log/nginx) are emptied
@@ -49,6 +51,7 @@ _gi_manifest="${_gi_state_dir}/golden-image.manifest"
 _gi_cert_state="${PFCTX_CERT_STATE:-${_gi_state_dir}/webgui.cert.installed}"
 _gi_ssh_state="${PFCTX_SSHKEY_STATE:-${_gi_state_dir}/sshkeys.installed}"
 _gi_hold="${PFCTX_CERT_HOLD:-/var/run/pfcontext.cert.hold}"
+_gi_bridge_state="${PFCTX_BRIDGE_STATE:-${_gi_state_dir}/bridges}"
 _gi_ssh_dir="${PFCTX_SSH_DIR:-/etc/ssh}"
 _gi_root_home="${PFCTX_ROOT_HOME:-/root}"
 _gi_log_dir="${PFCTX_LOG_DIR:-/var/log}"
@@ -87,6 +90,8 @@ Usage:
   pfcontext-golden-image                  show this help (changes nothing)
   pfcontext-golden-image --check          read-only readiness report
   pfcontext-golden-image --all [options]  FULL preparation, then power off:
+        - first removes the own bridges BRIDGEn of pfcontext (refuses, changing
+          nothing, while the bridge or its role is referenced in config.xml)
         - replaces the admin password with an unstored random one (irreversible)
         - clears admin SSH keys, anonymizes the config revision, resets a
           disabled SNMP community, removes addresses, spoofmac, gateways,
@@ -280,6 +285,246 @@ gi_check_network() {
     return 0
 }
 
+# ---- bridges BRIDGEn of pfcontext ----
+# A bridge is own only when its descr is "pfcontext BRIDGE<n> #<id>" (n 0..10, id 8 hex digits)
+# AND the records file has a confirmed line with the same n, id and bridgeif. Anything else is
+# never removed. Records: state|n|id|bridgeif|mac1|mac2 (state intent or confirmed).
+
+# Report the bridge state of an XML file and collect the own bridges. Args: $1 - XML file.
+# Sets _gi_br_own ("n|id|bridgeif|role" lines), _gi_br_names (" BRIDGE<n>" list) and
+# _gi_br_fail (problems that refuse --all). Output: gi_res lines. Returns: 0.
+gi_bridge_scan() {
+    _gbs_x="$1"
+    _gi_br_own=""
+    _gi_br_names=""
+    _gi_br_fail=0
+    _gi_br_cnt=""
+    # xml sel exits 1 when nothing matches: count first, so that an error is not taken for "none".
+    if ! _gbs_cnt=$(pfctx_xml_count '/pfsense/bridges/bridged' "$_gbs_x"); then
+        gi_res FAIL "cannot list the bridges of $_gbs_x"
+        _gi_br_fail=$((_gi_br_fail + 1))
+        return 0
+    fi
+    _gi_br_cnt="$_gbs_cnt"
+    [ "$_gbs_cnt" -gt 0 ] || return 0
+    _gbs_list=$(xml sel -t -m '/pfsense/bridges/bridged' -v 'normalize-space(descr)' -o '|' -v 'normalize-space(bridgeif)' -n "$_gbs_x" 2>/dev/null) || {
+        gi_res FAIL "cannot list the bridges of $_gbs_x"
+        _gi_br_fail=$((_gi_br_fail + 1))
+        return 0
+    }
+    _gbs_recs_ok=1
+    if [ -L "$_gi_bridge_state" ] || { [ -e "$_gi_bridge_state" ] && [ ! -f "$_gi_bridge_state" ]; }; then
+        _gbs_recs_ok=0
+    fi
+    _gbs_reported=0
+    while IFS='|' read -r _gbs_descr _gbs_if; do
+        case "$_gbs_descr" in
+            "pfcontext BRIDGE"*) ;;
+            *) continue ;;
+        esac
+        _gbs_rest="${_gbs_descr#pfcontext BRIDGE}"
+        _gbs_n="${_gbs_rest%% *}"
+        _gbs_id="${_gbs_rest#* #}"
+        case "$_gbs_n" in
+            [0-9]|10) ;;
+            *) _gbs_n="" ;;
+        esac
+        case "$_gbs_id" in
+            [0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]) ;;
+            *) _gbs_id="" ;;
+        esac
+        case "$_gbs_if" in
+            bridge[0-9]|bridge[0-9][0-9]|bridge[0-9][0-9][0-9]) ;;
+            *) _gbs_if="" ;;
+        esac
+        if [ -z "$_gbs_n" ] || [ -z "$_gbs_id" ] || [ -z "$_gbs_if" ] \
+            || [ "$_gbs_descr" != "pfcontext BRIDGE${_gbs_n} #${_gbs_id}" ]; then
+            gi_res WARN "bridge '${_gbs_descr}' looks like a pfcontext label but is not in its format; it is not removed"
+            continue
+        fi
+        if [ "$_gbs_recs_ok" -eq 0 ]; then
+            [ "$_gbs_reported" -eq 1 ] || gi_res FAIL "$_gi_bridge_state is not a regular file; the bridge records cannot be read or rewritten safely"
+            _gbs_reported=1
+            _gi_br_fail=$((_gi_br_fail + 1))
+            continue
+        fi
+        _gbs_lbl="/pfsense/bridges/bridged[normalize-space(descr)='${_gbs_descr}']"
+        if [ "$(xml sel -t -v "count(${_gbs_lbl})" "$_gbs_x" 2>/dev/null)" != "1" ]; then
+            gi_res WARN "the label '${_gbs_descr}' is on more than one bridge; none of them is removed"
+            continue
+        fi
+        _gbs_conf=""
+        _gbs_int=""
+        if [ -f "$_gi_bridge_state" ]; then
+            _gbs_conf=$(awk -F'|' -v n="$_gbs_n" -v i="$_gbs_id" -v b="$_gbs_if" \
+                '$1=="confirmed" && $2==n && $3==i && $4==b {c++} END {print c+0}' "$_gi_bridge_state" 2>/dev/null) || _gbs_conf=""
+            _gbs_int=$(awk -F'|' -v i="$_gbs_id" -v b="$_gbs_if" \
+                '$1=="intent" && $3==i && $4==b {c++} END {print c+0}' "$_gi_bridge_state" 2>/dev/null) || _gbs_int=""
+        fi
+        if [ "$_gbs_conf" != "1" ]; then
+            if [ "${_gbs_int:-0}" != "0" ] && [ "${_gbs_conf:-0}" = "0" ]; then
+                gi_res FAIL "bridge BRIDGE${_gbs_n} (${_gbs_if}): its record is not confirmed yet (intent only); boot the VM or let pfcontext run once, then run again"
+                _gi_br_fail=$((_gi_br_fail + 1))
+            else
+                gi_res WARN "bridge '${_gbs_descr}' (${_gbs_if}) has the pfcontext label but no matching record in ${_gi_bridge_state}; it is not removed (remove the label to keep it as your own bridge)"
+            fi
+            continue
+        fi
+        _gbs_rxp="/pfsense/interfaces/*[normalize-space(if)='${_gbs_if}']"
+        _gbs_roles=""
+        _gbs_nr=$(pfctx_xml_count "$_gbs_rxp" "$_gbs_x") || _gbs_nr="?"
+        if [ "$_gbs_nr" = 1 ]; then
+            _gbs_roles=$(xml sel -t -m "$_gbs_rxp" -v 'local-name()' -n "$_gbs_x" 2>/dev/null) || _gbs_nr="?"
+        fi
+        if [ "$_gbs_nr" = "?" ] || [ "$_gbs_nr" -gt 1 ]; then
+            gi_res FAIL "bridge BRIDGE${_gbs_n}: ${_gbs_if} is assigned to more than one role or cannot be read; handle it first"
+            _gi_br_fail=$((_gi_br_fail + 1))
+            continue
+        fi
+        _gbs_role=$(printf '%s\n' "$_gbs_roles" | awk 'NF' | head -n 1)
+        # The bridge role must be an OPT role of its own; LAN, WAN or anything else is never removed.
+        case "$_gbs_role" in
+            ''|opt[1-9]|opt[1-9][0-9]|opt[1-9][0-9][0-9]|opt[1-9][0-9][0-9][0-9]) ;;
+            *)
+                gi_res FAIL "bridge BRIDGE${_gbs_n}: ${_gbs_if} is assigned to ${_gbs_role}, not to an OPT role of the bridge; it is not removed, handle it first"
+                _gi_br_fail=$((_gi_br_fail + 1))
+                continue ;;
+        esac
+        # The members must be the two cards of the record: their MAC pair (spoofmac, or the
+        # hardware MAC of the device) equals mac1|mac2 of the record.
+        _gbs_want=$(awk -F'|' -v n="$_gbs_n" -v i="$_gbs_id" -v b="$_gbs_if" \
+            '$1=="confirmed" && $2==n && $3==i && $4==b {print tolower($5) "|" tolower($6); exit}' "$_gi_bridge_state" 2>/dev/null)
+        _gbs_have=$(gi_bridge_member_macs "$_gbs_x" "${_gbs_lbl}/members")
+        if [ -z "$_gbs_have" ] || [ "$_gbs_have" != "$_gbs_want" ]; then
+            gi_res FAIL "bridge BRIDGE${_gbs_n}: the MAC pair of its members (${_gbs_have:-unknown}) does not match its record (${_gbs_want:-none}); it is not removed, handle it first"
+            _gi_br_fail=$((_gi_br_fail + 1))
+            continue
+        fi
+        # References anywhere else: a leaf naming the role, the role's network (<role>ip) or the
+        # device as a word (also in comma lists), or an element named after the role.
+        _gbs_ex="not(ancestor-or-self::bridged[normalize-space(descr)='${_gbs_descr}']) and not(ancestor-or-self::descr) and not(ancestor::revision)"
+        _gbs_w="concat(' ', normalize-space(translate(., ',', ' ')), ' ')"
+        _gbs_xp="//*[not(*) and ${_gbs_ex} and contains(${_gbs_w}, ' ${_gbs_if} ')]"
+        if [ -n "$_gbs_role" ]; then
+            _gbs_ex="${_gbs_ex} and not(ancestor-or-self::*[local-name()='${_gbs_role}' and parent::interfaces[parent::pfsense]])"
+            _gbs_xp="//*[not(*) and ${_gbs_ex} and (contains(${_gbs_w}, ' ${_gbs_role} ') or contains(${_gbs_w}, ' ${_gbs_role}ip ') or contains(${_gbs_w}, ' ${_gbs_if} '))] | //*[local-name()='${_gbs_role}' and not(parent::interfaces[parent::pfsense])]"
+        fi
+        _gbs_refs=""
+        if ! _gbs_rn=$(pfctx_xml_count "$_gbs_xp" "$_gbs_x") \
+            || { [ "$_gbs_rn" -gt 0 ] && ! _gbs_refs=$(xml sel -t -m "$_gbs_xp" -m 'ancestor-or-self::*[not(self::pfsense)]' -v 'local-name()' -o '/' -b -n "$_gbs_x" 2>/dev/null); }; then
+            gi_res FAIL "bridge BRIDGE${_gbs_n}: cannot check references to ${_gbs_if}"
+            _gi_br_fail=$((_gi_br_fail + 1))
+            continue
+        fi
+        _gbs_refs=$(printf '%s\n' "$_gbs_refs" | sed 's|/$||' | awk 'NF && !seen[$0]++' | paste -sd ',' - | sed 's/,/, /g')
+        if [ -n "$_gbs_refs" ]; then
+            gi_res FAIL "own bridge BRIDGE${_gbs_n}: ${_gbs_role:-its role}/${_gbs_if} is still referenced in config.xml: ${_gbs_refs}; remove the references first"
+            _gi_br_fail=$((_gi_br_fail + 1))
+            continue
+        fi
+        _gi_br_own="${_gi_br_own}${_gbs_n}|${_gbs_id}|${_gbs_if}|${_gbs_role}
+"
+        _gi_br_names="${_gi_br_names} BRIDGE${_gbs_n}"
+        gi_res INFO "own bridge BRIDGE${_gbs_n} (${_gbs_if}, role ${_gbs_role:-none}) will be removed by --all as its first change; the member roles stay"
+    done <<EOF_GBS
+$_gbs_list
+EOF_GBS
+    return 0
+}
+
+# MAC pair of the members of a bridge: exactly two different roles, each with a MAC (spoofmac,
+# else the hardware MAC of its device). Args: $1 - XML file, $2 - XPath of members.
+# Output: "mac1|mac2" lowercase, sorted; empty when it cannot be proven. Returns: 0.
+gi_bridge_member_macs() {
+    _gbm_list=$(xml sel -t -v "$2" "$1" 2>/dev/null | tr -d ' \t' | tr ',' '\n' | awk 'NF') || return 0
+    [ "$(printf '%s\n' "$_gbm_list" | sort -u | awk 'NF' | wc -l | tr -d ' ')" = 2 ] || return 0
+    _gbm_out=""
+    for _gbm_r in $_gbm_list; do
+        case "$_gbm_r" in
+            *[!a-z0-9]*) return 0 ;;
+        esac
+        [ "$(pfctx_xml_count "/pfsense/interfaces/${_gbm_r}" "$1")" = 1 ] || return 0
+        _gbm_m=$(xml sel -t -v "normalize-space(/pfsense/interfaces/${_gbm_r}/spoofmac)" "$1" 2>/dev/null | tr '[:upper:]' '[:lower:]')
+        if [ -z "$_gbm_m" ]; then
+            _gbm_if=$(xml sel -t -v "normalize-space(/pfsense/interfaces/${_gbm_r}/if)" "$1" 2>/dev/null) || _gbm_if=""
+            [ -n "$_gbm_if" ] || return 0
+            _gbm_m=$(ifconfig "$_gbm_if" 2>/dev/null | awk '$1=="ether"{e=$2} $1=="hwaddr"{h=$2} END{print tolower(h!="" ? h : e)}')
+        fi
+        case "$_gbm_m" in
+            [0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]) ;;
+            *) return 0 ;;
+        esac
+        _gbm_out="${_gbm_out}${_gbm_m}
+"
+    done
+    printf '%s' "$_gbm_out" | sort | awk 'NF' | paste -sd '|' -
+    return 0
+}
+
+# Refuse --all before any change. Args: $1 - message. Never returns (exit 1).
+gi_bridge_refuse() {
+    gi_err "$1; nothing was changed, the admin password is unchanged"
+    gi_log "ERROR" "golden-image" "ERROR" 1 "Own bridges not removed: $1"
+    gi_cleanup
+    exit 1
+}
+
+# --all, first changing step: remove the own bridges (bridges/bridged and the bridge role) from
+# a copy of config.xml checked on the same generation that is committed, then their record lines.
+# Args: none. Returns: 0 (removed or nothing to do); refuses or dies otherwise.
+gi_remove_bridges() {
+    # No bridges in the check taken under the locks (the run lock keeps pfcontext from adding
+    # one): nothing to read, copy or hash.
+    [ "${_gi_br_cnt:-1}" != "0" ] || return 0
+    _grb_work="${_gi_tmp_dir}/bridges.xml"
+    _grb_base=$(pfctx_file_hash "$xml_file") || gi_bridge_refuse "cannot checksum $xml_file"
+    cp "$xml_file" "$_grb_work" 2>/dev/null || gi_bridge_refuse "cannot copy $xml_file"
+    [ "$(pfctx_file_hash "$_grb_work")" = "$_grb_base" ] || gi_bridge_refuse "config.xml changed while it was read"
+    _grb_scan="${_gi_tmp_dir}/bridges.scan"
+    gi_bridge_scan "$_grb_work" > "$_grb_scan"
+    if [ "$_gi_br_fail" -ne 0 ]; then
+        grep '^\[FAIL\]' "$_grb_scan"
+        gi_bridge_refuse "the own bridges cannot be removed (see above)"
+    fi
+    if [ -z "$_gi_br_own" ]; then
+        rm -f "$_grb_work" "$_grb_scan"
+        return 0
+    fi
+    set --
+    while IFS='|' read -r _grb_n _grb_id _grb_if _grb_role; do
+        [ -n "$_grb_n" ] || continue
+        set -- "$@" -d "/pfsense/bridges/bridged[normalize-space(descr)='pfcontext BRIDGE${_grb_n} #${_grb_id}']"
+        [ -z "$_grb_role" ] || set -- "$@" -d "/pfsense/interfaces/${_grb_role}"
+    done <<EOF_GRB
+$_gi_br_own
+EOF_GRB
+    xml ed -L "$@" "$_grb_work" 2>/dev/null || gi_bridge_refuse "xml ed failed while removing the own bridges"
+    pfctx_validate_xml "$_grb_work" || gi_bridge_refuse "the edited configuration is not valid"
+    gi_hash_valid "$(gi_admin_hash "$_grb_work")" || gi_bridge_refuse "the admin bcrypt-hash is missing or invalid"
+    _grb_rc=0
+    _cfg_commit_file "$_grb_work" "$_grb_base" || _grb_rc=$?
+    rm -f "$_grb_work" "$_grb_scan"
+    case "$_grb_rc" in
+        0) ;;
+        1) gi_bridge_refuse "config.xml changed or could not be saved before the own bridges were removed (commit state: ${XML_COMMIT_STATE:-unknown})" ;;
+        *) gi_die "the own bridges were written but config.xml could not be verified (commit state: ${XML_COMMIT_STATE:-unknown}); the admin password is unchanged; run --check" ;;
+    esac
+    # Then the records: drop the lines of the removed bridges, keep the others (0644, atomic).
+    _grb_tmp=$(mktemp "$(dirname -- "$_gi_bridge_state")/.bridges.XXXXXX" 2>/dev/null) || _grb_tmp=""
+    _grb_ok=0
+    if [ -n "$_grb_tmp" ] && awk -F'|' -v own="$_gi_br_own" '
+            BEGIN { k = split(own, l, "\n"); for (j = 1; j <= k; j++) { split(l[j], f, "|"); if (f[2] != "") drop[f[2] "|" f[3]] = 1 } }
+            !(($3 "|" $4) in drop)' "$_gi_bridge_state" > "$_grb_tmp" 2>/dev/null \
+        && chmod 0644 "$_grb_tmp" 2>/dev/null && mv -f "$_grb_tmp" "$_gi_bridge_state" 2>/dev/null; then
+        _grb_ok=1
+    fi
+    [ -z "$_grb_tmp" ] || rm -f "$_grb_tmp" 2>/dev/null
+    [ "$_grb_ok" -eq 1 ] || gi_die "config.xml no longer has the own bridges${_gi_br_names}, but their lines in $_gi_bridge_state could not be removed (pfcontext drops such lines at its next run); the admin password is unchanged"
+    gi_res OK "removed own bridge${_gi_br_names} from config.xml and $_gi_bridge_state; the member roles stay"
+    gi_log "INFO" "golden-image" "CHANGED" 0 "Own bridges removed:${_gi_br_names}"
+    return 0
+}
+
 # Decide which config.xml edits are pending. Sets _gi_do_ak, _gi_do_rev, _gi_do_snmp, _gi_do_net (0/1).
 gi_plan_xml() {
     _gi_do_ak=0
@@ -368,6 +613,7 @@ gi_checks() {
     gi_check_install_state
     gi_check_secrets
     gi_check_network
+    gi_bridge_scan "$xml_file"
     gi_check_clean_paths
     if [ "$K_PASS" -eq 1 ]; then
         gi_res INFO "admin password is kept (--keep-admin-password): clones without PASSWORD in the context keep the template password"
@@ -718,6 +964,7 @@ gi_run_all() {
         gi_err "the template is not ready; nothing was changed"
         exit 1
     fi
+    [ -z "$_gi_br_names" ] || echo "Plan: first remove the own bridges${_gi_br_names} (bridge, bridge role and record line; the member roles stay), before the admin password"
     echo "Plan: remove addresses, spoofmac, gateways, static routes and DNS servers of physical roles; clear pfcontext one-time state, root history, pkg cache and admin SSH keys; anonymize the config revision; write the manifest; empty the logs of ${_gi_log_dir} and the context log"
     if [ "$K_BK" -eq 1 ]; then
         echo "Plan: delete the configuration backups next to config.xml (--clean-backups)"
@@ -769,6 +1016,8 @@ gi_run_all() {
     fi
     gi_log "INFO" "golden-image" "OK" 0 "Preparation started (keep_admin_password=${K_PASS})"
 
+    # The first changing step: the own bridges, checked again on the generation that is written.
+    gi_remove_bridges
     if [ "$K_PASS" -eq 0 ]; then
         gi_reset_admin_password || gi_die "admin password replacement failed; config.xml was not changed"
     fi

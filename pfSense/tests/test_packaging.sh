@@ -277,7 +277,7 @@ t03() {
 }
 
 # ---------------------------------------------------------------- 4
-# Real pkg create output + --no-repo option: manifest, ABI, xmlstarlet, 22 files, valid SHA256SUMS
+# Real pkg create output + --no-repo option: manifest, ABI, xmlstarlet, 23 files, valid SHA256SUMS
 t04() {
     [ -s "$SHARED_PKG" ] && [ -s "${SHARED_PKG}.sha256" ] \
         && [ -s "$SHARED_DIST/SHA256SUMS" ] || return 1
@@ -291,7 +291,7 @@ t04() {
     printf '%s\n' "$_info" | grep -qE "^Architecture[[:space:]]*:[[:space:]]*${PKG_ABI}$" || return 1
     "$PKG_REAL" info -d -F "$SHARED_PKG" | grep -q 'xmlstarlet' || return 1
     _cnt=$("$PKG_REAL" info -l -F "$SHARED_PKG" | grep -cE '^[[:space:]]*/' || true)
-    [ "$_cnt" -eq 22 ] || return 1
+    [ "$_cnt" -eq 23 ] || return 1
 
     # Also verify --target custom --no-repo builds flat .pkg + .sha256 without creating repo/
     _nr="$TMPDIR_ROOT/t04_norepo"
@@ -302,7 +302,7 @@ t04() {
 }
 
 # ---------------------------------------------------------------- 5
-# Archive & manifest inspection: root:wheel ownership, all 22 file modes, only 2 owned dirs
+# Archive & manifest inspection: root:wheel ownership, all 23 file modes, only 2 owned dirs
 t05() {
     [ -s "$SHARED_PKG" ] || return 1
     _tv=$("$BSDTAR_BIN" -tvf "$SHARED_PKG") || return 1
@@ -317,6 +317,7 @@ t05() {
         /etc/phpshellsessions/pfctxDhcpCleanup \
         /etc/phpshellsessions/pfctxGuiCert \
         /etc/phpshellsessions/pfctxSshd \
+        /etc/phpshellsessions/pfctxBridgeCreate \
         /usr/local/sbin/pfcontext-golden-image; do
         printf '%s\n' "$_tv" | grep -qE "^-rwxr-xr-x .* root[[:space:]]+wheel .*${_f755}\$" || return 1
     done
@@ -375,7 +376,7 @@ t07() {
 }
 
 # ---------------------------------------------------------------- 8
-# GREEN install from local pkg repo (with xmlstarlet 1.6.1_1): all 22 files installed, config/SSH/rc.initial untouched
+# GREEN install from local pkg repo (with xmlstarlet 1.6.1_1): all 23 files installed, config/SSH/rc.initial untouched
 t08() {
     _d="$TMPDIR_ROOT/t08"
     mkdir -p "$_d/repo"
@@ -2062,7 +2063,7 @@ t37() {
 # right for any package version; the text explains why newer packages are safe without it.
 t38() {
     # shellcheck disable=SC2016 # the literal ${VERSION} and $OLD_PKG of the document are matched.
-    grep -qF '| Upgrade, reinstall (restores the 22 files) | `env PKG_UPGRADE=true pkg add -f "https://github.com/gohostkz/pfcontext/releases/download/v${VERSION}/pfcontext-${VERSION}-freebsd16.pkg"` |' "$INSTALL_DOC" \
+    grep -qF '| Upgrade, reinstall (restores the 23 files) | `env PKG_UPGRADE=true pkg add -f "https://github.com/gohostkz/pfcontext/releases/download/v${VERSION}/pfcontext-${VERSION}-freebsd16.pkg"` |' "$INSTALL_DOC" \
         && grep -qF '| Rollback (same ABI) | `env PKG_UPGRADE=true pkg add -f "$OLD_PKG"` |' "$INSTALL_DOC" \
         && ! grep -q 'Rollback (same ABI) to' "$INSTALL_DOC" \
         && grep -q 'newer than 0.5.09' "$INSTALL_DOC" \
@@ -2114,8 +2115,8 @@ t39() {
 run_case 1  "Контракт сборки: build-package.sh, pkg/*, отсутствие rc.initial, актуальный INSTALL" t01
 run_case 2  "Отказ сборки при отсутствии совместимого pkg (без имитации)" t02
 run_case 3  "Отказ сборки при невалидной VERSION, наличии etc/rc.initial и инъекции ABI" t03
-run_case 4  "Реальная сборка pkg create (--target all и custom --no-repo): ABI, xmlstarlet, 22 файла, SHA256SUMS" t04
-run_case 5  "Проверка архива и +MANIFEST: root:wheel, права 0755/0644 на все 22 файла, без захвата системных каталогов" t05
+run_case 4  "Реальная сборка pkg create (--target all и custom --no-repo): ABI, xmlstarlet, 23 файла, SHA256SUMS" t04
+run_case 5  "Проверка архива и +MANIFEST: root:wheel, права 0755/0644 на все 23 файла, без захвата системных каталогов" t05
 run_case 6  "Создание локального репозитория pkg repo для CE 2.9 (FreeBSD 16)" t06
 run_case 7  "RED: pkg install без зависимости xmlstarlet в репозитории завершается отказом" t07
 run_case 8  "GREEN: установка из локального репозитория (xmlstarlet 1.6.1_1) сохраняет config.xml, SSH и rc.initial" t08

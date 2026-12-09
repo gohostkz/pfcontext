@@ -1,0 +1,135 @@
+/*
+ * pfctxBridgeCreate
+ *
+ * pfcontext: create an absent pfcontext-owned bridge on a running pfSense VM using
+ * pfSense's native interface_bridge_configure() and reload firewall rules via
+ * filter_configure(). Never recreates an already-existing bridge device, never
+ * modifies sysctl or firewall rules, and never triggers rc.reload_all/restartallwan.
+ *
+ * Inputs (environment):
+ *   PFCTX_BRIDGE_IF    - bridge device name (bridge<N>)
+ *   PFCTX_BRIDGE_N     - bridge index (0..10)
+ *   PFCTX_BRIDGE_ID    - 8-char lowercase hex ownership id
+ *   PFCTX_IFCONFIG_BIN - optional path to ifconfig (default /sbin/ifconfig)
+ *
+ * Output sentinel:
+ *   "PFCTX_BRIDGE:ok" only after interface_bridge_configure(), live state check
+ *   (bridge exists with both expected members), ifconfig up, and filter_configure().
+ */
+
+$bridgeif = getenv('PFCTX_BRIDGE_IF');
+$expect_n = getenv('PFCTX_BRIDGE_N');
+$expect_id = getenv('PFCTX_BRIDGE_ID');
+if (!is_string($bridgeif) || !preg_match('/^bridge[0-9]+$/', $bridgeif)
+    || !is_string($expect_n) || !preg_match('/^(?:[0-9]|10)$/', $expect_n)
+    || !is_string($expect_id) || !preg_match('/^[0-9a-f]{8}$/', $expect_id)) {
+	echo "PFCTX_BRIDGE:bad_request\n";
+	return;
+}
+
+$ifconfig_bin = getenv('PFCTX_IFCONFIG_BIN');
+if (!is_string($ifconfig_bin) || $ifconfig_bin === '') {
+	$ifconfig_bin = '/sbin/ifconfig';
+}
+
+require_once("config.inc");
+require_once("functions.inc");
+require_once("interfaces.inc");
+require_once("filter.inc");
+
+if (!function_exists('interface_bridge_configure') || !function_exists('filter_configure')) {
+	echo "PFCTX_BRIDGE:missing_api\n";
+	return;
+}
+
+config_read_file(true);
+$bridges = config_get_path('bridges/bridged', []);
+if (!is_array($bridges)) {
+	echo "PFCTX_BRIDGE:not_found\n";
+	return;
+}
+
+$want_descr = "pfcontext BRIDGE{$expect_n} #{$expect_id}";
+$bif_count = 0;
+$target = null;
+foreach ($bridges as $b) {
+	if (!is_array($b)) {
+		continue;
+	}
+	if (isset($b['bridgeif']) && trim((string)$b['bridgeif']) === $bridgeif) {
+		$bif_count++;
+		if (isset($b['descr']) && trim((string)$b['descr']) === $want_descr) {
+			$target = $b;
+		}
+	}
+}
+if ($bif_count !== 1 || $target === null) {
+	echo "PFCTX_BRIDGE:not_found\n";
+	return;
+}
+
+if (function_exists('does_interface_exist') && does_interface_exist($bridgeif)) {
+	echo "PFCTX_BRIDGE:already_exists\n";
+	return;
+}
+
+/* Resolve the two expected member physical device names from config.xml. */
+$want_devs = [];
+$raw_members = isset($target['members']) ? (string)$target['members'] : '';
+foreach (explode(',', $raw_members) as $role) {
+	$role = trim($role);
+	if ($role === '') {
+		continue;
+	}
+	$dev = trim((string)config_get_path("interfaces/{$role}/if", ''));
+	if ($dev !== '' && !in_array($dev, $want_devs, true)) {
+		$want_devs[] = $dev;
+	}
+}
+if (count($want_devs) !== 2) {
+	echo "PFCTX_BRIDGE:configure_failed\n";
+	return;
+}
+
+/* interface_bridge_configure() is void in pfSense; verify actual live state afterwards. */
+interface_bridge_configure($target);
+if (function_exists('does_interface_exist') && !does_interface_exist($bridgeif)) {
+	echo "PFCTX_BRIDGE:configure_failed\n";
+	return;
+}
+
+$chk_out = [];
+$chk_rc = 1;
+exec(escapeshellarg($ifconfig_bin) . " " . escapeshellarg($bridgeif) . " 2>&1", $chk_out, $chk_rc);
+if ($chk_rc !== 0) {
+	echo "PFCTX_BRIDGE:configure_failed\n";
+	return;
+}
+$live_members = [];
+foreach ($chk_out as $line) {
+	if (preg_match('/^\s*member:\s+(\S+)/', $line, $m)) {
+		$live_members[] = $m[1];
+	}
+}
+if (count($live_members) !== 2
+    || !in_array($want_devs[0], $live_members, true)
+    || !in_array($want_devs[1], $live_members, true)) {
+	echo "PFCTX_BRIDGE:configure_failed\n";
+	return;
+}
+
+$up_cmd = escapeshellarg($ifconfig_bin) . " " . escapeshellarg($bridgeif) . " up";
+if (function_exists('mwexec')) {
+	$up_rc = mwexec($up_cmd);
+} else {
+	$up_out = [];
+	$up_rc = 1;
+	exec($up_cmd . " 2>&1", $up_out, $up_rc);
+}
+if ($up_rc !== 0) {
+	echo "PFCTX_BRIDGE:up_failed\n";
+	return;
+}
+
+filter_configure();
+echo "PFCTX_BRIDGE:ok\n";
