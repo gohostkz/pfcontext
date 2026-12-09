@@ -75,3 +75,30 @@ Goal: fewer processes, reads and `xml` calls with equivalent behaviour. Acceptan
 | 9 | Alignment of the documentation with the code; check of install, upgrade, rollback and removal | 1–8 |
 
 None of stages 3–9 is implemented; their designs are in the git history of this file.
+
+## 5. Verification by version
+
+Newest first. What a release changed is in [CHANGELOG.md](CHANGELOG.md); this section says what was run and where.
+
+- Automated tests on 0.5.06: 534 passed, 0 failed, 0 skipped. 0.5.06 is not checked on pfSense; it differs from 0.5.05 by the bridge-member guard of the early script, the list of virtual interfaces, a digit check of interface indices, the removal of the `ce28` build target and ShellCheck fixes.
+- Automated tests on 0.5.05: 533 passed, 0 failed, 0 skipped.
+- Automated tests on 0.5.04: 533 passed, 0 failed, 0 skipped. The role conflicts (0.5.03) are verified only by automated tests.
+- On pfSense CE 2.9.2 with 0.5.04 (one template prepared with `--all`, one clone, snapshot and console; the flags of the preparation run were not recorded, the backups are removed only by `--clean-backups`): the clone took WAN/LAN addresses, gateway and DNS from the context, replaced the web GUI certificate and created its own SSH host keys; `--verify-clone` passed. The clone held no template revisions in `/cf/conf/backup/` and no log lines from before its start. What stays: the shutdown lines in `system.log`/`auth.log`, the shutdown record of `utx.log`, the manifest, `dhcp.cleanup.done`, the package install date and the pool history.
+- On pfSense CE 2.9.2 with 0.5.03 (one clone, snapshot and console): with valid `WAN_IF`/`LAN_IF` nothing changed; a swap of the roles by `ETHx_MAC` after the NIC order changed worked (early step `xml=SAVED`, boot run exit 0, default route through the new WAN NIC, `iface-remap.sh` left `config.xml` unchanged with a warning); `WAN_IF='eth2'` with a valid `LAN_IF` was ignored (`ignored (invalid_wan_if)` in the early step and in the boot run), the roles and addresses stayed, exit 0. Not checked on pfSense: the role conflicts (`ignored_<role>_if_conflict`, `role_nic_conflict`) need a third NIC, a missing `ETHx_MAC`, a wrong `LAN_IF`.
+- pfSense CE 2.9.2 with 0.5.02 (one template, two clones, snapshot and console): the template was prepared with `pfcontext-golden-image --all`; a clone with `WAN_IF=ETH2`/`LAN_IF=ETH1` got its roles by `ETHx_MAC` although the image had them swapped, the early step wrote `config.xml`, the boot run found the network unchanged, the console showed the context addresses without Enter, the default route went through the WAN NIC and no `dhclient` ran. `WAN_IF=ETH0` without `ETH0_MAC` was refused safely. Not checked: a clone without the CD-ROM, a second reboot, a DHCP segment, a legacy image with addresses.
+- pfSense CE 2.9.2 with 0.4.45 (one VM, snapshot taken): `WAN_IF`/`LAN_IF` equal to the existing roles caused no change and no errors; `WAN_IF='ETH51'` and `LAN_IF='ETH4'` without `ETH4_MAC` were rejected before any change (permanent error), the WAN, LAN, route and `pf` stayed as they were, and the next run after the corrected context was clean. Not verified on pfSense: moving or swapping a role, Realtek ↔ VirtIO, a changed NIC order, `ETH0`/`ETH50` as values, a clone of an image.
+- Earlier checks on CE 2.9.2 (0.4.33–0.4.41: upgrades, NIC changes and reboots, DHCP cleanup, `SSH_ENABLE`, certificate replacement, a fresh VM with disk expansion) are listed per version in `pfSense/CHANGELOG.md`.
+- Not verified: changing DNS on a configured VM, recovery after interrupting a running operation.
+- Covered by automated tests only: `TYPE` validation, shared-MAC virtual interfaces, duplicated roles.
+
+## 6. Known limitations
+
+- A different `PASSWORD` from the context can be written by the boot service even when a network step was refused (for example by `ignored_<role>_if_conflict` or `role_nic_conflict`); the password is never rolled back.
+- A wrong `WAN_IF`/`LAN_IF` is ignored and the role follows `TYPE` or `config.xml`; on an image the roles keep their `<if>`, so a NIC still gets its address from `ETHx_IP`.
+- Not covered in the early step: several inherited gateways with an automatic default gateway; the delivery of a signal during the mount has no test.
+- **A live change of the WAN subnet can fail the first run (since 0.4.29; reproduced on pfSense CE 2.9.2 with 0.5.01).** If a running VM gets a context with an address in another subnet than its static WAN (or a context arrives after the early boot step), the old default route disappears while the address is replaced; the run treats this as an error, refuses the network change (it undoes its own live steps) and the queue repeats it after about two minutes, with no LAN address and no default route meanwhile. The early boot step and an image without addresses avoid this on a cold boot; the live path still has the defect (ROADMAP).
+- A NIC added while the VM was off is configured by the early step if the context is valid and readable at that point; otherwise by the normal run later in the boot.
+- A LAN or OPT NIC added to a running VM may stay unreachable until a reboot (reported once, not reproduced). A new OPT interface has no firewall rules, as usual in pfSense.
+- Before taking a VM image: install the package, run `pfcontext-golden-image --all` (or power off without a reboot), otherwise clones share the renewed certificate and SSH host keys. An upgrade records neither.
+- The console assignment prompt can still appear if WAN or LAN lost its NIC, the context cannot be read, a removed NIC's assignment has a custom description, or a VLAN, QinQ, LAGG or PPP entry uses an affected device.
+- It is not tested whether `/etc/rc.custom_boot_early` survives a pfSense upgrade.

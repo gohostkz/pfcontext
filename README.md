@@ -37,7 +37,7 @@ All variables and their values: [pfSense/CONTEXT.md](pfSense/CONTEXT.md).
 | --- | --- |
 | [pfSense/CONTEXT.md](pfSense/CONTEXT.md) | Context variables: network, system, firewall, behaviour without variables, trust |
 | [pfSense/INSTALL.md](pfSense/INSTALL.md) | Install, upgrade, rollback, golden image (VM template) |
-| [RELEASE_NOTES.md](RELEASE_NOTES.md) | Current release: changes, what is verified, known limitations |
+| [RELEASE_NOTES.md](RELEASE_NOTES.md) | Changes of the current release |
 | [pfSense/CHANGELOG.md](pfSense/CHANGELOG.md) | History of releases |
 | [pfSense/ROADMAP.md](pfSense/ROADMAP.md) | Open tasks and verification plan |
 | [pfSense/tests/README.md](pfSense/tests/README.md) | Test suites |
@@ -45,7 +45,7 @@ All variables and their values: [pfSense/CONTEXT.md](pfSense/CONTEXT.md).
 
 ## Status
 
-0.5.06 is checked by automated tests only (534 passed); it has not been run on pfSense. What was checked on pfSense CE 2.9.2, and what was not, is in [RELEASE_NOTES.md](RELEASE_NOTES.md#verification) and [pfSense/ROADMAP.md](pfSense/ROADMAP.md).
+0.5.06 is checked by automated tests only (534 passed); it has not been run on pfSense. What was checked on pfSense CE 2.9.2, and what was not, is in [pfSense/ROADMAP.md](pfSense/ROADMAP.md#5-verification-by-version); the known limitations are in [pfSense/ROADMAP.md](pfSense/ROADMAP.md#6-known-limitations).
 
 ## Build and test
 
