@@ -45,7 +45,7 @@ All variables and their values: [pfSense/CONTEXT.md](pfSense/CONTEXT.md).
 
 ## Status
 
-0.5.06 is checked by automated tests only (534 passed); it has not been run on pfSense. What was checked on pfSense CE 2.9.2, and what was not, is in [pfSense/ROADMAP.md](pfSense/ROADMAP.md#5-verification-by-version); the known limitations are in [pfSense/ROADMAP.md](pfSense/ROADMAP.md#6-known-limitations).
+Current version: 0.5.06. What was checked on pfSense CE 2.9.2 by version is in [pfSense/ROADMAP.md](pfSense/ROADMAP.md#5-verification-by-version); the known limitations are in [pfSense/ROADMAP.md](pfSense/ROADMAP.md#6-known-limitations).
 
 ## Build and test
 

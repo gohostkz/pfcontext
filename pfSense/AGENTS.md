@@ -259,7 +259,7 @@ After every successfully completed stabilization run, increase the version by `0
 
 The version source is `etc/context.d/VERSION`.
 
-Always update `CHANGELOG.md`.
+Always update `CHANGELOG.md`. An entry lists only the changes of that version: no test counts, no verification results, no measurements and no repeated release title; those go to `ROADMAP.md` (sections 5 and 6).
 
 After every successful version increase, build and verify the installation packages and local repositories (`./build-package.sh` for all supported target pfSense/FreeBSD ABIs with `SHA256` checksums). If no compatible `pkg` is available, do not simulate the build.
 
