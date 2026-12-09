@@ -98,4 +98,4 @@ Take the image after the power-off.
 
 On a deployed VM, `pfcontext-golden-image --verify-clone` (read-only) compares the certificate of `config.xml` and the SSH host key files that are present with the manifest (a missing key file is skipped), and checks the installation records, failed, retry and in-flight events in the queue, duplicated interface roles, whether `/var/run/pfcontext.cert.hold` is absent, and whether `firstboot` exists (a warning if not); a key absent from the manifest or from disk is skipped. It does not check the key the running `sshd` serves, addresses, routes or a clean application of the context. Compare `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` between clones.
 
-What was checked on pfSense: [RELEASE_NOTES.md](../RELEASE_NOTES.md#verification).
+What was checked on pfSense, by version: [ROADMAP.md](ROADMAP.md#5-verification-by-version); known limitations: [ROADMAP.md](ROADMAP.md#6-known-limitations).
