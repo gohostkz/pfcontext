@@ -1450,6 +1450,12 @@ _ctx_xml_update_iface() {
 _ctx_if_fp_start=$(pfctx_ifaces_fingerprint)
 added_if_count=0
 _ctx_iface_runtime_changed=0
+_ctx_no_wan=0
+_ctx_lan_gw_cand=""
+_ctx_lan_gw_if=""
+_ctx_lan_plan_ip=""
+_ctx_lan_plan_prefix=""
+_lg_live_target=""
 
 if [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ]; then
     if ! pfctx_net_snapshot_init "${XML_BASELINE_FILE:-$xml_file}" "$PFCTX_RESOLV_CONF"; then
@@ -1855,6 +1861,11 @@ EOF
                 _plan_roles="${_plan_roles}${_plan_roles:+ }${network}"
                 if [ "$network" = "wan" ] && [ -n "$gw" ]; then
                     WAN_GATEWAY="$gw"
+                elif [ "$network" = "lan" ]; then
+                    _ctx_lan_gw_cand="$gw"
+                    _ctx_lan_gw_if="$iface"
+                    _ctx_lan_plan_ip="$ip_addr"
+                    _ctx_lan_plan_prefix="$prefix"
                 fi
             else
                 # Without IP/MASK a role cannot be moved: an explicit WAN_IF / LAN_IF is only accepted
@@ -1870,6 +1881,9 @@ EOF
                 _preserve_managed_roles="${_preserve_managed_roles}${_preserve_managed_roles:+ }${network}"
                 if [ "$network" = "wan" ] && [ -n "$gw" ]; then
                     WAN_GATEWAY="$gw"
+                elif [ "$network" = "lan" ]; then
+                    _ctx_lan_gw_cand="$gw"
+                    _ctx_lan_gw_if="$iface"
                 fi
             fi
         done <<EOF
@@ -1920,6 +1934,15 @@ ${_fb_role}|${_fb_xif}"
             done <<EOF
 $_ctx_overlaps
 EOF
+        fi
+
+        # No-WAN mode is decided before the first live ifconfig mutation: active only when
+        # config.xml roles were read cleanly and neither original config.xml nor the plan has wan.
+        if [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ] && [ "${_ctx_xr_rc:-1}" -eq 0 ]; then
+            case " $_managed_xml_roles $_unmanaged_roles $_plan_roles $_preserve_managed_roles " in
+                *" wan "*) _ctx_no_wan=0 ;;
+                *) _ctx_no_wan=1 ;;
+            esac
         fi
 
         _detached_midrun_roles=""
@@ -2628,7 +2651,7 @@ for ifeth in $(ifconfig -l 2>/dev/null); do
     _gw_is_wan=0
     if [ -n "${_gw_xml_wan_if:-}" ]; then
         [ "$ifeth" = "$_gw_xml_wan_if" ] && _gw_is_wan=1
-    elif printf '%s\n' "$_gw_ifout" | grep -q 'description: WAN'; then
+    elif [ "${_ctx_no_wan:-0}" -ne 1 ] && printf '%s\n' "$_gw_ifout" | grep -q 'description: WAN'; then
         _gw_is_wan=1
     fi
     if [ "$_gw_is_wan" -eq 1 ]; then
@@ -3021,6 +3044,481 @@ if [ "${_ctx_early:-0}" -eq 0 ] && [ "${PASSWORD_SYNC_FAILED:-NO}" != "YES" ] &&
         fi
     fi
 fi
+# Check whether IPv4 gateway $3 is a usable host in the subnet of IPv4 $1/prefix $2
+# (prefix 1..30; not the interface IP itself, not network address, not broadcast).
+# Args: $1 - interface IPv4, $2 - prefix length, $3 - candidate gateway IPv4. Returns: 0/1.
+_ctx_ipv4_host_in_subnet() {
+    _cih_ip="${1:-}"; _cih_pf="${2:-}"; _cih_gw="${3:-}"
+    pfctx_net_valid_ipv4 "$_cih_ip" || return 1
+    pfctx_net_valid_ipv4 "$_cih_gw" || return 1
+    case "$_cih_pf" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "$_cih_pf" -ge 1 ] && [ "$_cih_pf" -le 30 ] || return 1
+    _cih_res=$(awk -v a="$_cih_ip" -v g="$_cih_gw" -v p="$_cih_pf" 'BEGIN {
+        split(a, x, "."); split(g, y, ".")
+        sz = 2 ^ (32 - p)
+        ai = ((x[1] * 256 + x[2]) * 256 + x[3]) * 256 + x[4]
+        gi = ((y[1] * 256 + y[2]) * 256 + y[3]) * 256 + y[4]
+        net = int(ai / sz) * sz
+        bcast = net + sz - 1
+        print (int(gi / sz) == int(ai / sz) && gi != ai && gi > net && gi < bcast) ? 1 : 0
+    }')
+    [ "$_cih_res" = "1" ]
+}
+
+# Check whether two IPv4/prefix pairs identify the exact same subnet.
+# Args: $1 - ip1, $2 - prefix1, $3 - ip2, $4 - prefix2. Returns: 0 if equal, 1 otherwise.
+_ctx_ipv4_same_subnet() {
+    [ "${2:-}" = "${4:-}" ] || return 1
+    case "${2:-}" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "$2" -ge 1 ] && [ "$2" -le 32 ] || return 1
+    pfctx_net_valid_ipv4 "${1:-}" || return 1
+    pfctx_net_valid_ipv4 "${3:-}" || return 1
+    _cis_res=$(awk -v a="$1" -v b="$3" -v p="$2" 'BEGIN {
+        split(a, x, "."); split(b, y, ".")
+        sz = 2 ^ (32 - p)
+        ai = ((x[1] * 256 + x[2]) * 256 + x[3]) * 256 + x[4]
+        bi = ((y[1] * 256 + y[2]) * 256 + y[3]) * 256 + y[4]
+        print (int(ai / sz) == int(bi / sz)) ? 1 : 0
+    }')
+    [ "$_cis_res" = "1" ]
+}
+
+# Strictly read the IPv4 routing table (netstat -rnW, fallback netstat -rn).
+# Requires exit code 0 and a Destination header in the IPv4 section before Internet6:.
+# Sets: _lg_rt_raw ("dst|gw|netif" rows), _lg_rt_def_gw, _lg_rt_def_if. Returns: 0/1.
+_ctx_lan_read_routes() {
+    _lg_rt_raw=""
+    _lg_rt_def_gw=""
+    _lg_rt_def_if=""
+    _lrr_out=""
+    if ! _lrr_out=$(netstat -rnW 2>/dev/null); then
+        if ! _lrr_out=$(netstat -rn 2>/dev/null); then
+            return 1
+        fi
+    fi
+    _lrr_parsed=$(printf '%s\n' "$_lrr_out" | awk '
+        BEGIN { in6 = 0; hdr = 0; ifcol = 0 }
+        /^Internet6:/ { in6 = 1; next }
+        in6 { next }
+        /^Destination[[:space:]]/ {
+            hdr = 1
+            for (i = 1; i <= NF; i++) {
+                if ($i == "Netif" || $i == "Iface") { ifcol = i; break }
+            }
+            next
+        }
+        hdr && NF >= 3 {
+            nif = (ifcol > 0 && ifcol <= NF) ? $ifcol : $NF
+            print $1 "|" $2 "|" nif
+        }
+        END {
+            if (!hdr) print "__NO_HDR__"
+        }
+    ') || return 1
+    case "$_lrr_parsed" in
+        *__NO_HDR__*) return 1 ;;
+    esac
+    _lg_rt_raw="$_lrr_parsed"
+    _lrr_def=$(printf '%s\n' "$_lg_rt_raw" | awk -F'|' '$1 == "default" { print $2 "|" $3; exit }')
+    if [ -n "$_lrr_def" ]; then
+        _lg_rt_def_gw="${_lrr_def%%|*}"
+        _lg_rt_def_if="${_lrr_def#*|}"
+    fi
+    return 0
+}
+
+# Longest-prefix-match over "dst|gw|netif" IPv4 rows on stdin for next-hop $1 vs interface $2.
+# Supports FreeBSD short CIDR (e.g. 10/8, 192.168.1/24) and host routes (/32).
+# Args: $1 - IPv4 next-hop, $2 - expected interface name. Output: OK, MISMATCH, or NONE.
+_ctx_lan_lpm_match() {
+    awk -F'|' -v gw="$1" -v want_if="$2" '
+        function ip2num(s, o, n, i, v, acc) {
+            n = split(s, o, ".")
+            if (n < 1 || n > 4) return -1
+            acc = 0
+            for (i = 1; i <= 4; i++) {
+                if (i <= n) {
+                    if (o[i] == "" || o[i] !~ /^[0-9]+$/) return -1
+                    v = o[i] + 0
+                    if (v < 0 || v > 255) return -1
+                } else {
+                    v = 0
+                }
+                acc = acc * 256 + v
+            }
+            return acc
+        }
+        BEGIN { gnum = ip2num(gw); best_p = -1; best_if = ""; tie = 0 }
+        gnum < 0 { next }
+        {
+            dst = $1; nif = $3
+            if (dst == "" || dst == "default" || nif == "") next
+            slash = index(dst, "/")
+            if (slash > 0) {
+                base = substr(dst, 1, slash - 1)
+                pstr = substr(dst, slash + 1)
+                if (pstr !~ /^[0-9]+$/) next
+                plen = pstr + 0
+                if (plen < 1 || plen > 32) next
+            } else {
+                base = dst
+                nc = split(base, _t, ".")
+                if (nc < 1 || nc > 4) next
+                plen = (nc == 4) ? 32 : (nc * 8)
+            }
+            dnum = ip2num(base)
+            if (dnum < 0) next
+            sz = 2 ^ (32 - plen)
+            if (int(gnum / sz) == int(dnum / sz)) {
+                if (plen > best_p) {
+                    best_p = plen; best_if = nif; tie = 0
+                } else if (plen == best_p && nif != best_if) {
+                    tie = 1
+                }
+            }
+        }
+        END {
+            if (best_p < 0) print "NONE"
+            else if (tie == 0 && best_if == want_if) print "OK"
+            else print "MISMATCH"
+        }
+    '
+}
+
+# Verify that IPv4 next-hop $1 routes uniquely through interface $2 via routing table LPM
+# (falling back to live UP ifconfig IPv4 subnets only when routing table has no matching entry).
+# Args: $1 - IPv4 next-hop, $2 - expected interface name. Uses: _lg_rt_raw. Returns: 0/1.
+_ctx_lan_nexthop_via_if() {
+    _lnv_gw="${1:-}"; _lnv_if="${2:-}"
+    [ -n "$_lnv_gw" ] && [ -n "$_lnv_if" ] || return 1
+    _lnv_res=$(printf '%s\n' "${_lg_rt_raw:-}" | _ctx_lan_lpm_match "$_lnv_gw" "$_lnv_if")
+    case "$_lnv_res" in
+        OK) return 0 ;;
+        MISMATCH) return 1 ;;
+    esac
+    _lnv_rows=""
+    for _lnv_c in $(ifconfig -l 2>/dev/null); do
+        _lnv_out=$(ifconfig "$_lnv_c" 2>/dev/null || true)
+        [ -n "$_lnv_out" ] || continue
+        _lnv_hdr=$(printf '%s\n' "$_lnv_out" | head -n 1)
+        case "$_lnv_hdr" in
+            *'<UP,'*|*',UP,'*|*',UP>'*|*'<UP>'*) ;;
+            *) continue ;;
+        esac
+        _lnv_pairs=$(printf '%s\n' "$_lnv_out" | awk '$1 == "inet" && $3 == "netmask" && NF >= 4 { print $2 "|" $4 }')
+        while IFS='|' read -r _lnv_ip _lnv_mraw; do
+            [ -n "${_lnv_ip:-}" ] || continue
+            _lnv_mdot=$(pfctx_net_mask_to_dotted "$_lnv_mraw")
+            _lnv_mpf=$(pfctx_net_mask_to_prefix "$_lnv_mdot" 2>/dev/null) || continue
+            _lnv_rows="${_lnv_rows}${_lnv_rows:+
+}${_lnv_ip}/${_lnv_mpf}|link|${_lnv_c}"
+        done <<EOF
+$_lnv_pairs
+EOF
+    done
+    [ -n "$_lnv_rows" ] || return 1
+    [ "$(printf '%s\n' "$_lnv_rows" | _ctx_lan_lpm_match "$_lnv_gw" "$_lnv_if")" = "OK" ]
+}
+
+# Reconcile LAN gateway (LANGW) in $backup_xml_file for no-WAN deployments.
+# Runs after pfctl.sh and apply.pending load (so gateway-only XML edits never trigger
+# interface reload, while real reload obligations are known) and before sync-conf.sh.
+# Uses: _ctx_no_wan, _ctx_early, _ctx_lan_gw_*, _ctx_lan_plan_*, _detached_midrun_roles,
+#   RC_RELOAD_ALL, RC_RELOAD_IFACE, backup_xml_file, XML_BASELINE_FILE, xml_file, PFCTX_FS.
+# Sets: _lg_live_target, _ctx_lan_gw_if. Returns: 0 (non-fatal warnings only).
+_ctx_lan_gw_xml_apply() {
+    [ "${_ctx_no_wan:-0}" -eq 1 ] || return 0
+    [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ] || return 0
+    case " ${_detached_midrun_roles:-} " in
+        *" lan "*) return 0 ;;
+    esac
+    _lg_pack=""
+    if ! _lg_pack=$(xml sel -t \
+        -v "count(//gateways)" -o "$PFCTX_FS" \
+        -v "count(//interfaces/lan)" -o "$PFCTX_FS" \
+        -v "normalize-space(//interfaces/lan/if[1])" -o "$PFCTX_FS" \
+        -v "normalize-space(//interfaces/lan/ipaddr[1])" -o "$PFCTX_FS" \
+        -v "normalize-space(//interfaces/lan/subnet[1])" -o "$PFCTX_FS" \
+        -v "count(//interfaces/lan/gateway)" -o "$PFCTX_FS" \
+        -v "normalize-space(//interfaces/lan/gateway[1])" -o "$PFCTX_FS" \
+        -v "count(//gateways/defaultgw4)" -o "$PFCTX_FS" \
+        -v "normalize-space(//gateways/defaultgw4[1])" -o "$PFCTX_FS" \
+        -v "count(//gateways/gateway_item[name='LANGW'])" -o "$PFCTX_FS" \
+        -v "normalize-space(//gateways/gateway_item[name='LANGW'][1]/interface[1])" -o "$PFCTX_FS" \
+        -v "normalize-space(//gateways/gateway_item[name='LANGW'][1]/ipprotocol[1])" -o "$PFCTX_FS" \
+        -v "count(//gateways/gateway_item[name='LANGW'][1]/disabled)" -o "$PFCTX_FS" \
+        -v "count(//gateways/gateway_item[name='LANGW'][1]/gateway)" -o "$PFCTX_FS" \
+        -v "normalize-space(//gateways/gateway_item[name='LANGW'][1]/gateway[1])" -o "${PFCTX_FS}END" \
+        "$backup_xml_file" 2>/dev/null); then
+        pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "Failed reading LANGW gateway state from $backup_xml_file; leaving gateways untouched"
+        return 0
+    fi
+    case "$_lg_pack" in
+        *"$PFCTX_FS"END) _lg_pack="${_lg_pack%"${PFCTX_FS}END"}" ;;
+        *)
+            pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "Truncated LANGW gateway read from $backup_xml_file; leaving gateways untouched"
+            return 0
+            ;;
+    esac
+    _lg_sec_cnt="${_lg_pack%%"$PFCTX_FS"*}"; _lg_pack="${_lg_pack#*"$PFCTX_FS"}"
+    _lg_lan_cnt="${_lg_pack%%"$PFCTX_FS"*}"; _lg_pack="${_lg_pack#*"$PFCTX_FS"}"
+    _lg_xml_if="${_lg_pack%%"$PFCTX_FS"*}"; _lg_pack="${_lg_pack#*"$PFCTX_FS"}"
+    _lg_xml_ip="${_lg_pack%%"$PFCTX_FS"*}"; _lg_pack="${_lg_pack#*"$PFCTX_FS"}"
+    _lg_xml_pf="${_lg_pack%%"$PFCTX_FS"*}"; _lg_pack="${_lg_pack#*"$PFCTX_FS"}"
+    _lg_lan_gw_cnt="${_lg_pack%%"$PFCTX_FS"*}"; _lg_pack="${_lg_pack#*"$PFCTX_FS"}"
+    _lg_cur_lan_gw="${_lg_pack%%"$PFCTX_FS"*}"; _lg_pack="${_lg_pack#*"$PFCTX_FS"}"
+    _lg_def_cnt="${_lg_pack%%"$PFCTX_FS"*}"; _lg_pack="${_lg_pack#*"$PFCTX_FS"}"
+    _lg_cur_def="${_lg_pack%%"$PFCTX_FS"*}"; _lg_pack="${_lg_pack#*"$PFCTX_FS"}"
+    _lg_item_cnt="${_lg_pack%%"$PFCTX_FS"*}"; _lg_pack="${_lg_pack#*"$PFCTX_FS"}"
+    _lg_cur_if="${_lg_pack%%"$PFCTX_FS"*}"; _lg_pack="${_lg_pack#*"$PFCTX_FS"}"
+    _lg_cur_proto="${_lg_pack%%"$PFCTX_FS"*}"; _lg_pack="${_lg_pack#*"$PFCTX_FS"}"
+    _lg_cur_dis_cnt="${_lg_pack%%"$PFCTX_FS"*}"; _lg_pack="${_lg_pack#*"$PFCTX_FS"}"
+    _lg_c_gw="${_lg_pack%%"$PFCTX_FS"*}"; _lg_cur_gw="${_lg_pack#*"$PFCTX_FS"}"
+    case "${_lg_cur_gw}" in *"$PFCTX_FS"*)
+        pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "Malformed LANGW gateway state from $backup_xml_file; leaving gateways untouched"
+        return 0
+        ;;
+    esac
+    case "${_lg_sec_cnt}${_lg_lan_cnt}${_lg_lan_gw_cnt}${_lg_def_cnt}${_lg_item_cnt}${_lg_cur_dis_cnt}${_lg_c_gw}" in
+        ''|*[!0-9]*)
+            pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "Invalid LANGW gateway counts from $backup_xml_file; leaving gateways untouched"
+            return 0
+            ;;
+    esac
+    if [ "$_lg_lan_cnt" -eq 0 ]; then
+        if [ -n "${_ctx_lan_gw_cand:-}" ]; then
+            pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "LAN gateway '${_ctx_lan_gw_cand}' skipped: <interfaces><lan> is absent in config.xml"
+        fi
+        return 0
+    fi
+    if [ "$_lg_lan_cnt" -gt 1 ] || [ "$_lg_sec_cnt" -gt 1 ]; then
+        pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "Ambiguous <interfaces><lan> (${_lg_lan_cnt}) or <gateways> (${_lg_sec_cnt}) for LANGW; leaving gateways untouched"
+        return 0
+    fi
+    [ -n "${_ctx_lan_gw_if:-}" ] || _ctx_lan_gw_if="$_lg_xml_if"
+    if [ -n "${_ctx_lan_plan_ip:-}" ]; then
+        _lg_new_ip="$_ctx_lan_plan_ip"
+        _lg_new_pf="$_ctx_lan_plan_prefix"
+    else
+        _lg_new_ip="$_lg_xml_ip"
+        _lg_new_pf="$_lg_xml_pf"
+    fi
+    _lg_item_valid=0
+    if [ "$_lg_item_cnt" -eq 1 ]; then
+        if [ "$_lg_cur_if" = "lan" ] && [ "$_lg_cur_proto" = "inet" ] && [ "$_lg_cur_dis_cnt" -eq 0 ]; then
+            _lg_item_valid=1
+        else
+            if [ -n "${_ctx_lan_gw_cand:-}" ]; then
+                pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "Existing LANGW in config.xml conflicts (interface=${_lg_cur_if:-none}, ipprotocol=${_lg_cur_proto:-none}, disabled=${_lg_cur_dis_cnt}); leaving gateways untouched"
+            fi
+            return 0
+        fi
+    elif [ "$_lg_item_cnt" -gt 1 ]; then
+        if [ -n "${_ctx_lan_gw_cand:-}" ]; then
+            pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "Duplicate LANGW entries (${_lg_item_cnt}) in config.xml; leaving gateways untouched"
+        fi
+        return 0
+    fi
+    # Detect whether an existing valid LANGW became unreachable because LAN changed subnet.
+    _lg_old_unreachable=0
+    if [ "$_lg_item_valid" -eq 1 ] && pfctx_net_valid_ipv4 "$_lg_cur_gw" \
+        && pfctx_net_valid_ipv4 "$_lg_new_ip" && [ -n "$_lg_new_pf" ]; then
+        _lg_base_src="${XML_BASELINE_FILE:-$xml_file}"
+        _lg_base_pack=""
+        if ! _lg_base_pack=$(xml sel -t \
+            -v "normalize-space(//interfaces/lan/ipaddr[1])" -o "$PFCTX_FS" \
+            -v "normalize-space(//interfaces/lan/subnet[1])" -o "${PFCTX_FS}END" \
+            "$_lg_base_src" 2>/dev/null); then
+            pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "Failed reading baseline LAN subnet for LANGW check; leaving gateways untouched"
+            return 0
+        fi
+        case "$_lg_base_pack" in
+            *"$PFCTX_FS"*"$PFCTX_FS"END)
+                _lg_base_pack="${_lg_base_pack%"${PFCTX_FS}END"}"
+                _lg_old_ip="${_lg_base_pack%%"$PFCTX_FS"*}"
+                _lg_old_pf="${_lg_base_pack#*"$PFCTX_FS"}"
+                if _ctx_ipv4_host_in_subnet "$_lg_old_ip" "$_lg_old_pf" "$_lg_cur_gw" \
+                    && ! _ctx_ipv4_same_subnet "$_lg_old_ip" "$_lg_old_pf" "$_lg_new_ip" "$_lg_new_pf" \
+                    && ! _ctx_ipv4_host_in_subnet "$_lg_new_ip" "$_lg_new_pf" "$_lg_cur_gw"; then
+                    _lg_old_unreachable=1
+                fi
+                ;;
+            *)
+                pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "Malformed baseline LAN subnet for LANGW check; leaving gateways untouched"
+                return 0
+                ;;
+        esac
+    fi
+    _lg_want=""
+    _lg_bad_cand_msg=""
+    if [ -n "${_ctx_lan_gw_cand:-}" ]; then
+        if ! pfctx_net_valid_ipv4 "$_lg_new_ip" || ! _ctx_ipv4_host_in_subnet "$_lg_new_ip" "$_lg_new_pf" "$_ctx_lan_gw_cand"; then
+            _lg_bad_cand_msg="LAN gateway '${_ctx_lan_gw_cand}' is invalid or not a usable host on static LAN ${_lg_new_ip:-none}/${_lg_new_pf:-none}"
+        else
+            _lg_want="$_ctx_lan_gw_cand"
+        fi
+    fi
+    if [ -n "$_lg_want" ]; then
+        if [ "$_lg_sec_cnt" -eq 1 ] && [ "$_lg_item_cnt" -eq 1 ] && [ "$_lg_c_gw" -eq 1 ] \
+            && [ "$_lg_cur_gw" = "$_lg_want" ] && [ "$_lg_def_cnt" -eq 1 ] && [ "$_lg_cur_def" = "LANGW" ] \
+            && [ "$_lg_lan_gw_cnt" -eq 1 ] && [ "$_lg_cur_lan_gw" = "LANGW" ]; then
+            pfctx_log "INFO" "ContextOnly" "UNCHANGED" 0 "LAN gateway LANGW=$_lg_want already configured in $backup_xml_file"
+            _lg_live_target="$_lg_want"
+            return 0
+        fi
+        _lg_will_reload=0
+        if [ "${RC_RELOAD_ALL:-NO}" = "YES" ] || [ "${RC_RELOAD_IFACE:-NO}" = "YES" ]; then
+            _lg_will_reload=1
+        fi
+        if [ "${_ctx_early:-0}" -eq 0 ] && [ "$_lg_will_reload" -eq 1 ] && [ "$_lg_old_unreachable" -ne 1 ]; then
+            if ! _ctx_lan_read_routes || [ -n "$_lg_rt_def_gw" ]; then
+                pfctx_log "INFO" "ContextOnly" "SKIPPED" 0 "Deferring LANGW=$_lg_want XML update during interface reload to preserve existing default route; LANGW will be applied on boot"
+                return 0
+            fi
+        fi
+        _lg_tmp=$(umask 077 && mktemp "${TMPDIR:-/tmp}/pfctx_langw.XXXXXX" 2>/dev/null) || _lg_tmp=""
+        if [ -z "$_lg_tmp" ] || ! cp "$backup_xml_file" "$_lg_tmp" 2>/dev/null; then
+            rm -f "$_lg_tmp" 2>/dev/null || true
+            pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "Failed staging config.xml for LANGW update; leaving gateways untouched"
+            return 0
+        fi
+        set -- -L
+        if [ "$_lg_item_cnt" -eq 0 ]; then
+            [ "$_lg_sec_cnt" -eq 0 ] && set -- "$@" -s "//pfsense" -t elem -n "gateways" -v ""
+            set -- "$@" \
+                -s "//gateways" -t elem -n "gateway_item" -v "" \
+                -s "//gateways/gateway_item[last()]" -t elem -n "interface" -v "lan" \
+                -s "//gateways/gateway_item[last()]" -t elem -n "gateway" -v "$_lg_want" \
+                -s "//gateways/gateway_item[last()]" -t elem -n "name" -v "LANGW" \
+                -s "//gateways/gateway_item[last()]" -t elem -n "weight" -v "1" \
+                -s "//gateways/gateway_item[last()]" -t elem -n "ipprotocol" -v "inet" \
+                -s "//gateways/gateway_item[last()]" -t elem -n "descr" -v "Default IPv4 Gateway"
+        else
+            case "$_lg_c_gw" in
+                0) set -- "$@" -s "//gateways/gateway_item[name='LANGW']" -t elem -n "gateway" -v "$_lg_want" ;;
+                1) [ "$_lg_cur_gw" = "$_lg_want" ] || set -- "$@" -u "//gateways/gateway_item[name='LANGW']/gateway" -v "$_lg_want" ;;
+                *) set -- "$@" -d "//gateways/gateway_item[name='LANGW']/gateway" -s "//gateways/gateway_item[name='LANGW']" -t elem -n "gateway" -v "$_lg_want" ;;
+            esac
+        fi
+        case "$_lg_def_cnt" in
+            0) set -- "$@" -s "//gateways" -t elem -n "defaultgw4" -v "LANGW" ;;
+            1) [ "$_lg_cur_def" = "LANGW" ] || set -- "$@" -u "//gateways/defaultgw4" -v "LANGW" ;;
+            *) set -- "$@" -d "//gateways/defaultgw4" -s "//gateways" -t elem -n "defaultgw4" -v "LANGW" ;;
+        esac
+        case "$_lg_lan_gw_cnt" in
+            0) set -- "$@" -s "//interfaces/lan" -t elem -n "gateway" -v "LANGW" ;;
+            1) [ "$_lg_cur_lan_gw" = "LANGW" ] || set -- "$@" -u "//interfaces/lan/gateway" -v "LANGW" ;;
+            *) set -- "$@" -d "//interfaces/lan/gateway" -s "//interfaces/lan" -t elem -n "gateway" -v "LANGW" ;;
+        esac
+        if ! xml ed "$@" "$_lg_tmp" >/dev/null 2>&1; then
+            rm -f "$_lg_tmp" 2>/dev/null || true
+            pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "Failed updating LANGW in config.xml; leaving gateways untouched"
+            return 0
+        fi
+        _lg_ver=$(xml sel -t \
+            -v "normalize-space(//gateways/gateway_item[name='LANGW']/gateway)" -o "|" \
+            -v "normalize-space(//gateways/gateway_item[name='LANGW']/interface)" -o "|" \
+            -v "normalize-space(//gateways/gateway_item[name='LANGW']/ipprotocol)" -o "|" \
+            -v "normalize-space(//gateways/defaultgw4)" -o "|" \
+            -v "normalize-space(//interfaces/lan/gateway)" \
+            "$_lg_tmp" 2>/dev/null || true)
+        if [ "$_lg_ver" != "${_lg_want}|lan|inet|LANGW|LANGW" ] || ! mv -f "$_lg_tmp" "$backup_xml_file" 2>/dev/null; then
+            rm -f "$_lg_tmp" 2>/dev/null || true
+            pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "Verification failed after LANGW XML update; leaving gateways untouched"
+            return 0
+        fi
+        pfctx_log "INFO" "ContextOnly" "CHANGED" 0 "Configured LAN gateway LANGW=$_lg_want in $backup_xml_file"
+        _lg_live_target="$_lg_want"
+        return 0
+    fi
+    # No valid replacement gateway: detach stale LANGW links if LAN subnet changed and made it unreachable.
+    if [ "$_lg_old_unreachable" -eq 1 ] && { [ "$_lg_cur_lan_gw" = "LANGW" ] || [ "$_lg_cur_def" = "LANGW" ]; }; then
+        _lg_tmp=$(umask 077 && mktemp "${TMPDIR:-/tmp}/pfctx_langw.XXXXXX" 2>/dev/null) || _lg_tmp=""
+        if [ -z "$_lg_tmp" ] || ! cp "$backup_xml_file" "$_lg_tmp" 2>/dev/null; then
+            rm -f "$_lg_tmp" 2>/dev/null || true
+            pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "${_lg_bad_cand_msg:+${_lg_bad_cand_msg}; }Failed staging config.xml to detach unreachable LANGW"
+            return 0
+        fi
+        set -- -L
+        [ "$_lg_cur_lan_gw" = "LANGW" ] && set -- "$@" -d "//interfaces/lan/gateway"
+        if [ "$_lg_cur_def" = "LANGW" ]; then
+            if [ "$_lg_def_cnt" -eq 1 ]; then
+                set -- "$@" -u "//gateways/defaultgw4" -v "-"
+            else
+                set -- "$@" -d "//gateways/defaultgw4" -s "//gateways" -t elem -n "defaultgw4" -v "-"
+            fi
+        fi
+        if xml ed "$@" "$_lg_tmp" >/dev/null 2>&1 && mv -f "$_lg_tmp" "$backup_xml_file" 2>/dev/null; then
+            pfctx_log "WARN" "ContextOnly" "CHANGED" 0 "${_lg_bad_cand_msg:+${_lg_bad_cand_msg}; }Detached unreachable LANGW (${_lg_cur_gw}) after LAN subnet change to ${_lg_new_ip}/${_lg_new_pf}; gateway_item LANGW kept"
+        else
+            rm -f "$_lg_tmp" 2>/dev/null || true
+            pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "${_lg_bad_cand_msg:+${_lg_bad_cand_msg}; }Failed detaching unreachable LANGW after LAN subnet change"
+        fi
+    elif [ -n "$_lg_bad_cand_msg" ]; then
+        pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "${_lg_bad_cand_msg}; skipping"
+    fi
+    return 0
+}
+
+# Add live IPv4 default route via LANGW in no-WAN mode ONLY when no default route exists.
+# Never deletes or changes an existing default route; requires saved/unchanged config.xml
+# generation and unambiguous LPM next-hop reachability via the LAN interface.
+# Uses: _ctx_early, _ctx_no_wan, _lg_live_target, _ctx_lan_gw_if, XML_COMMIT_STATE,
+#   _ctx_reload_config_hash, xml_file, _detached_midrun_roles. Returns: 0.
+_ctx_lan_gw_live_apply() {
+    [ "${_ctx_early:-0}" -eq 0 ] && [ "${_ctx_no_wan:-0}" -eq 1 ] && [ -n "${_lg_live_target:-}" ] || return 0
+    [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${PASSWORD_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ] || return 0
+    case "${XML_COMMIT_STATE:-}" in
+        SAVED|UNCHANGED) ;;
+        *) return 0 ;;
+    esac
+    [ -n "${_ctx_reload_config_hash:-}" ] && [ "$(pfctx_file_hash "$xml_file" 2>/dev/null || echo '')" = "$_ctx_reload_config_hash" ] || return 0
+    case " ${_detached_midrun_roles:-} " in
+        *" lan "*) return 0 ;;
+    esac
+    if ! _ctx_lan_read_routes; then
+        pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "Failed reading routing table; skipping live default route add for LANGW=$_lg_live_target"
+        return 0
+    fi
+    if [ -n "$_lg_rt_def_gw" ]; then
+        if [ "$_lg_rt_def_gw" = "$_lg_live_target" ] && { [ -z "${_ctx_lan_gw_if:-}" ] || [ "$_lg_rt_def_if" = "$_ctx_lan_gw_if" ]; }; then
+            pfctx_log "INFO" "ContextOnly" "UNCHANGED" 0 "Live default route already points to LANGW=$_lg_live_target (${_lg_rt_def_if})"
+        else
+            pfctx_log "INFO" "ContextOnly" "SKIPPED" 0 "Live default route ${_lg_rt_def_gw} (${_lg_rt_def_if}) already exists; LANGW=$_lg_live_target saved in config.xml and will take effect after reboot"
+        fi
+        return 0
+    fi
+    if [ -z "${_ctx_lan_gw_if:-}" ] || ! _ctx_lan_nexthop_via_if "$_lg_live_target" "$_ctx_lan_gw_if"; then
+        pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "Next hop $_lg_live_target does not unambiguously route via LAN interface ${_ctx_lan_gw_if:-unknown}; skipping live default route add"
+        return 0
+    fi
+    _lg_lk_rc=0
+    pfctx_flock_acquire "${PFCTX_CONFIG_LOCK:-/tmp/config.lock}" "${PFCTX_LOCK_TIMEOUT:-10}" 8 _cfl 0666 || _lg_lk_rc=$?
+    if [ "$_lg_lk_rc" -ne 0 ]; then
+        pfctx_flock_release 8 _cfl
+        pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "Failed acquiring config.lock (rc=$_lg_lk_rc); skipping live default route add for LANGW=$_lg_live_target"
+        return 0
+    fi
+    if ! pfctx_flock_is_held _cfl || [ "$(pfctx_file_hash "$xml_file" 2>/dev/null || echo '')" != "$_ctx_reload_config_hash" ]; then
+        pfctx_flock_release 8 _cfl
+        pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "config.xml changed before live default route add for LANGW=$_lg_live_target; skipping"
+        return 0
+    fi
+    if route add default "$_lg_live_target" >/dev/null 2>&1; then
+        pfctx_flock_release 8 _cfl
+        pfctx_log "INFO" "ContextOnly" "CHANGED" 0 "Added live default route via LANGW=$_lg_live_target (${_ctx_lan_gw_if})"
+    else
+        pfctx_flock_release 8 _cfl
+        pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "Failed adding default route via LANGW=$_lg_live_target; config.xml saved"
+    fi
+    return 0
+}
+
+_ctx_lan_gw_xml_apply
 # Early mode: the gateway that the WAN will really use (also an inherited one) must be enabled
 # and on-link for the planned WAN address; otherwise nothing is written.
 if [ "${_ctx_early:-0}" -eq 1 ] && [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ] \
@@ -3178,6 +3676,7 @@ if [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${PASSWORD_SYNC_FAILED:-NO}" != "
             ;;
     esac
 fi
+_ctx_lan_gw_live_apply
 pfctx_net_gw_checkpoint "before_finish" >/dev/null
 # 4. SSH module for adding an SSH key
 # shellcheck disable=SC1091

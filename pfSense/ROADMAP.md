@@ -38,6 +38,7 @@ Statuses: **done** (released), **in progress**, **open** (known, not done), **pl
 | 0.5.09 | Stage 3: `PF_CONTEXT` (`YES`/`NO`) | partly (builds of the 0.5.09 code, one clone) |
 | 0.5.10 | `pkg add -f` over an installed package is no longer a new installation; warnings for installation records that could not be made | partly (released package, one VM) |
 | 0.5.11 | Stage 4: `PF_CONTEXT_LOG_LEVEL` | partly (released package, one VM, `OFF`) |
+| 0.5.12 | LAN gateway on a VM without WAN (needed before bridges) | partly (released package, one VM; gateway from a temporary context copy) |
 
 ## 3. In progress and open
 
@@ -83,6 +84,11 @@ Goal: fewer processes, reads and `xml` calls with equivalent behaviour. Acceptan
 ### Open after stage 4 (0.5.11)
 
 - [ ] **`PF_CONTEXT_LOG_LEVEL`, native check:** levels other than `OFF` set by the context, a change of the level on a running VM, the first start of a clone, `pfcontext-golden-image --all`.
+
+### Open after 0.5.12
+
+- [ ] **LAN gateway without WAN, native check:** a gateway taken from the context disc at boot and on the first start of a clone, a LAN subnet change, adding a WAN later, `pfcontext-golden-image --all`.
+- [ ] **A VM without WAN logs a warning** about the skipped WAN `blockpriv`/`blockbogons` settings.
 
 ## 4. Planned
 
