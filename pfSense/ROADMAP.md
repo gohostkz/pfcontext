@@ -103,7 +103,7 @@ A native check is a run on pfSense of code that is implemented and covered by au
 | 6 | Bridge creation, persistence, recovery: done in 0.5.13 | 5 |
 | 7 | Bridge removal and live (in-place) changes of members or RSTP; in 0.5.13 a changed pair or RSTP of an owned bridge is only written to `config.xml` and applies after a reboot | 6 |
 | 8 | Integration tests on pfSense and OpenNebula (clean install, DNS change, interruption, hard reset, event bursts, missing ISO; the default gateway during boot) | 1–7 |
-| 9 | Alignment of the documentation with the code; check of install, upgrade, rollback and removal | 1–8 |
+| 9 | Alignment of the documentation with the code; check of install, upgrade, rollback and removal (the documentation of stage 10 is written with that stage) | 1–8 |
 | 10 | Aliases of network interfaces: the `ETHx_ALIASy_*` variables of OpenNebula (extra IPv4/IPv6 addresses on a NIC) as pfSense IP Alias virtual IPs. Today the context has no variable for them and `pfcontext-golden-image` refuses a template with virtual IPs. Design first: which `ETHx_ALIASy_*` variables are read, how an alias is matched to its NIC (by `ETHx_ALIASy_MAC` or by the parent index), removal of an alias that left the context, the early step, the golden image | 1–8 |
 
 Stage 3 (`PF_CONTEXT`) is done in 0.5.09, stage 4 (`PF_CONTEXT_LOG_LEVEL`) in 0.5.11. Stages 5 and 6 (bridges) are done in 0.5.13 without a pfSense check; stages 7–10 are not implemented, their designs are in the git history of this file.
