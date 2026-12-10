@@ -2067,7 +2067,7 @@ t38() {
         && grep -qF '| Rollback (same ABI) | `env PKG_UPGRADE=true pkg add -f "$OLD_PKG"` |' "$INSTALL_DOC" \
         && ! grep -q 'Rollback (same ABI) to' "$INSTALL_DOC" \
         && grep -q 'newer than 0.5.09' "$INSTALL_DOC" \
-        && grep -q 'Do not set it for the first installation' "$INSTALL_DOC"
+        && grep -q 'Do not set the variable for the first installation' "$INSTALL_DOC"
 }
 
 # ---------------------------------------------------------------- 39
