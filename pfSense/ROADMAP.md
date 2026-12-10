@@ -104,6 +104,7 @@ A native check is a run on pfSense of code that is implemented and covered by au
 | 7 | Bridge removal and live (in-place) changes of members or RSTP; in 0.5.13 a changed pair or RSTP of an owned bridge is only written to `config.xml` and applies after a reboot | 6 |
 | 8 | Integration tests on pfSense and OpenNebula (clean install, DNS change, interruption, hard reset, event bursts, missing ISO; the default gateway during boot) | 1–7 |
 | 9 | Alignment of the documentation with the code; check of install, upgrade, rollback and removal | 1–8 |
+| 10 | Adding aliases to network interfaces | 1–8 |
 
 Stage 3 (`PF_CONTEXT`) is done in 0.5.09, stage 4 (`PF_CONTEXT_LOG_LEVEL`) in 0.5.11. Stages 5 and 6 (bridges) are done in 0.5.13 without a pfSense check; stages 7–9 are not implemented, their designs are in the git history of this file.
 
