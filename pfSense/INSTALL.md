@@ -66,7 +66,7 @@ Take the image after the power-off.
 ### What `--all` does, in this order
 
 1. Checks, summary and confirmation (type `RESET`, or `YES` with `--keep-admin-password`), then the run and resize locks.
-2. Removes the own bridges `BRIDGEn` of pfcontext (the bridge, its interface role and its record line; the member roles stay; [CONTEXT.md](CONTEXT.md#36-bridges-bridgen)), then replaces the `admin` password with an unstored random one (unless `--keep-admin-password`).
+2. Removes the own bridges `BRIDGEn` of pfcontext (the bridge, its interface role, its record line and the bridge filtering tunables that pfcontext wrote; the member roles and tunables of the administrator stay; [CONTEXT.md](CONTEXT.md#36-bridges-bridgen)), then replaces the `admin` password with an unstored random one (unless `--keep-admin-password`).
 3. One atomic `config.xml` commit: clears the `admin` SSH keys, anonymizes `revision/username` and `revision/description`, resets a disabled SNMP community to `public`, and removes what a clone gets from the context: on physical WAN/LAN/OPT roles the IPv4/IPv6 addresses, gateways (also `dhcp`/`dhcp6`) and `spoofmac`, all `gateways/gateway_item`, `defaultgw4/6`, `staticroutes/route` and `system/dnsserver`. The roles keep `if`, `descr` and `enable` (pfSense treats them as "None").
 4. Removes `/root/.ssh/authorized_keys`, the pfcontext one-time state (`firstboot`, `net.pid`, the apply and DNS pending markers, the event queue, the saved log level `/etc/context.d/loglevel`), the root shell history and the pkg cache.
 5. Writes `/etc/context.d/golden-image.manifest` (`0600`: version, date, SHA-256 of the certificate and SSH public keys, `admin_password_reset`).

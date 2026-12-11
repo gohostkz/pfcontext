@@ -161,6 +161,29 @@ exit 0
 EOF
 cat > "$MOCK_BIN/sysctl" <<'EOF'
 #!/bin/sh
+# Bridge filtering tunables are stateful (MOCK_SYSCTL_DIR, defaults pfil_bridge=0, pfil_member=1):
+# reads are not logged, writes are logged to SYSCTL_LOG; MOCK_SYSCTL_FAIL="pfil_bridge pfil_member"
+# fails the named writes. Any other sysctl call is forbidden.
+case "$*" in
+    "-n net.link.bridge.pfil_bridge"|"-n net.link.bridge.pfil_member")
+        _k="${2##*.}"
+        if [ -n "${MOCK_SYSCTL_DIR:-}" ] && [ -f "$MOCK_SYSCTL_DIR/$_k" ]; then
+            cat "$MOCK_SYSCTL_DIR/$_k"
+        elif [ "$_k" = pfil_bridge ]; then
+            echo 0
+        else
+            echo 1
+        fi
+        exit 0
+        ;;
+    net.link.bridge.pfil_bridge=[01]|net.link.bridge.pfil_member=[01])
+        echo "sysctl $*" >> "${SYSCTL_LOG:-/dev/null}"
+        _k="${1%%=*}"; _k="${_k##*.}"
+        case " ${MOCK_SYSCTL_FAIL:-} " in *" $_k "*) echo "sysctl: $_k: Operation not permitted" >&2; exit 1 ;; esac
+        [ -z "${MOCK_SYSCTL_DIR:-}" ] || printf '%s\n' "${1#*=}" > "$MOCK_SYSCTL_DIR/$_k"
+        exit 0
+        ;;
+esac
 echo "sysctl $*" >> "${SYSCTL_LOG:-/dev/null}"
 echo "FORBIDDEN sysctl $*" >> "${FORBIDDEN_OPS_LOG:-/dev/null}"
 exit 0
@@ -298,6 +321,9 @@ sandbox() {
         CALL_ORDER_LOG="$d/order.log" BR_CREATE_LOG="$d/br_create.log" \
         HOSTNAME_LOG="$d/hostname.log" PFCTL_LOG="$d/pfctl.log" \
         XML_ED_LOG="$d/xmled.log" PFSSH_LOG="$d/pfssh.log" FORBIDDEN_OPS_LOG="$d/forbidden.log"
+    mkdir -p "$d/sysctl"
+    unset MOCK_SYSCTL_FAIL 2>/dev/null || true
+    export MOCK_SYSCTL_DIR="$d/sysctl"
     netmock_patch_tree "$d" "$SRC_DIR" "$CONTEXT_ONLY" "$MOCK_BIN" "$MOCK_BIN:/usr/bin:/bin" || return 1
 }
 
@@ -329,7 +355,7 @@ pfSsh.php playback pfctxBridgeCreate"
         || ! grep -q '^BRIDGE_CREATE if=bridge0 n=0 id=[0-9a-f]\{8\}$' "$BR_CREATE_LOG" \
         || [ ! -f "$d/net/ifaces/bridge0" ] \
         || grep -qE 'restartallwan|rc\.reload_all' "$PFSSH_LOG" 2>/dev/null \
-        || [ "$(count_lines "$SYSCTL_LOG")" -ne 0 ] \
+        || [ "$(cat "$SYSCTL_LOG" 2>/dev/null)" != "$BRF_WRITES" ] \
         || [ "$(count_lines "$ROUTE_LOG")" -ne 0 ] \
         || ! grep -q '\[INFO\].*Created live bridge BRIDGE0' "$LOG"; then
         echo "t01a live create failed"; return 1
@@ -699,8 +725,8 @@ EOF
 }
 
 # ---------------------------------------------------------------- 9
-# LAN, live routes, sysctl, and restartallwan/rc.reload_all are completely untouched
-# during live bridge creation.
+# LAN, live routes and restartallwan/rc.reload_all are completely untouched; the only sysctl
+# writes are the own bridge filtering ones during live bridge creation.
 t09() {
     sandbox t09 || return 1
     printf 'default\t192.168.1.1\tvtnet0\n192.168.1.0/24\tlink#1\tvtnet0\n' > "$d/net/routes"
@@ -717,7 +743,8 @@ BRIDGE0='ETH1,ETH2'"
     if [ "$(count_lines "$BR_CREATE_LOG")" -ne 1 ] \
         || [ "$(file_md5 "$d/net/routes")" != "$_rmd5" ] \
         || [ "$(count_lines "$ROUTE_LOG")" -ne 0 ] \
-        || [ "$(count_lines "$SYSCTL_LOG")" -ne 0 ] \
+        || [ "$(cat "$SYSCTL_LOG" 2>/dev/null)" != "$BRF_WRITES" ] \
+        || [ "$(count_lines "$FORBIDDEN_OPS_LOG")" -ne 0 ] \
         || grep -qE 'restartallwan|rc\.reload_all' "$PFSSH_LOG" 2>/dev/null \
         || [ "$(xsel '//interfaces/lan/ipaddr' "$xml_file")" != "192.168.1.10" ]; then
         echo "t09 LAN/routes/sysctl/reload touched"; return 1
@@ -735,7 +762,127 @@ t10() {
     grep -q '/etc/phpshellsessions/pfctxBridgeCreate' "$TEST_PKG" || { echo "t10 missing in test_packaging.sh"; return 1; }
 }
 
-run_case 1  "Живое создание BRIDGE0 (RSTP=YES и NO): порядок шагов, топология, повтор UNCHANGED, без reload/sysctl" t01
+# ---------------------------------------------------------------- bridge filtering (contract v1)
+BRF_D='pfcontext bridge filtering'
+BRF_OWN_ITEMS="net.link.bridge.pfil_bridge=1|$BRF_D
+net.link.bridge.pfil_member=0|$BRF_D"
+BRF_WRITES='sysctl net.link.bridge.pfil_bridge=1
+sysctl net.link.bridge.pfil_member=0'
+# Items of /pfsense/sysctl in document order as "tunable=value|descr". Args: $1 - XML file.
+brf_items() { "$REAL_XMLSTARLET" sel -t -m '/pfsense/sysctl/item' -v 'tunable' -o '=' -v 'value' -o '|' -v 'descr' -n "$1" 2>/dev/null || true; }
+BRF_CTX="NETWORK='YES'
+ETH0_MAC='02:00:00:00:00:11'
+ETH0_IP='192.168.1.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='lan'
+ETH1_MAC='02:00:00:00:00:22'
+ETH2_MAC='02:00:00:00:00:33'
+BRIDGE0='ETH1,ETH2'"
+BRF_LAN='    <lan><descr>LAN</descr><enable/><if>vtnet0</if><spoofmac>02:00:00:00:00:11</spoofmac><ipaddr>192.168.1.10</ipaddr><subnet>24</subnet></lan>'
+# A log line matching $1 (grep -E) exists and appears at most once per pass ([RUN:id]; a
+# re-run inside the same invocation is a pass of its own). Args: $1 - pattern, $2 - log. Returns: 0/1.
+brf_once_per_pass() {
+    _bop=$(grep -E "$1" "$2" 2>/dev/null | sed -n 's/.*\[RUN:\([^]]*\)\].*/\1/p')
+    [ -n "$_bop" ] && [ -z "$(printf '%s\n' "$_bop" | sort | uniq -d)" ]
+}
+# sysctl section with the given items ("tunable|value|descr" args). Output: XML text.
+brf_section() {
+    printf '  <sysctl>\n'
+    for _bs in "$@"; do
+        printf '    <item><tunable>%s</tunable><value>%s</value><descr>%s</descr></item>\n' "${_bs%%|*}" "$(printf '%s' "${_bs#*|}" | cut -d'|' -f1)" "${_bs##*|}"
+    done
+    printf '  </sysctl>'
+}
+
+# ---------------------------------------------------------------- 11
+# Bridge filtering live (contract v1): normal run after commit sets only differing values,
+# pfil_bridge=1 before pfil_member=0 (never both 0); a sysctl failure is one WARN, config.xml is
+# kept and the next run retries; --early, a foreign bridge and an admin item leave live untouched.
+t11() {
+    sandbox t11a || return 1
+    write_ctx "$BRF_CTX"
+    run_ctx || return 1
+    if [ "$(cat "$SYSCTL_LOG" 2>/dev/null)" != "$BRF_WRITES" ] || [ "$(cat "$d/sysctl/pfil_bridge") $(cat "$d/sysctl/pfil_member")" != "1 0" ] \
+        || ! grep -q '\[INFO\].*CHANGED.*Bridge filtering switched to the bridge interface live (net.link.bridge.pfil_bridge=1, net.link.bridge.pfil_member=0)' "$LOG" \
+        || [ "$(count_lines "$FORBIDDEN_OPS_LOG")" -ne 0 ]; then
+        echo "t11a live set"; return 1
+    fi
+    : > "$SYSCTL_LOG"; : > "$LOG"
+    run_ctx || return 1
+    if [ "$(count_lines "$SYSCTL_LOG")" -ne 0 ] || grep -q 'switched to the bridge interface live' "$LOG"; then
+        echo "t11a repeat wrote sysctl"; return 1
+    fi
+    # Only the differing value is written.
+    sandbox t11b || return 1
+    printf '1\n' > "$d/sysctl/pfil_bridge"
+    write_ctx "$BRF_CTX"
+    run_ctx || return 1
+    [ "$(cat "$SYSCTL_LOG" 2>/dev/null)" = "sysctl net.link.bridge.pfil_member=0" ] || { echo "t11b only member"; return 1; }
+    # pfil_bridge fails: pfil_member is not set to 0 (never both 0); one WARN; XML kept; retry works.
+    sandbox t11c || return 1
+    write_ctx "$BRF_CTX"
+    MOCK_SYSCTL_FAIL="pfil_bridge"; export MOCK_SYSCTL_FAIL
+    run_ctx || { echo "t11c rc"; return 1; }
+    unset MOCK_SYSCTL_FAIL
+    if [ "$(sort -u "$SYSCTL_LOG" 2>/dev/null)" != "sysctl net.link.bridge.pfil_bridge=1" ] \
+        || [ -f "$d/sysctl/pfil_member" ] \
+        || ! brf_once_per_pass '\[WARN\].*Bridge filtering: failed setting net.link.bridge.pfil_bridge=1 live' "$LOG" \
+        || [ "$(brf_items "$xml_file")" != "$BRF_OWN_ITEMS" ]; then
+        echo "t11c bridge failure"; grep -i "filtering" "$LOG"; cat "$SYSCTL_LOG" 2>/dev/null; ls "$d/sysctl"; return 1
+    fi
+    : > "$SYSCTL_LOG"
+    run_ctx || return 1
+    [ "$(cat "$SYSCTL_LOG" 2>/dev/null)" = "$BRF_WRITES" ] || { echo "t11c retry"; return 1; }
+    # pfil_member fails: pfil_bridge stays 1, pfil_member stays 1.
+    sandbox t11d || return 1
+    write_ctx "$BRF_CTX"
+    MOCK_SYSCTL_FAIL="pfil_member"; export MOCK_SYSCTL_FAIL
+    run_ctx || { echo "t11d rc"; return 1; }
+    unset MOCK_SYSCTL_FAIL
+    # First pass: pfil_bridge=1 then the failing pfil_member=0; a re-run pass retries only pfil_member.
+    if [ "$(head -n 2 "$SYSCTL_LOG" 2>/dev/null)" != "$BRF_WRITES" ] \
+        || [ "$(tail -n +3 "$SYSCTL_LOG" | sort -u)" != "$(tail -n +3 "$SYSCTL_LOG" | grep -x 'sysctl net.link.bridge.pfil_member=0' | sort -u)" ] \
+        || [ "$(cat "$d/sysctl/pfil_bridge")" != "1" ] \
+        || [ -f "$d/sysctl/pfil_member" ] || ! brf_once_per_pass '\[WARN\].*failed setting net.link.bridge.pfil_member=0 live' "$LOG"; then
+        echo "t11d member failure"; return 1
+    fi
+    # --early: XML only; the following normal run (UNCHANGED) sets live.
+    sandbox t11e || return 1
+    write_ctx "$BRF_CTX"
+    run_ctx --early || return 1
+    [ "$(count_lines "$SYSCTL_LOG")" -eq 0 ] && [ "$(brf_items "$xml_file")" = "$BRF_OWN_ITEMS" ] || { echo "t11e early"; return 1; }
+    run_ctx || return 1
+    [ "$(cat "$SYSCTL_LOG" 2>/dev/null)" = "$BRF_WRITES" ] || { echo "t11e normal after early"; return 1; }
+    # Admin item (case 3) and foreign bridge (case 2): live untouched.
+    sandbox t11f "" "$(brf_section "net.link.bridge.pfil_bridge|0|admin")" || return 1
+    write_ctx "$BRF_CTX"
+    run_ctx || return 1
+    [ "$(count_lines "$SYSCTL_LOG")" -eq 0 ] || { echo "t11f admin item: live touched"; return 1; }
+    sandbox t11g "$BRF_LAN
+    <opt8><descr>OPT8</descr><enable/><if>vtnet8</if><spoofmac>02:00:00:00:00:88</spoofmac></opt8>
+    <opt9><descr>OPT9</descr><enable/><if>vtnet9</if><spoofmac>02:00:00:00:00:99</spoofmac></opt9>" \
+        '  <bridges><bridged><members>opt8,opt9</members><descr>Admin Bridge</descr><bridgeif>bridge0</bridgeif></bridged></bridges>' || return 1
+    add_nic "$d/net" vtnet8 "02:00:00:00:00:88"
+    add_nic "$d/net" vtnet9 "02:00:00:00:00:99"
+    write_ctx "$BRF_CTX"
+    run_ctx || return 1
+    if [ "$(count_lines "$SYSCTL_LOG")" -ne 0 ] || ! grep -q 'foreign bridge bridge0 present' "$LOG"; then
+        echo "t11g foreign: live touched"; return 1
+    fi
+    # NETWORK!=YES: own items in config.xml, live values back to the defaults -> live untouched.
+    sandbox t11h || return 1
+    write_ctx "$BRF_CTX"
+    run_ctx || return 1
+    printf '0\n' > "$d/sysctl/pfil_bridge"; printf '1\n' > "$d/sysctl/pfil_member"
+    : > "$SYSCTL_LOG"
+    write_ctx "$(printf '%s\n' "$BRF_CTX" | sed "s/^NETWORK=.*/NETWORK='NO'/")"
+    run_ctx || return 1
+    if [ "$(brf_items "$xml_file")" != "$BRF_OWN_ITEMS" ] || [ "$(count_lines "$SYSCTL_LOG")" -ne 0 ]; then
+        echo "t11h NETWORK=NO: live touched"; return 1
+    fi
+}
+
+run_case 1  "Живое создание BRIDGE0 (RSTP=YES и NO): порядок шагов, топология, повтор UNCHANGED, без reload, sysctl только фильтрация моста" t01
 run_case 2  "Живое создание после --early при XML_COMMIT_STATE=UNCHANGED" t02
 run_case 3  "Существующий живой bridgeN отличается (состав, STP, участник DOWN): не пересоздавать, WARN после перезагрузки" t03
 run_case 4  "Смена поколения config.xml после коммита блокирует живое создание" t04
@@ -743,8 +890,9 @@ run_case 5  "Подмена MAC участника или чужой живой 
 run_case 6  "Сбой или отложенный reload (apply.pending) блокируют живое создание" t06
 run_case 7  "Сбой создания: TRANSIENT/ERROR без отката XML; неполный bridgeN -> WARN нужна перезагрузка и без пересоздания" t07
 run_case 8  "Прямой тест PHP-фрагмента pfctxBridgeCreate: порядок вызовов, already_exists, not_found, bad_request" t08
-run_case 9  "LAN, живые маршруты, sysctl и restartallwan/rc.reload_all не затрагиваются" t09
+run_case 9  "LAN, живые маршруты и restartallwan/rc.reload_all не затрагиваются; sysctl только pfil_bridge/pfil_member" t09
 run_case 10 "Контракт упаковки: pfctxBridgeCreate проходит php -l и включён в build-package.sh и test_packaging.sh" t10
+run_case 11 "Фильтрация на интерфейсе моста вживую: только отличающиеся значения, pfil_bridge раньше pfil_member, сбой sysctl - WARN и повтор, --early/чужой мост/tunable админа/NETWORK!=YES не трогают" t11
 run_cases_wait
 
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"

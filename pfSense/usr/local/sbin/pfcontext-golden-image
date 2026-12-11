@@ -29,6 +29,8 @@
 #   /etc/context.d/golden-image.manifest, the lines of removed own bridges in /etc/context.d/bridges
 #   and (--clean-backups) /cf/conf/backup/*. The own bridges BRIDGEn (pfcontext label and a
 #   confirmed record) are removed first, before the admin password; their member roles stay.
+#   The own bridge filtering tunables (sysctl items "pfcontext bridge filtering") go in the same
+#   write, also without an own bridge; the live sysctl values are not changed.
 # Never touched: webgui.cert.installed, sshkeys.installed, pfcontext.cert.hold,
 #   lock files, /etc/rc.custom_boot_early, dhcp.cleanup.done and /tmp. /cf/conf/backup/* is
 #   removed only with --clean-backups; the logs of /var/log (and /var/log/nginx) are emptied
@@ -72,6 +74,11 @@ export PFCTX_RUN_LOCK PFCTX_RESIZE_LOCK PFCTX_EVENT_DIR PFCTX_PKG_BUSY_FILE
 _GI_PHYS="/pfsense/interfaces/*[normalize-space(if)!='' and not(starts-with(if,'pptp') or starts-with(if,'l2tp') or starts-with(if,'lo') or starts-with(if,'pflog') or starts-with(if,'pfsync') or starts-with(if,'vlan') or contains(if,'.') or starts-with(if,'bridge') or starts-with(if,'lagg') or starts-with(if,'gif') or starts-with(if,'gre') or starts-with(if,'ovpn') or starts-with(if,'ipsec') or starts-with(if,'wg') or starts-with(if,'tun') or starts-with(if,'tap') or starts-with(if,'ppp') or starts-with(if,'qinq') or starts-with(if,'enc'))]"
 # What the image must not carry: addresses, spoofed MAC, gateways, static routes, DNS servers.
 _GI_NET_XP="${_GI_PHYS}/*[self::ipaddr or self::subnet or self::gateway or self::ipaddrv6 or self::subnetv6 or self::gatewayv6 or self::spoofmac] | /pfsense/gateways/gateway_item | /pfsense/gateways/defaultgw4 | /pfsense/gateways/defaultgw6 | /pfsense/staticroutes/route | /pfsense/system/dnsserver"
+# Own bridge filtering tunables of pfcontext (ContextOnly adds them with an own bridge). An item is
+# own only when it has exactly these three children with exactly these values; any other item for
+# either tunable is the admin's and is never touched. The descr literal is the same in ContextOnly.
+_GI_BRF_DESCR="pfcontext bridge filtering"
+_GI_BRF_XP="/pfsense/sysctl/item[count(*)=3 and count(tunable)=1 and count(value)=1 and count(descr)=1 and descr='${_GI_BRF_DESCR}' and ((tunable='net.link.bridge.pfil_bridge' and value='1') or (tunable='net.link.bridge.pfil_member' and value='0'))]"
 _GI_SECRET_XP="//*[not(*) and normalize-space(.)!='' and not(ancestor::revision) and not(self::prv and parent::cert/refid=/pfsense/system/webgui/ssl-certref) and (self::prv or self::privatekey or self::presharedkey or self::pre-shared-key or self::shared_key or self::tls or self::ldap_bindpw or self::bindpw or self::radius_secret or self::secret or self::password or self::ddnsdomainkey or self::apikey or self::token or self::encryption_password or self::auth_pass or self::proxypass or self::keydata or self::passphrase or self::sha512-hash or self::md5-hash or self::nt-hash or ancestor::apikeys)]"
 
 _gi_fails=0
@@ -92,6 +99,7 @@ Usage:
   pfcontext-golden-image --all [options]  FULL preparation, then power off:
         - first removes the own bridges BRIDGEn of pfcontext (refuses, changing
           nothing, while the bridge or its role is referenced in config.xml)
+          and the own bridge filtering tunables of pfcontext in the same write
         - replaces the admin password with an unstored random one (irreversible)
         - clears admin SSH keys, anonymizes the config revision, resets a
           disabled SNMP community, removes addresses, spoofmac, gateways,
@@ -432,6 +440,19 @@ EOF_GBS
     return 0
 }
 
+# Count the own bridge filtering tunables of an XML file. Args: $1 - XML file.
+# Sets _gi_brf_cnt (number, empty when it cannot be read). Output: gi_res lines. Returns: 0.
+gi_brf_scan() {
+    _gi_brf_cnt=""
+    if ! _gi_brf_cnt=$(pfctx_xml_count "$_GI_BRF_XP" "$1"); then
+        _gi_brf_cnt=""
+        gi_res FAIL "cannot read the system tunables of $1"
+        return 0
+    fi
+    [ "$_gi_brf_cnt" -eq 0 ] || gi_res INFO "own bridge filtering tunables (${_gi_brf_cnt} item(s) '${_GI_BRF_DESCR}') will be removed by --all in the same config.xml write as the own bridges"
+    return 0
+}
+
 # MAC pair of the members of a bridge: exactly two different roles, each with a MAC (spoofmac,
 # else the hardware MAC of its device). Args: $1 - XML file, $2 - XPath of members.
 # Output: "mac1|mac2" lowercase, sorted; empty when it cannot be proven. Returns: 0.
@@ -475,7 +496,7 @@ gi_bridge_refuse() {
 gi_remove_bridges() {
     # No bridges in the check taken under the locks (the run lock keeps pfcontext from adding
     # one): nothing to read, copy or hash.
-    [ "${_gi_br_cnt:-1}" != "0" ] || return 0
+    [ "${_gi_br_cnt:-1}" != "0" ] || [ "${_gi_brf_cnt:-1}" != "0" ] || return 0
     _grb_work="${_gi_tmp_dir}/bridges.xml"
     _grb_base=$(pfctx_file_hash "$xml_file") || gi_bridge_refuse "cannot checksum $xml_file"
     cp "$xml_file" "$_grb_work" 2>/dev/null || gi_bridge_refuse "cannot copy $xml_file"
@@ -486,7 +507,9 @@ gi_remove_bridges() {
         grep '^\[FAIL\]' "$_grb_scan"
         gi_bridge_refuse "the own bridges cannot be removed (see above)"
     fi
-    if [ -z "$_gi_br_own" ]; then
+    # The own bridge filtering tunables go in the same write (also orphans without an own bridge).
+    _grb_brf=$(pfctx_xml_count "$_GI_BRF_XP" "$_grb_work") || gi_bridge_refuse "cannot read the system tunables of $xml_file"
+    if [ -z "$_gi_br_own" ] && [ "$_grb_brf" -eq 0 ]; then
         rm -f "$_grb_work" "$_grb_scan"
         return 0
     fi
@@ -498,6 +521,7 @@ gi_remove_bridges() {
     done <<EOF_GRB
 $_gi_br_own
 EOF_GRB
+    [ "$_grb_brf" -eq 0 ] || set -- "$@" -d "$_GI_BRF_XP"
     xml ed -L "$@" "$_grb_work" 2>/dev/null || gi_bridge_refuse "xml ed failed while removing the own bridges"
     pfctx_validate_xml "$_grb_work" || gi_bridge_refuse "the edited configuration is not valid"
     gi_hash_valid "$(gi_admin_hash "$_grb_work")" || gi_bridge_refuse "the admin bcrypt-hash is missing or invalid"
@@ -509,6 +533,11 @@ EOF_GRB
         1) gi_bridge_refuse "config.xml changed or could not be saved before the own bridges were removed (commit state: ${XML_COMMIT_STATE:-unknown})" ;;
         *) gi_die "the own bridges were written but config.xml could not be verified (commit state: ${XML_COMMIT_STATE:-unknown}); the admin password is unchanged; run --check" ;;
     esac
+    if [ "$_grb_brf" -ne 0 ]; then
+        gi_res OK "removed ${_grb_brf} own bridge filtering tunable item(s) '${_GI_BRF_DESCR}' from config.xml"
+        gi_log "INFO" "golden-image" "CHANGED" 0 "Own bridge filtering tunables removed: ${_grb_brf}"
+    fi
+    [ -n "$_gi_br_own" ] || { rm -f "$_grb_scan"; return 0; }
     # Then the records: drop the lines of the removed bridges, keep the others (0644, atomic).
     # Pass the list via a temp file (NR==FNR), not awk -v: FreeBSD awk rejects newlines in -v values.
     _grb_own="${_gi_tmp_dir}/bridges.own"
@@ -618,6 +647,7 @@ gi_checks() {
     gi_check_secrets
     gi_check_network
     gi_bridge_scan "$xml_file"
+    gi_brf_scan "$xml_file"
     gi_check_clean_paths
     if [ "$K_PASS" -eq 1 ]; then
         gi_res INFO "admin password is kept (--keep-admin-password): clones without PASSWORD in the context keep the template password"
@@ -969,6 +999,7 @@ gi_run_all() {
         exit 1
     fi
     [ -z "$_gi_br_names" ] || echo "Plan: first remove the own bridges${_gi_br_names} (bridge, bridge role and record line; the member roles stay), before the admin password"
+    [ "${_gi_brf_cnt:-0}" = "0" ] || echo "Plan: remove the own bridge filtering tunables ('${_GI_BRF_DESCR}') in the same config.xml write; tunables of the admin stay"
     echo "Plan: remove addresses, spoofmac, gateways, static routes and DNS servers of physical roles; clear pfcontext one-time state, root history, pkg cache and admin SSH keys; anonymize the config revision; write the manifest; empty the logs of ${_gi_log_dir} and the context log"
     if [ "$K_BK" -eq 1 ]; then
         echo "Plan: delete the configuration backups next to config.xml (--clean-backups)"

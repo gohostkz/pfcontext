@@ -148,6 +148,29 @@ exit 0
 EOF
 cat > "$MOCK_BIN/sysctl" <<'EOF'
 #!/bin/sh
+# Bridge filtering tunables are stateful (MOCK_SYSCTL_DIR, defaults pfil_bridge=0, pfil_member=1):
+# reads are not logged, writes are logged to SYSCTL_LOG; MOCK_SYSCTL_FAIL="pfil_bridge pfil_member"
+# fails the named writes. Any other sysctl call is forbidden.
+case "$*" in
+    "-n net.link.bridge.pfil_bridge"|"-n net.link.bridge.pfil_member")
+        _k="${2##*.}"
+        if [ -n "${MOCK_SYSCTL_DIR:-}" ] && [ -f "$MOCK_SYSCTL_DIR/$_k" ]; then
+            cat "$MOCK_SYSCTL_DIR/$_k"
+        elif [ "$_k" = pfil_bridge ]; then
+            echo 0
+        else
+            echo 1
+        fi
+        exit 0
+        ;;
+    net.link.bridge.pfil_bridge=[01]|net.link.bridge.pfil_member=[01])
+        echo "sysctl $*" >> "${SYSCTL_LOG:-/dev/null}"
+        _k="${1%%=*}"; _k="${_k##*.}"
+        case " ${MOCK_SYSCTL_FAIL:-} " in *" $_k "*) echo "sysctl: $_k: Operation not permitted" >&2; exit 1 ;; esac
+        [ -z "${MOCK_SYSCTL_DIR:-}" ] || printf '%s\n' "${1#*=}" > "$MOCK_SYSCTL_DIR/$_k"
+        exit 0
+        ;;
+esac
 echo "sysctl $*" >> "${SYSCTL_LOG:-/dev/null}"
 echo "FORBIDDEN sysctl $*" >> "${FORBIDDEN_OPS_LOG:-/dev/null}"
 exit 0
@@ -267,6 +290,9 @@ sandbox() {
         IFACE_LOG="$d/iface.log" ROUTE_LOG="$d/route.log" SYSCTL_LOG="$d/sysctl.log" \
         HOSTNAME_LOG="$d/hostname.log" PFCTL_LOG="$d/pfctl.log" \
         XML_ED_LOG="$d/xmled.log" PFSSH_LOG="$d/pfssh.log" FORBIDDEN_OPS_LOG="$d/forbidden.log"
+    mkdir -p "$d/sysctl"
+    unset MOCK_SYSCTL_FAIL 2>/dev/null || true
+    export MOCK_SYSCTL_DIR="$d/sysctl"
     netmock_patch_tree "$d" "$SRC_DIR" "$CONTEXT_ONLY" "$MOCK_BIN" "$MOCK_BIN:/usr/bin:/bin" || return 1
 }
 
@@ -330,10 +356,11 @@ BRIDGE0=' ETH1 , ETH2 '"
         echo "t01 ownership file mismatch: $(cat "$BRIDGES_FILE" 2>/dev/null)"; return 1
     fi
 
-    # No reload (restartallwan/rc.reload_all), no sysctl, no filter rules, live bridge created.
+    # No reload (restartallwan/rc.reload_all), no filter rules, live bridge created; the only
+    # sysctl writes and items are the own bridge filtering ones (pfil_bridge=1 before pfil_member=0).
     if grep -qE 'restartallwan|rc\.reload_all' "$PFSSH_LOG" 2>/dev/null \
-        || [ "$(count_lines "$SYSCTL_LOG")" -ne 0 ] \
-        || [ "$(xsel 'count(//sysctl)' "$xml_file")" != "0" ] \
+        || [ "$(cat "$SYSCTL_LOG" 2>/dev/null)" != "$BRF_WRITES" ] \
+        || [ "$(brf_items "$xml_file")" != "$BRF_OWN_ITEMS" ] \
         || [ "$(xsel 'count(//filter)' "$xml_file")" != "0" ] \
         || ! grep -q '\[INFO\].*Created live bridge BRIDGE0' "$LOG"; then
         echo "t01 side-effect or live-create INFO mismatch"; return 1
@@ -344,10 +371,12 @@ BRIDGE0=' ETH1 , ETH2 '"
     _bmd5=$(file_md5 "$BRIDGES_FILE")
     : > "$XML_ED_LOG"
     : > "$PFSSH_LOG"
+    : > "$SYSCTL_LOG"
     run_ctx || return 1
     if [ "$(file_md5 "$xml_file")" != "$_xmd5" ] \
         || [ "$(file_md5 "$BRIDGES_FILE")" != "$_bmd5" ] \
         || [ "$(count_lines "$XML_ED_LOG")" -ne 0 ] \
+        || [ "$(count_lines "$SYSCTL_LOG")" -ne 0 ] \
         || [ "$(count_lines "$PFSSH_LOG")" -ne 0 ]; then
         echo "t01 repeat not strictly idempotent"; return 1
     fi
@@ -1216,7 +1245,155 @@ ETH1_MASK='255.255.255.0'"
     fi
 }
 
-run_case 1  "Создание BRIDGE0 (RSTP=YES по умолчанию), владение 0644, без reload/sysctl, повтор UNCHANGED" t01
+# ---------------------------------------------------------------- bridge filtering (contract v1)
+BRF_D='pfcontext bridge filtering'
+BRF_OWN_ITEMS="net.link.bridge.pfil_bridge=1|$BRF_D
+net.link.bridge.pfil_member=0|$BRF_D"
+BRF_WRITES='sysctl net.link.bridge.pfil_bridge=1
+sysctl net.link.bridge.pfil_member=0'
+# Items of /pfsense/sysctl in document order as "tunable=value|descr". Args: $1 - XML file.
+brf_items() { "$REAL_XMLSTARLET" sel -t -m '/pfsense/sysctl/item' -v 'tunable' -o '=' -v 'value' -o '|' -v 'descr' -n "$1" 2>/dev/null || true; }
+BRF_CTX="NETWORK='YES'
+ETH0_MAC='02:00:00:00:00:11'
+ETH0_IP='192.168.1.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='lan'
+ETH1_MAC='02:00:00:00:00:22'
+ETH2_MAC='02:00:00:00:00:33'
+BRIDGE0='ETH1,ETH2'"
+BRF_LAN='    <lan><descr>LAN</descr><enable/><if>vtnet0</if><spoofmac>02:00:00:00:00:11</spoofmac><ipaddr>192.168.1.10</ipaddr><subnet>24</subnet></lan>'
+# A log line matching $1 (grep -E) exists and appears at most once per pass ([RUN:id]; a
+# re-run inside the same invocation is a pass of its own). Args: $1 - pattern, $2 - log. Returns: 0/1.
+brf_once_per_pass() {
+    _bop=$(grep -E "$1" "$2" 2>/dev/null | sed -n 's/.*\[RUN:\([^]]*\)\].*/\1/p')
+    [ -n "$_bop" ] && [ -z "$(printf '%s\n' "$_bop" | sort | uniq -d)" ]
+}
+# sysctl section with the given items ("tunable|value|descr" args). Output: XML text.
+brf_section() {
+    printf '  <sysctl>\n'
+    for _bs in "$@"; do
+        printf '    <item><tunable>%s</tunable><value>%s</value><descr>%s</descr></item>\n' "${_bs%%|*}" "$(printf '%s' "${_bs#*|}" | cut -d'|' -f1)" "${_bs##*|}"
+    done
+    printf '  </sysctl>'
+}
+
+# ---------------------------------------------------------------- 16
+# Bridge filtering in config.xml (contract v1, cases 1-5): foreign bridge or admin item -> one WARN
+# and no item; both own present -> UNCHANGED; one present -> the other added; --early writes XML
+# only; PF_CONTEXT=NO and NETWORK!=YES add nothing; an upgrade adds the items without any reload;
+# a repeat run changes nothing.
+t16() {
+    _other="net.inet.ip.forwarding|1|admin forwarding"
+    # Case 1: no own bridge in the result (BRIDGE0 rejected: the same NIC twice) -> nothing.
+    sandbox t16a || return 1
+    write_ctx "$(printf '%s\n' "$BRF_CTX" | sed "s/^BRIDGE0=.*/BRIDGE0='ETH1,ETH1'/")"
+    run_ctx || return 1
+    if [ "$(xsel 'count(//sysctl)' "$xml_file")" != "0" ] || grep -q 'Bridge filtering\|bridge filtering' "$LOG" \
+        || [ "$(count_lines "$SYSCTL_LOG")" -ne 0 ]; then
+        echo "t16a items without an own bridge"; return 1
+    fi
+    # Case 2: foreign bridge present -> own bridge created, no item, one WARN naming it.
+    sandbox t16b "$BRF_LAN
+    <opt8><descr>OPT8</descr><enable/><if>vtnet8</if><spoofmac>02:00:00:00:00:88</spoofmac></opt8>
+    <opt9><descr>OPT9</descr><enable/><if>vtnet9</if><spoofmac>02:00:00:00:00:99</spoofmac></opt9>" \
+        '  <bridges><bridged><members>opt8,opt9</members><descr>Admin Bridge</descr><bridgeif>bridge0</bridgeif></bridged></bridges>' || return 1
+    add_nic "$d/net" vtnet8 "02:00:00:00:00:88"
+    add_nic "$d/net" vtnet9 "02:00:00:00:00:99"
+    write_ctx "$BRF_CTX"
+    run_ctx || return 1
+    if [ "$(xsel "count(//bridges/bridged[bridgeif='bridge1'])" "$xml_file")" != "1" ] \
+        || [ "$(xsel 'count(//sysctl/item)' "$xml_file")" != "0" ] \
+        || ! brf_once_per_pass '\[WARN\].*Bridge filtering not switched to the bridge interface: foreign bridge bridge0 present' "$LOG" \
+        || [ "$(count_lines "$SYSCTL_LOG")" -ne 0 ]; then
+        echo "t16b foreign bridge"; grep -i "filtering" "$LOG"; cat "$SYSCTL_LOG" 2>/dev/null; return 1
+    fi
+    # Case 3: an admin item for either tunable -> nothing changed, one WARN naming the tunable.
+    for _k in member mixed; do
+        case "$_k" in
+            member) _sec=$(brf_section "$_other" "net.link.bridge.pfil_member|1|admin") ; _name='pfil_member)' ;;
+            mixed) _sec=$(brf_section "net.link.bridge.pfil_bridge|1|$BRF_D" "net.link.bridge.pfil_member|0|mine") ; _name='(net.link.bridge.pfil_member)' ;;
+        esac
+        sandbox "t16c_$_k" "" "$_sec" || return 1
+        _before=$(brf_items "$xml_file")
+        write_ctx "$BRF_CTX"
+        run_ctx || return 1
+        if [ "$(xsel 'count(//bridges/bridged)' "$xml_file")" != "1" ] || [ "$(brf_items "$xml_file")" != "$_before" ] \
+            || ! brf_once_per_pass '\[WARN\].*Bridge filtering not switched.*admin kept' "$LOG" \
+            || ! grep -qF "$_name" "$LOG" || grep -q 'admin kept (net.link.bridge.pfil_bridge' "$LOG" \
+            || [ "$(count_lines "$SYSCTL_LOG")" -ne 0 ]; then
+            echo "t16c_$_k admin item"; return 1
+        fi
+    done
+    # Case 4: both own items present (with another admin item) -> unchanged, no duplicate.
+    sandbox t16d "" "$(brf_section "$_other" "net.link.bridge.pfil_bridge|1|$BRF_D" "net.link.bridge.pfil_member|0|$BRF_D")" || return 1
+    _before=$(brf_items "$xml_file")
+    write_ctx "$BRF_CTX"
+    run_ctx || return 1
+    if [ "$(brf_items "$xml_file")" != "$_before" ] \
+        || ! grep -q '\[INFO\].*UNCHANGED.*Bridge filtering on the bridge interface already' "$LOG"; then
+        echo "t16d both own present"; return 1
+    fi
+    # Case 5: only own pfil_member present -> pfil_bridge added after the existing items.
+    sandbox t16e "" "$(brf_section "$_other" "net.link.bridge.pfil_member|0|$BRF_D")" || return 1
+    write_ctx "$BRF_CTX"
+    run_ctx || return 1
+    if [ "$(brf_items "$xml_file")" != "net.inet.ip.forwarding=1|admin forwarding
+net.link.bridge.pfil_member=0|$BRF_D
+net.link.bridge.pfil_bridge=1|$BRF_D" ] || ! grep -q 'CHANGED.*Staged bridge filtering.*(net.link.bridge.pfil_bridge=1)' "$LOG"; then
+        echo "t16e one own item"; brf_items "$xml_file"; return 1
+    fi
+    # --early: XML items in the same commit as the bridge, no sysctl call.
+    sandbox t16f || return 1
+    write_ctx "$BRF_CTX"
+    run_ctx --early || return 1
+    if [ "$(brf_items "$xml_file")" != "$BRF_OWN_ITEMS" ] || [ "$(xsel 'count(//bridges/bridged)' "$xml_file")" != "1" ] \
+        || [ "$(count_lines "$SYSCTL_LOG")" -ne 0 ]; then
+        echo "t16f early"; return 1
+    fi
+    # PF_CONTEXT=NO: nothing at all.
+    sandbox t16g || return 1
+    _md5=$(file_md5 "$xml_file")
+    write_ctx "PF_CONTEXT='NO'
+$BRF_CTX"
+    run_ctx || return 1
+    if [ "$(file_md5 "$xml_file")" != "$_md5" ] || [ "$(count_lines "$SYSCTL_LOG")" -ne 0 ]; then
+        echo "t16g PF_CONTEXT=NO"; return 1
+    fi
+    # Upgrade: an own bridge from an older version without the items. NETWORK=NO adds nothing;
+    # NETWORK=YES adds both, no interface reload, <interfaces> unchanged; a repeat run is unchanged.
+    sandbox t16h || return 1
+    write_ctx "$BRF_CTX"
+    run_ctx || return 1
+    "$REAL_XMLSTARLET" ed -L -d '/pfsense/sysctl' "$xml_file" || return 1
+    printf '0\n' > "$d/sysctl/pfil_bridge"; printf '1\n' > "$d/sysctl/pfil_member"
+    : > "$SYSCTL_LOG"
+    write_ctx "$(printf '%s\n' "$BRF_CTX" | sed "s/^NETWORK=.*/NETWORK='NO'/")"
+    run_ctx || return 1
+    if [ "$(xsel 'count(//sysctl)' "$xml_file")" != "0" ] || [ "$(count_lines "$SYSCTL_LOG")" -ne 0 ]; then
+        echo "t16h NETWORK=NO added items"; return 1
+    fi
+    _ifs=$("$REAL_XMLSTARLET" sel -t -c '/pfsense/interfaces' "$xml_file")
+    _bridges=$("$REAL_XMLSTARLET" sel -t -c '/pfsense/bridges' "$xml_file")
+    : > "$PFSSH_LOG"
+    write_ctx "$BRF_CTX"
+    run_ctx || return 1
+    if [ "$(brf_items "$xml_file")" != "$BRF_OWN_ITEMS" ] \
+        || [ "$("$REAL_XMLSTARLET" sel -t -c '/pfsense/interfaces' "$xml_file")" != "$_ifs" ] \
+        || [ "$("$REAL_XMLSTARLET" sel -t -c '/pfsense/bridges' "$xml_file")" != "$_bridges" ] \
+        || grep -qE 'restartallwan|rc\.reload_all' "$PFSSH_LOG" 2>/dev/null \
+        || [ "$(cat "$SYSCTL_LOG")" != "$BRF_WRITES" ]; then
+        echo "t16h upgrade"; return 1
+    fi
+    _md5=$(file_md5 "$xml_file")
+    : > "$XML_ED_LOG"; : > "$SYSCTL_LOG"
+    run_ctx || return 1
+    if [ "$(file_md5 "$xml_file")" != "$_md5" ] || [ "$(count_lines "$XML_ED_LOG")" -ne 0 ] \
+        || [ "$(count_lines "$SYSCTL_LOG")" -ne 0 ]; then
+        echo "t16h repeat"; return 1
+    fi
+}
+
+run_case 1  "Создание BRIDGE0 (RSTP=YES по умолчанию), владение 0644, без reload, sysctl только фильтрация моста, повтор UNCHANGED" t01
 run_case 2  "BRIDGEn_RSTP (NO/Yes/неверный->WARN+YES), сохранение optM, правил и прочих полей bridged" t02
 run_case 3  "Режим --early, откат intent при NOT_SAVED, сверка intent/confirmed при старте" t03
 run_case 4  "Разбор и шлюзы: NETWORK!=YES, BRIDGE11 WARN, синтаксис, ETHx_IP игнор с WARN, отклонённый мост не ломает план" t04
@@ -1230,6 +1407,7 @@ run_case 11 "Очистка BRIDGE* и NETWORK в _ctx_exec_rerun перед п�
 run_case 12 "Защита PFCTX_BRIDGES_FILE в _pfctx_ctl_vars и отказ при симлинке без порчи цели" t12
 run_case 13 "Блокер 1: выбор роли участника (ручной VLAN, противоречие if/spoofmac, роль без spoofmac -> отказ без правки)" t13
 run_case 14 "Блокер 2: неуникальный bridgeif и дубль записи владения -> отказ, чужой bridged не трогается" t14
+run_case 16 "Фильтрация на интерфейсе моста в config.xml: чужой мост/tunable админа - WARN, свои есть/одного нет, --early, PF_CONTEXT=NO, NETWORK, обновление без reload, повтор" t16
 run_case 15 "Блокер 3: ошибка чтения //bridges/bridged -> fail-closed (rc!=0, WARN, opt1 не получает IP)" t15
 run_cases_wait
 

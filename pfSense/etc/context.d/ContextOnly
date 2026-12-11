@@ -4924,7 +4924,169 @@ EOF
     return 0
 }
 
+# ---- Bridge filtering on the bridge interface (contract v1) ----
+# Own items (config.xml /pfsense/sysctl/item): exactly tunable, value and descr, descr exactly
+# $_PFCTX_BRF_DESCR; pfil_bridge=1 and pfil_member=0. Any other item for either tunable is the
+# admin's and is never changed. pfSense applies the items at boot (System Tunables). The same
+# descr literal is used by pfcontext-golden-image, which removes the own items from an image.
+_PFCTX_BRF_DESCR="pfcontext bridge filtering"
+_PFCTX_BRF_OWN="count(*)=3 and count(tunable)=1 and count(value)=1 and count(descr)=1 and descr='${_PFCTX_BRF_DESCR}'"
+_PFCTX_BRF_OWN_BR="/pfsense/sysctl/item[${_PFCTX_BRF_OWN} and tunable='net.link.bridge.pfil_bridge' and value='1']"
+_PFCTX_BRF_OWN_MEM="/pfsense/sysctl/item[${_PFCTX_BRF_OWN} and tunable='net.link.bridge.pfil_member' and value='0']"
+
+# Keep or add the own bridge filtering items in $backup_xml_file (the same atomic commit as the
+# bridges), early and normal run. Only with an own bridge in the result; never with a foreign
+# bridge or an admin item for either tunable. Never sets RC_RELOAD_IFACE and never touches
+# <interfaces>. Uses: _br_active, _br_file_ok, _br_owned_rows, _br_pending_commits, NETWORK,
+# backup_xml_file. Returns: 0.
+_ctx_brf_xml_apply() {
+    [ "${_br_active:-0}" -eq 1 ] && [ "${_br_file_ok:-0}" -eq 1 ] && [ "${NETWORK:-}" = "YES" ] || return 0
+    [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ] || return 0
+    # Own bridges: confirmed ones and the ones staged in this run (not foreign). Only an own bridge
+    # that BRIDGEn of this run accepted (staged or already matching) switches the filtering; a
+    # rejected one or one no longer in the context changes nothing.
+    _bfx_own=""
+    while IFS='|' read -r _bfx_n _bfx_id _bfx_bif _bfx_rest; do
+        [ -n "${_bfx_bif:-}" ] || continue
+        _bfx_own="${_bfx_own}${_bfx_own:+
+}${_bfx_bif}|pfcontext BRIDGE${_bfx_n} #${_bfx_id}"
+    done <<EOF
+${_br_owned_rows:-}
+${_br_pending_commits:-}
+EOF
+    _bfx_acc=""
+    while IFS='|' read -r _bfx_n _bfx_id _bfx_bif _bfx_rest; do
+        [ -n "${_bfx_bif:-}" ] || continue
+        _bfx_acc="${_bfx_acc}${_bfx_acc:+
+}${_bfx_bif}|pfcontext BRIDGE${_bfx_n} #${_bfx_id}"
+    done <<EOF
+${_br_live_candidates:-}
+EOF
+    [ -n "$_bfx_acc" ] || return 0
+    if ! _bfx_rows=$(xml sel -t -v "count(//bridges/bridged)" -n -m "//bridges/bridged" \
+        -v "normalize-space(bridgeif)" -o "|" -v "normalize-space(descr)" -n "$backup_xml_file" 2>/dev/null); then
+        pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "Bridge filtering: cannot read the bridges of $backup_xml_file; System Tunables left as they are"
+        return 0
+    fi
+    _bfx_has_own=0
+    _bfx_foreign=""
+    _bfx_first=1
+    while IFS= read -r _bfx_row; do
+        if [ "$_bfx_first" -eq 1 ]; then _bfx_first=0; continue; fi
+        [ -n "$_bfx_row" ] || continue
+        _bfx_hit=0
+        while IFS= read -r _bfx_o; do
+            [ "$_bfx_o" = "$_bfx_row" ] && { _bfx_hit=1; break; }
+        done <<EOF
+$_bfx_own
+EOF
+        if [ "$_bfx_hit" -eq 0 ]; then
+            _bfx_foreign="${_bfx_foreign}${_bfx_foreign:+ }${_bfx_row%%|*}"
+            continue
+        fi
+        while IFS= read -r _bfx_o; do
+            [ "$_bfx_o" = "$_bfx_row" ] && { _bfx_has_own=1; break; }
+        done <<EOF
+$_bfx_acc
+EOF
+    done <<EOF
+$_bfx_rows
+EOF
+    # 1. No accepted own bridge in the resulting config.xml: nothing is added or removed.
+    [ "$_bfx_has_own" -eq 1 ] || return 0
+    # 2. A foreign bridge: the switch is global and would move its filtering too.
+    if [ -n "$_bfx_foreign" ]; then
+        pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "Bridge filtering not switched to the bridge interface: foreign bridge ${_bfx_foreign} present"
+        return 0
+    fi
+    _bfx_cnt=$(xml sel -t -v "count(/pfsense/sysctl)" -o "|" \
+        -v "count(/pfsense/sysctl/item[normalize-space(tunable)='net.link.bridge.pfil_bridge' and not(${_PFCTX_BRF_OWN} and tunable='net.link.bridge.pfil_bridge' and value='1')])" -o "|" \
+        -v "count(/pfsense/sysctl/item[normalize-space(tunable)='net.link.bridge.pfil_member' and not(${_PFCTX_BRF_OWN} and tunable='net.link.bridge.pfil_member' and value='0')])" -o "|" \
+        -v "count(${_PFCTX_BRF_OWN_BR})" -o "|" -v "count(${_PFCTX_BRF_OWN_MEM})" \
+        "$backup_xml_file" 2>/dev/null || echo err)
+    case "$_bfx_cnt" in
+        [01]\|[0-9]*\|[0-9]*\|[0-9]*\|[0-9]*) ;;
+        *)
+            pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "Bridge filtering: cannot read the System Tunables of $backup_xml_file or more than one <sysctl> section; left as they are"
+            return 0
+            ;;
+    esac
+    _bfx_sec="${_bfx_cnt%%|*}"; _bfx_cnt="${_bfx_cnt#*|}"
+    _bfx_abr="${_bfx_cnt%%|*}"; _bfx_cnt="${_bfx_cnt#*|}"
+    _bfx_amem="${_bfx_cnt%%|*}"; _bfx_cnt="${_bfx_cnt#*|}"
+    _bfx_obr="${_bfx_cnt%%|*}"; _bfx_omem="${_bfx_cnt#*|}"
+    # 3. The admin's own value for either tunable is kept.
+    if [ "$_bfx_abr" != "0" ] || [ "$_bfx_amem" != "0" ]; then
+        _bfx_names=""
+        [ "$_bfx_abr" = "0" ] || _bfx_names="net.link.bridge.pfil_bridge"
+        [ "$_bfx_amem" = "0" ] || _bfx_names="${_bfx_names}${_bfx_names:+, }net.link.bridge.pfil_member"
+        pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "Bridge filtering not switched to the bridge interface: System Tunables set by the admin kept (${_bfx_names})"
+        return 0
+    fi
+    # 4. Both own items present.
+    if [ "$_bfx_obr" != "0" ] && [ "$_bfx_omem" != "0" ]; then
+        pfctx_log "INFO" "ContextOnly" "UNCHANGED" 0 "Bridge filtering on the bridge interface already in $backup_xml_file (net.link.bridge.pfil_bridge=1, net.link.bridge.pfil_member=0)"
+        return 0
+    fi
+    # 5. Add the missing own items, pfil_bridge first.
+    set -- -L
+    [ "$_bfx_sec" != "0" ] || set -- "$@" -s "/pfsense" -t elem -n "sysctl" -v ""
+    _bfx_added=""
+    for _bfx_pair in "pfil_bridge|1|${_bfx_obr}" "pfil_member|0|${_bfx_omem}"; do
+        _bfx_t="${_bfx_pair%%|*}"; _bfx_r="${_bfx_pair#*|}"
+        _bfx_v="${_bfx_r%%|*}"; _bfx_have="${_bfx_r#*|}"
+        [ "$_bfx_have" = "0" ] || continue
+        set -- "$@" -s "/pfsense/sysctl" -t elem -n "item" -v "" \
+            -s "/pfsense/sysctl/item[last()]" -t elem -n "tunable" -v "net.link.bridge.${_bfx_t}" \
+            -s "/pfsense/sysctl/item[last()]" -t elem -n "value" -v "$_bfx_v" \
+            -s "/pfsense/sysctl/item[last()]" -t elem -n "descr" -v "$_PFCTX_BRF_DESCR"
+        _bfx_added="${_bfx_added}${_bfx_added:+, }net.link.bridge.${_bfx_t}=${_bfx_v}"
+    done
+    _bfx_tmp=$(umask 077 && mktemp "${TMPDIR:-/tmp}/pfctx_brf_xml.XXXXXX" 2>/dev/null) || _bfx_tmp=""
+    if [ -z "$_bfx_tmp" ] || ! cp "$backup_xml_file" "$_bfx_tmp" 2>/dev/null \
+        || ! xml ed "$@" "$_bfx_tmp" >/dev/null 2>&1 \
+        || [ "$(xml sel -t -v "count(${_PFCTX_BRF_OWN_BR}) > 0 and count(${_PFCTX_BRF_OWN_MEM}) > 0" "$_bfx_tmp" 2>/dev/null)" != "true" ] \
+        || ! mv -f "$_bfx_tmp" "$backup_xml_file" 2>/dev/null; then
+        [ -z "$_bfx_tmp" ] || rm -f "$_bfx_tmp" 2>/dev/null || true
+        pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "Bridge filtering: failed staging System Tunables in $backup_xml_file; left as they are"
+        return 0
+    fi
+    pfctx_log "INFO" "ContextOnly" "CHANGED" 0 "Staged bridge filtering on the bridge interface in $backup_xml_file (${_bfx_added})"
+    return 0
+}
+
+# Normal run only, after a successful commit: when config.xml holds both own items, set the live
+# values that differ, pfil_bridge=1 before pfil_member=0 (never both 0). A sysctl failure is one
+# WARN; config.xml is kept and the next run retries. Uses: _ctx_early, NETWORK, XML_COMMIT_STATE,
+# xml_file. Returns: 0.
+_ctx_brf_live_apply() {
+    [ "${_ctx_early:-0}" -eq 0 ] && [ "${NETWORK:-}" = "YES" ] || return 0
+    [ "${XML_SYNC_FAILED:-NO}" != "YES" ] || return 0
+    case "${XML_COMMIT_STATE:-}" in
+        SAVED|UNCHANGED) ;;
+        *) return 0 ;;
+    esac
+    [ "$(xml sel -t -v "count(${_PFCTX_BRF_OWN_BR}) > 0 and count(${_PFCTX_BRF_OWN_MEM}) > 0" "$xml_file" 2>/dev/null)" = "true" ] || return 0
+    _bfl_set=""
+    for _bfl_pair in pfil_bridge=1 pfil_member=0; do
+        _bfl_name="net.link.bridge.${_bfl_pair%%=*}"
+        _bfl_want="${_bfl_pair#*=}"
+        _bfl_cur=$(sysctl -n "$_bfl_name" 2>/dev/null | tr -d '[:space:]') || _bfl_cur=""
+        [ "$_bfl_cur" != "$_bfl_want" ] || continue
+        if ! sysctl "${_bfl_name}=${_bfl_want}" >/dev/null 2>&1; then
+            pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "Bridge filtering: failed setting ${_bfl_name}=${_bfl_want} live (was ${_bfl_cur:-unknown}); config.xml kept, the next run retries"
+            return 0
+        fi
+        _bfl_set="${_bfl_set}${_bfl_set:+, }${_bfl_name}=${_bfl_want}"
+    done
+    if [ -n "$_bfl_set" ]; then
+        pfctx_log "INFO" "ContextOnly" "CHANGED" 0 "Bridge filtering switched to the bridge interface live (${_bfl_set})"
+    fi
+    return 0
+}
+
 _ctx_br_xml_apply
+_ctx_brf_xml_apply
 # Early mode: the gateway that the WAN will really use (also an inherited one) must be enabled
 # and on-link for the planned WAN address; otherwise nothing is written.
 if [ "${_ctx_early:-0}" -eq 1 ] && [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ] \
@@ -5085,6 +5247,7 @@ if [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${PASSWORD_SYNC_FAILED:-NO}" != "
 fi
 _ctx_lan_gw_live_apply
 _ctx_br_live_apply
+_ctx_brf_live_apply
 pfctx_net_gw_checkpoint "before_finish" >/dev/null
 # 4. SSH module for adding an SSH key
 # shellcheck disable=SC1091

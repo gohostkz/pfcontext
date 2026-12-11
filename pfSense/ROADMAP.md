@@ -4,12 +4,12 @@ Status of the work on `pfcontext` for pfSense CE 2.9.x (FreeBSD 16 amd64). Work 
 
 Statuses: **done** (released), **in progress**, **open** (known, not done), **planned**, **declined** (the owner decided not to do it; kept for reference).
 
-## 1. Current state (2026-12-11)
+## 1. Current state (2026-12-12)
 
 | Item | State |
 | --- | --- |
-| Version | `0.6.0` (release `v0.6.0` from `main`); pre-releases are made from `builds`; update this row at every release |
-| Automated tests | 636 passed, 0 failed, 0 skipped (`FAIL_ON_SKIP=1 REQUIRE_REAL_XMLSTARLET=1 sh tests/run.sh`; Linux, mocked FreeBSD tools) |
+| Version | `0.6.1` (branch `builds`, not released); the latest release is `v0.6.0` from `main`; pre-releases are made from `builds`; update this row at every release |
+| Automated tests | 641 passed, 0 failed, 0 skipped (`FAIL_ON_SKIP=1 REQUIRE_REAL_XMLSTARLET=1 sh tests/run.sh`; Linux, mocked FreeBSD tools) |
 | Run on pfSense CE 2.9.2 | by version in [section 5](#5-verification-by-version); a bridge (`BRIDGEn`) was created on pfSense only at boot with RSTP `YES` (0.6.0 code); the whole test suite does not run there |
 | Not yet checked on pfSense | the open native checks in [section 3](#3-open-work-by-what-blocks-it) |
 
@@ -42,6 +42,7 @@ Statuses: **done** (released), **in progress**, **open** (known, not done), **pl
 | 0.5.13 | Stages 5 and 6: bridges `BRIDGEn` (design, validation, creation at boot and live, golden image) | no (automated tests only); `--all` with a bridge fails on pfSense, fixed in 0.5.14 |
 | 0.5.14 | `golden-image --all` removes the bridge records without a multi-line awk `-v` (pfSense awk) | partly (one VM with one NIC; bridges not created) |
 | 0.6.0 | `ResizeZfs`: no error when a ZFS pool did not grow after a partition growth but trails the partition by at most max(1 GiB, 1/32) | partly (the 0.6.0 code installed, boots and runs on a full disk; the changed branch not run: the disk growth did not reach the VM) |
+| 0.6.1 | Own bridges filtered on the bridge interface (System Tunables written with the bridge); `golden-image --all` removes them | partly (live run, cold boot and `--check` on one VM; traffic through the bridge not tested) |
 
 ## 3. Open work, by what blocks it
 
@@ -49,7 +50,7 @@ A native check is a run on pfSense of code that is implemented and covered by au
 
 ### 3.1 Needs a VM with extra NICs, a clone or a template
 
-- [ ] **Bridges, native check (0.5.13; a bridge at boot with RSTP `YES` passed on pfSense with the 0.6.0 code, 2026-12-11, section 5):** RSTP `NO`, live creation (`pfctxBridgeCreate`, the `ifconfig bridgeN` output, `filter_configure()`), the same-name race with a bridge made in the web GUI, a cold boot without a member NIC, `pfcontext-golden-image --all`, whether a context update alone starts a run. Needs two extra NICs in separate isolated networks.
+- [ ] **Bridges, native check (0.5.13; a bridge at boot with RSTP `YES` passed on pfSense with the 0.6.0 code, 2026-12-11; the 0.6.1 bridge filtering tunables live and at boot, 2026-12-11; section 5):** traffic through the bridge with the filtering of 0.6.1 (a block rule and a pass rule on the bridge interface), the warnings with a foreign bridge and with tunables of the administrator, `pfcontext-golden-image --all` removing the tunables, RSTP `NO`, live creation (`pfctxBridgeCreate`, the `ifconfig bridgeN` output, `filter_configure()`), the same-name race with a bridge made in the web GUI, a cold boot without a member NIC, `pfcontext-golden-image --all`, whether a context update alone starts a run. Needs two extra NICs in separate isolated networks.
 - [ ] **`WAN_IF`/`LAN_IF` (0.4.45, 0.5.03):** explicit values that move one role, Realtek ↔ VirtIO, `ETH50`, the `hwaddr` path with an applied `spoofmac`, a hot-removed adapter.
 - [ ] **Early network context (0.5.02):** a clone without the CD-ROM, a DHCP segment, an image configured before 0.5.02. On the 0.5.08 clone `cd0` was readable at the early step (about 1 s) and a second boot changed nothing; the first console menu is correct only if the CD-ROM is readable when the hook runs.
 - [ ] **`pfcontext-golden-image` (0.5.01):** the certificate and SSH host keys of two clones compared; a real `--all` on a template that was rebooted once (on a rebooted VM with the package only upgraded, 2026-12-09, `--check` and `--all --dry-run` refused as expected). Not implemented: the `hostid`/Netgate identifier.
@@ -113,6 +114,8 @@ Stage 3 (`PF_CONTEXT`) is done in 0.5.09, stage 4 (`PF_CONTEXT_LOG_LEVEL`) in 0.
 
 Newest first. What a release changed is in [CHANGELOG.md](CHANGELOG.md); this section says what was run and where.
 
+- Automated tests on 0.6.1: 641 passed, 0 failed, 0 skipped.
+- pfSense CE 2.9.2, VM 185.120.79.172 (WAN, two more NICs, `BRIDGE0='ETH1,ETH2'`), a build of the 0.6.1 code (numbered 0.6.0) over 0.6.0 (2026-12-11): after the tunables set there by hand were removed and the defaults restored, a manual run wrote both tunables with the description `pfcontext bridge filtering` into `config.xml` and set the live values to `pfil_bridge=1`, `pfil_member=0`, without an interface reload, exit code 0; after a reboot pfSense had applied them from `config.xml`, the early step and the boot run found them in place, boot state `COMPLETED`, no errors or warnings. `pfcontext-golden-image --check` reported the two own items for removal (it also refused because a user rule references the bridge interface, as designed). Not run: traffic through the bridge, the foreign-bridge and administrator cases, `--all`.
 - Automated tests on 0.6.0: 636 passed, 0 failed, 0 skipped.
 - pfSense CE 2.9.2, the VM of the 0.5.14 check below, with a build of the 0.6.0 code (numbered 0.5.14) installed over 0.5.14 with `env PKG_UPGRADE=true pkg-static add -f` (2026-12-11): `config.xml`, the SSH host key and the web GUI certificate unchanged; `ResizeZfs` by hand and at two boots on a full disk: `UNCHANGED`, boot state `COMPLETED`. The changed branch (a partition growth of 1 MiB or more without pool growth) did not run: the 4 MiB growth of the disk did not reach the VM. With two more NICs and `BRIDGE0='ETH1,ETH2'` (RSTP default `YES`) a cold boot: the early step wrote the bridge into `config.xml` (members `opt1`,`opt2`, RSTP on both), pfSense created `bridge0` at boot, the boot run and a later run found the record and the live bridge matching, no errors or warnings, the record in `/etc/context.d/bridges` `confirmed`, WAN unchanged. `PFCTL` changed by the context from `0` to `1` on the running VM: the next run enabled `pf` and the watchdog stopped disabling it. A user rule on the bridge interface with the bridge subnet as source was not generated by pfSense (no address on the bridge) and would not be used with the default tunables (section 6); traffic through the bridge was not tested.
 - pfSense CE 2.9.2 with 0.5.14 (one VM with one NIC, the public WAN; installed, prepared with `pfcontext-golden-image`, then started as a clone, 2026-12-10; read-only check): all 23 package files present, `pkg check -s` clean, both lines in `/etc/rc.custom_boot_early`. The early step wrote the WAN address, gateway and DNS from the context; the web GUI certificate was replaced (the image had no SSH host keys to replace); `--verify-clone` passed; five later runs ended with exit code 0 and changed nothing except `SSH_ENABLE` turned on by the context; `--check` refused as expected on a clone. The first boot logged a false `ResizeZfs` error (section 3.2).
@@ -144,7 +147,7 @@ Newest first. What a release changed is in [CHANGELOG.md](CHANGELOG.md); this se
 
 ## 6. Known limitations
 
-- Firewall rules for bridged traffic are pfSense's: with the default tunables (`net.link.bridge.pfil_member=1`, `pfil_bridge=0`) pfSense filters on the member interfaces, not on the assigned bridge interface; a rule whose source or destination is the subnet of a bridge without an address is not generated. pfcontext does not change either.
+- Filtering of bridged traffic: since 0.6.1 an own bridge switches the global tunables to the bridge interface (`pfil_bridge=1`, `pfil_member=0`, CONTEXT.md 3.6), so the bridge is closed by the default deny rule until rules are added on the bridge interface; rules whose source or destination is the subnet of a bridge without an address are not generated by pfSense. With a bridge not owned by pfcontext, or tunables set by the administrator, pfcontext leaves the pfSense defaults (filtering on the member interfaces) and warns.
 - Bridges: checking that `bridgeN` does not exist and creating it are not one atomic step; a bridge with the same name made in the web GUI at that moment could be replaced. Removing a bridge by omitting `BRIDGEn` is not implemented; a change of members or RSTP is written to `config.xml` and needs a reboot. A cold boot without the NIC of a member role can still stop at the interface assignment prompt, as for a bridge made by hand.
 - LAN gateway without WAN: if the LAN subnet changes without a new gateway and the links to the old, now unreachable `LANGW` cannot be removed (a `config.xml` read or write error), the new address is saved, the links stay and a warning is logged. On a running VM whose default route goes through LAN, the subnet change itself can be refused as for WAN below.
 - A VM without a `wan` role logs a warning on a run that the WAN `blockpriv`/`blockbogons` settings were skipped.

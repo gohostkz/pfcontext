@@ -2,6 +2,10 @@
 
 Short history of pfcontext. Versions 0.4.02–0.4.26 were experimental development builds without customer installations; upgrade compatibility is guaranteed only starting from the first published stable release.
 
+## [0.6.1] - 2026-12-12
+- Own bridges `BRIDGEn` are now filtered on the bridge interface: with an accepted own bridge pfcontext writes the System Tunables `net.link.bridge.pfil_bridge=1` and `net.link.bridge.pfil_member=0` (description `pfcontext bridge filtering`) into `config.xml` in the same write as the bridge, and a normal run sets the live values that differ, `pfil_bridge` first. Bridged traffic then follows the rules of the bridge interface instead of the member interfaces; until rules are added there the bridge stays closed by the default deny rule. Nothing is changed, with one warning, when the VM has a bridge not owned by pfcontext or when either tunable is already set by the administrator. Removing `BRIDGEn` from the context leaves the tunables. Details: `CONTEXT.md` 3.6.
+- `pfcontext-golden-image --all` removes these tunables with the own bridges (also when no own bridge is left); tunables of the administrator stay. `--check` reports them.
+
 ## [0.6.0] - 2026-12-11
 - Fixed: on ZFS, when the root partition grew by 1 MiB or more and `zpool online -e` added nothing (seen on the first boot of a clone: about 4 MiB), `ResizeZfs` logged `zpool_size_not_increased` as an error and left the boot state `PARTIAL`; the queue retry then reported the pool at full size. Now, when the pool does not grow and `expandsize` is 0 before and after, a pool that trails its partition by at most max(1 GiB, 1/32 of the partition) counts as full (`UNCHANGED`); a larger gap is still an error and is retried when growth was expected (a partition growth of 1 MiB or more, or a resumed run). Inside that gap no retry is queued: after the one short retry of `zpool online -e` within the run, a growth the pool has not taken yet waits for the next event or boot. UFS is unchanged.
 

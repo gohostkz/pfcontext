@@ -63,6 +63,7 @@ case "${MOCK_CP_MODE:-ok}" in
 esac
 [ -n "$pw" ] || exit 1
 xml sel -t -v "count(//bridges/bridged)" "$PFCTX_XML_FILE" > "$MOCK_DIR/cp.bridges"
+xml sel -t -v "count(//sysctl/item)" "$PFCTX_XML_FILE" > "$MOCK_DIR/cp.items"
 cp "$PFCTX_XML_FILE" "$(dirname "$PFCTX_XML_FILE")/backup/config-cp.xml"
 xml ed -L -u "//user[name='admin']/bcrypt-hash" -v '$2y$10$ZZZZZZZZZZZZZZZZZZZZZuK5Rr4mAmKQmTfBu1eQXqJ0nYKPyU2eO' "$PFCTX_XML_FILE" || exit 1
 xml ed -L -u "/pfsense/revision/username" -v "(system)" -u "/pfsense/revision/description" -v "password changed" "$PFCTX_XML_FILE" || exit 1
@@ -1106,6 +1107,104 @@ line2"
         && [ -z "$(find "$S/tmp" -mindepth 1 2>/dev/null)" ] || { echo "multi"; return 1; }
 }
 
+# ---------------------------------------------------------------- 33-35: bridge filtering tunables
+BRF_DESCR='pfcontext bridge filtering'
+# Add sysctl items. Args: "tunable|value|descr" each; descr "-" adds an extra child. Returns: 0.
+brf_add() {
+    [ "$(br_count '/pfsense/sysctl')" != 0 ] || xml ed -L -s /pfsense -t elem -n sysctl -v "" "$S/conf/config.xml"
+    for _ba in "$@"; do
+        _ba_t="${_ba%%|*}"; _ba_r="${_ba#*|}"; _ba_v="${_ba_r%%|*}"; _ba_d="${_ba_r#*|}"
+        set -- -s /pfsense/sysctl -t elem -n item -v "" \
+            -s '/pfsense/sysctl/item[last()]' -t elem -n tunable -v "$_ba_t" \
+            -s '/pfsense/sysctl/item[last()]' -t elem -n value -v "$_ba_v"
+        if [ "$_ba_d" = "-" ]; then
+            set -- "$@" -s '/pfsense/sysctl/item[last()]' -t elem -n descr -v "$BRF_DESCR" \
+                -s '/pfsense/sysctl/item[last()]' -t elem -n extra -v x
+        else
+            set -- "$@" -s '/pfsense/sysctl/item[last()]' -t elem -n descr -v "$_ba_d"
+        fi
+        xml ed -L "$@" "$S/conf/config.xml"
+    done
+}
+BRF_OWN1="net.link.bridge.pfil_bridge|1|$BRF_DESCR"
+BRF_OWN2="net.link.bridge.pfil_member|0|$BRF_DESCR"
+# Admin items: other value, other descr, other tunable with the own descr, an extra child, descr with spaces.
+BRF_ADMIN1="net.link.bridge.pfil_member|1|$BRF_DESCR"
+BRF_ADMIN2="net.link.bridge.pfil_bridge|1|my filtering"
+BRF_ADMIN3="net.inet.ip.forwarding|1|$BRF_DESCR"
+BRF_ADMIN4="net.link.bridge.pfil_bridge|1|-"
+BRF_ADMIN5="net.link.bridge.pfil_member|0| $BRF_DESCR"
+brf_own() { br_count "/pfsense/sysctl/item[descr='$BRF_DESCR' and ((tunable='net.link.bridge.pfil_bridge' and value='1') or (tunable='net.link.bridge.pfil_member' and value='0')) and not(extra)]"; }
+
+# 33: own bridge with own items and admin items: --check and dry-run report and change nothing;
+# --all removes the own items in the bridge write (before the password step), admin items stay.
+t33() {
+    mk_sandbox t33
+    br_add
+    brf_add "$BRF_OWN1" "$BRF_ADMIN1" "$BRF_ADMIN2" "$BRF_OWN2" "$BRF_ADMIN3" "$BRF_ADMIN4" "$BRF_ADMIN5"
+    _before=$(tree_sum)
+    gi --check
+    # shellcheck disable=SC2015 # the echo only names the failed step before return 1.
+    [ "$RC" -eq 0 ] && grep -q "own bridge filtering tunables (2 item(s) '$BRF_DESCR') will be removed" "$OUT" \
+        && [ "$(grep -c 'bridge filtering' "$OUT")" = 1 ] && [ "$_before" = "$(tree_sum)" ] || { echo "check"; return 1; }
+    gi --all --yes --dry-run
+    [ "$RC" -eq 0 ] && grep -q "Plan: remove the own bridge filtering tunables" "$OUT" \
+        && [ "$_before" = "$(tree_sum)" ] || { echo "dry"; return 1; }
+    gi --all --yes --no-poweroff
+    [ "$RC" -eq 0 ] || { echo "all rc=$RC"; cat "$OUT"; return 1; }
+    # shellcheck disable=SC2015 # the echo only names the failed step before return 1.
+    [ "$(brf_own)" = 0 ] && [ "$(br_count '//sysctl/item')" = 5 ] && [ "$(br_count '//bridges/bridged')" = 0 ] \
+        && [ "$(cat "$S/mock/cp.items")" = 5 ] && [ "$(cat "$S/mock/cp.bridges")" = 0 ] \
+        && [ "$(br_count "//sysctl/item[tunable='net.link.bridge.pfil_member' and value='1']")" = 1 ] \
+        && [ "$(br_count "//sysctl/item[descr='my filtering']")" = 1 ] \
+        && [ "$(br_count "//sysctl/item[tunable='net.inet.ip.forwarding']")" = 1 ] \
+        && [ "$(br_count '//sysctl/item[extra]')" = 1 ] \
+        && [ "$(br_count "//sysctl/item[descr=' $BRF_DESCR']")" = 1 ] \
+        && grep -q "removed 2 own bridge filtering tunable item(s)" "$OUT" || { echo "removed"; return 1; }
+    gi --all --yes --no-poweroff --keep-admin-password
+    [ "$RC" -eq 0 ] && ! grep -q 'bridge filtering' "$OUT" && [ "$(br_count '//sysctl/item')" = 5 ]
+}
+
+# 34: orphans (own items without an own bridge) are removed; admin items alone are not mentioned;
+# a refused bridge run keeps the own items too.
+t34() {
+    mk_sandbox t34
+    brf_add "$BRF_OWN2" "$BRF_ADMIN2"
+    _before=$(tree_sum)
+    gi --check
+    # shellcheck disable=SC2015 # the echo only names the failed step before return 1.
+    [ "$RC" -eq 0 ] && grep -q "own bridge filtering tunables (1 item(s)" "$OUT" && [ "$_before" = "$(tree_sum)" ] || { echo "check"; return 1; }
+    gi --all --yes --dry-run
+    [ "$RC" -eq 0 ] && grep -q "Plan: remove the own bridge filtering tunables" "$OUT" && [ "$_before" = "$(tree_sum)" ] || { echo "dry"; return 1; }
+    gi --all --yes --no-poweroff
+    # shellcheck disable=SC2015 # the echo only names the failed step before return 1.
+    [ "$RC" -eq 0 ] && [ "$(brf_own)" = 0 ] && [ "$(br_count '//sysctl/item')" = 1 ] \
+        && [ "$(br_count "//sysctl/item[descr='my filtering']")" = 1 ] && [ "$(cat "$S/mock/cp.items")" = 1 ] \
+        && grep -q "removed 1 own bridge filtering tunable item(s)" "$OUT" && ! grep -q 'removed own bridge' "$OUT" || { echo "orphan"; cat "$OUT"; return 1; }
+    # Admin items only: nothing reported, nothing removed.
+    mk_sandbox t34a
+    brf_add "$BRF_ADMIN1" "$BRF_ADMIN2" "$BRF_ADMIN4"
+    gi --check
+    # shellcheck disable=SC2015 # the echo only names the failed step before return 1.
+    [ "$RC" -eq 0 ] && ! grep -q 'bridge filtering' "$OUT" || { echo "admin check"; return 1; }
+    gi --all --yes --no-poweroff --keep-admin-password
+    [ "$RC" -eq 0 ] && ! grep -q 'bridge filtering' "$OUT" && [ "$(br_count '//sysctl/item')" = 3 ] || { echo "admin all"; return 1; }
+    # A refused bridge run removes nothing, the own items included.
+    mk_sandbox t34r
+    br_add
+    brf_add "$BRF_OWN1" "$BRF_OWN2"
+    printf '%s\n' "intent|0|0123abcd|bridge0|02:00:00:00:00:0c|02:00:00:00:00:0d" > "$S/state/bridges"
+    br_refused 'BRIDGE0.*not confirmed' && [ "$(brf_own)" = 2 ]
+}
+
+# 35: the descr literal of the own items is the same in ContextOnly and pfcontext-golden-image.
+t35() {
+    _co="$REPO_DIR/etc/context.d/ContextOnly"
+    grep -qxF "_GI_BRF_DESCR=\"$BRF_DESCR\"" "$GI" || { echo "golden-image literal"; return 1; }
+    grep -qF "$BRF_DESCR" "$_co" || { echo "ContextOnly has no '$BRF_DESCR'"; return 1; }
+    [ "$(grep -o 'pfcontext bridge filter[a-z]*' "$GI" "$_co" | cut -d: -f2- | sort -u)" = "$BRF_DESCR" ] || { echo "other variants"; return 1; }
+}
+
 run_case 1  "Без параметров и -h/--help: справка, код 0, ничего не меняется" t1
 run_case 2  "Неизвестные и конфликтующие параметры, модификаторы без --all: код 2" t2
 run_case 3  "--check на готовом шаблоне: код 0, только чтение, без секретов в выводе" t3
@@ -1138,6 +1237,9 @@ run_case 29 "Мосты: ссылки на optM/bridgeN (правила, NAT, VL
 run_case 30 "Мосты: чужой мост, метка без записи, другой id или bridgeif не удаляются; намерение и ссылка вместо записи - отказ" t30
 run_case 31 "Мосты: смена поколения config.xml между проверкой и записью - отказ, пароль прежний" t31
 run_case 32 "Мосты: BSD awk отклоняет перенос строки в -v (rc=2); удаление нескольких своих мостов сохраняет чужие записи (0644)" t32
+run_case 33 "Фильтрация моста: свои tunables удаляются в той же записи, что и свой мост; чужие остаются; --check и dry-run" t33
+run_case 34 "Фильтрация моста: сироты без своего моста удаляются; только чужие - тишина; отказ по мосту ничего не меняет" t34
+run_case 35 "Фильтрация моста: строка descr одинакова в ContextOnly и pfcontext-golden-image" t35
 
 run_cases_wait
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
