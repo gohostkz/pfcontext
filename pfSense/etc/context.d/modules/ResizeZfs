@@ -835,6 +835,10 @@ _rz_handle_zfs() {
     # zpool online -e is safe to repeat, so it runs on every pass: it completes an
     # expansion interrupted after gpart resize even when expandsize still reads 0.
     _rz_delta_sec=$((_rz_part_sectors_after - _rz_part_sectors_before))
+    _rz_expect_growth=0
+    if [ "$_rz_resumed" -eq 1 ] || { [ "$_rz_part_grew" -eq 1 ] && [ "$_rz_delta_sec" -ge "$_rz_min_align_sectors" ]; }; then
+        _rz_expect_growth=1
+    fi
     _rz_ztry=0
     while :; do
         _rz_exp_rc=0
@@ -861,8 +865,7 @@ _rz_handle_zfs() {
 
         # Bounded single retry for GEOM/vdev retaste lag after gpart resize (D-15), also
         # when resuming a run that was interrupted after gpart resize (_rz_resumed).
-        if [ "$_rz_ztry" -eq 0 ] \
-            && { [ "$_rz_resumed" -eq 1 ] || { [ "$_rz_part_grew" -eq 1 ] && [ "$_rz_delta_sec" -ge "$_rz_min_align_sectors" ]; }; }; then
+        if [ "$_rz_ztry" -eq 0 ] && [ "$_rz_expect_growth" -eq 1 ]; then
             _rz_ztry=1
             pfctx_sleep_short
             continue
@@ -870,21 +873,23 @@ _rz_handle_zfs() {
         break
     done
 
-    # A resumed run (interrupted or retried) whose partition is far larger than the pool saw
-    # no growth because the pool still lags, not because it is full: fail transiently so the
-    # queue retries. ZFS rounds the pool size down to whole metaslabs (up to 512 MiB on
-    # vdevs below ~100 GiB, more on larger ones), so a full pool can trail its partition
-    # by that much; the gap must exceed max(1 GiB, 1/32 of the partition).
+    # ZFS rounds the pool size down to whole metaslabs (up to 512 MiB on vdevs below
+    # ~100 GiB, more on larger ones), so a full pool can trail its partition by up to
+    # max(1 GiB, 1/32 of the partition). When zpool online -e saw no growth and expandsize
+    # is 0 before and after, this single gap limit governs both cases where growth was
+    # expected (a resumed run or a partition growth >= 1 MiB): a gap above the limit means
+    # the pool still lags and fails transiently so the queue retries; a gap within the limit
+    # means the pool is already full or the partition delta is sub-metaslab (UNCHANGED).
+    _rz_part_bytes=$((_rz_part_sectors_after * _rz_sectorsize))
+    _rz_lag_min=$((_rz_part_bytes / 32))
+    [ "$_rz_lag_min" -ge 1073741824 ] || _rz_lag_min=1073741824
+    _rz_gap=$((_rz_part_bytes - _rz_pool_size_after))
     _rz_lag=0
-    if [ "$_rz_resumed" -eq 1 ] && [ "$_rz_part_grew" -eq 0 ]; then
-        _rz_part_bytes=$((_rz_part_sectors_after * _rz_sectorsize))
-        _rz_lag_min=$((_rz_part_bytes / 32))
-        [ "$_rz_lag_min" -ge 1073741824 ] || _rz_lag_min=1073741824
-        [ $((_rz_part_bytes - _rz_pool_size_after)) -le "$_rz_lag_min" ] || _rz_lag=1
+    if [ "$_rz_expect_growth" -eq 1 ] && [ "$_rz_gap" -gt "$_rz_lag_min" ]; then
+        _rz_lag=1
     fi
 
-    # Nothing was expandable: no growth, or one too small to be allocated (<1 MiB).
-    if [ "$_rz_lag" -eq 0 ] && [ "$_rz_pool_expandsz_after" -eq 0 ] && [ "$_rz_pool_expandsz_before" -eq 0 ] && [ "$_rz_delta_sec" -lt "$_rz_min_align_sectors" ]; then
+    if [ "$_rz_lag" -eq 0 ] && [ "$_rz_pool_expandsz_after" -eq 0 ] && [ "$_rz_pool_expandsz_before" -eq 0 ]; then
         if [ "$_rz_part_grew" -eq 0 ]; then
             _rz_log_blocked_or_full "ZFS" "Root ZFS pool $_rz_pool on /dev/${_rz_phys_part} already at full size (bytes=${_rz_pool_size_before})"
             return 0

@@ -2,7 +2,7 @@
 # Stage 7.2 (0.4.20): Root-device-based ResizeZfs audit for FreeBSD 15/16 (ZFS & UFS),
 # ambiguity safety refusals, strict idempotency, before/after size verification,
 # partial-expansion & SIGKILL recovery, concurrent GEOM coalescing, pkg deferral &
-# automatic DEFERRED/rc=75 reprocessing without new external events (40 cases).
+# automatic DEFERRED/rc=75 reprocessing without new external events (43 cases).
 set -u
 
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
@@ -2077,6 +2077,80 @@ growfs: not enough new space'
         && ! grep -q '\[ERROR\]' "$LOG"
 }
 
+# ---------------------------------------------------------------- 41
+# Field geometry (512B sectors): free_after=8152 (~4 MiB), pool trails partition by ~248 MiB,
+# zpool online -e has no effect, expandsize=0 -> rc=0, UNCHANGED (sub-metaslab), no ERROR/retry.
+t41() {
+    setup_sandbox t41
+    init_zfs_single vtbd0 pfSense 4 8152 0 4831838208 4831838208
+    state_set PART_vtbd0_4_SIZE 9936896
+    state_set DISK_vtbd0_TOTAL 11527128
+    state_set DISK_vtbd0_VISIBLE_END 11527168
+    export MOCK_ZPOOL_NO_EFFECT=1
+    _rc41=0; PATH="$BIN:$PATH" sh "$MODDIR/ResizeZfs" || _rc41=$?
+    unset MOCK_ZPOOL_NO_EFFECT
+    [ "$_rc41" -eq 0 ] \
+        && assert_all_lines_unified "$LOG" \
+        && grep -q '^gpart resize -i 4 vtbd0$' "$d/cmds.log" \
+        && [ "$(grep -c '^zpool online -e pfSense /dev/vtbd0p4$' "$d/cmds.log")" -eq 2 ] \
+        && grep -q '\[ResizeZfs\] \[RES:UNCHANGED\] \[RC:0\].*sub-metaslab.*(8152 sectors)' "$LOG" \
+        && ! grep -q '\[ERROR\]' "$LOG" \
+        && [ "$(ev_count -name 'resize.*')" -eq 0 ] \
+        && [ "$(state_get PART_vtbd0_4_SIZE)" = "9945048" ]
+}
+
+# ---------------------------------------------------------------- 42
+# 4Kn sectors (sectorsize=4096, min_align=256): delta of ~4 MiB (1024 sectors), pool trails
+# partition by ~248 MiB, zpool online -e has no effect, expandsize=0 -> rc=0, UNCHANGED.
+t42() {
+    setup_sandbox t42
+    init_zfs_single nda0 pfSense 4 1024 0 4831838208 4831838208
+    state_set PART_nda0_4_SIZE 1242112
+    state_set DISK_nda0_TOTAL 2825216
+    state_set DISK_nda0_VISIBLE_END 2825256
+    cat > "$BIN/diskinfo" <<'EOF'
+#!/bin/sh
+printf '%s\t4096\t11572248576\t2825256\t0\t0\n' "${1:-/dev/nda0}"
+exit 0
+EOF
+    chmod +x "$BIN/diskinfo"
+    export MOCK_ZPOOL_NO_EFFECT=1
+    _rc42=0; PATH="$BIN:$PATH" sh "$MODDIR/ResizeZfs" || _rc42=$?
+    unset MOCK_ZPOOL_NO_EFFECT
+    [ "$_rc42" -eq 0 ] \
+        && assert_all_lines_unified "$LOG" \
+        && grep -q 'sectorsize=4096' "$LOG" \
+        && grep -q '^gpart resize -i 4 nda0$' "$d/cmds.log" \
+        && [ "$(grep -c '^zpool online -e pfSense /dev/nda0p4$' "$d/cmds.log")" -eq 2 ] \
+        && grep -q '\[ResizeZfs\] \[RES:UNCHANGED\] \[RC:0\].*sub-metaslab.*(1024 sectors)' "$LOG" \
+        && ! grep -q '\[ERROR\]' "$LOG" \
+        && [ "$(ev_count -name 'resize.*')" -eq 0 ] \
+        && [ "$(state_get PART_nda0_4_SIZE)" = "1243136" ]
+}
+
+# ---------------------------------------------------------------- 43
+# Guard: partition grows by 2 GiB, no pool growth, expandsize=0 -> TRANSIENT error
+# (zpool_size_not_increased) and one resize.retry.* record, never UNCHANGED.
+t43() {
+    setup_sandbox t43
+    init_zfs_single vtbd0 pfSense 4 4194304 0 4831838208 4831838208
+    state_set PART_vtbd0_4_SIZE 9936896
+    state_set DISK_vtbd0_TOTAL 15713280
+    state_set DISK_vtbd0_VISIBLE_END 15713320
+    export MOCK_ZPOOL_NO_EFFECT=1
+    _rc43=0; PATH="$BIN:$PATH" sh "$MODDIR/ResizeZfs" || _rc43=$?
+    unset MOCK_ZPOOL_NO_EFFECT
+    [ "$_rc43" -ne 0 ] \
+        && assert_all_lines_unified "$LOG" \
+        && grep -q '^gpart resize -i 4 vtbd0$' "$d/cmds.log" \
+        && [ "$(grep -c '^zpool online -e pfSense /dev/vtbd0p4$' "$d/cmds.log")" -eq 2 ] \
+        && grep -q 'zpool_size_not_increased' "$LOG" \
+        && ! grep -q '\[RES:UNCHANGED\]' "$LOG" \
+        && [ "$(ev_count -name 'resize.retry.*')" -eq 1 ] \
+        && [ "$(ev_count -name 'resize.failed.*')" -eq 0 ] \
+        && grep -q '^last_error_reason=zpool_size_not_increased$' "$PFCTX_EVENT_DIR"/resize.retry.*
+}
+
 run_case 1  "Многодисковый ZFS: расширение только корневого диска vtbd1p4 и пула pfSense" t01
 run_case 2  "Многодисковый UFS с GEOM-метками (/dev/gpt, /dev/ufsid, /dev/diskid)" t02
 run_case 3  "Отказ при неоднозначности и неподдерживаемых топологиях (mirror/stripe/DEGRADED/GELI/glabel/MBR)" t03
@@ -2117,6 +2191,9 @@ run_case 37 "SIGTERM до записи отметки ставит работу 
 run_case 38 "Нерасширяемый корень: SKIPPED без команд, прежняя отметка закрывается" t38
 run_case 39 "Возобновлённый прогон: отставание пула -> повтор из очереди, полный пул -> UNCHANGED" t39
 run_case 40 "Ответы growfs базы CE 2.9.2: not enough new space (rc=3) в пробе и после -y, is equal (rc=0) только на -y" t40
+run_case 41 "ZFS субметаслабный рост раздела (полевая геометрия 512B, 8152 сектора): UNCHANGED без ERROR и повтора" t41
+run_case 42 "ZFS субметаслабный рост раздела на 4Kn (4096B, 1024 сектора ~4 MiB): UNCHANGED без ERROR и повтора" t42
+run_case 43 "Охранный тест ZFS: рост раздела на 2 GiB без роста пула при expandsize=0 -> TRANSIENT и resize.retry" t43
 
 run_cases_wait
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
