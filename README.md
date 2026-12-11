@@ -10,7 +10,7 @@ On pfSense CE 2.9.x, as `root`:
 
 ```sh
 pkg install -y xmlstarlet
-pkg add https://github.com/gohostkz/pfcontext/releases/download/v0.5.14/pfcontext-0.5.14-freebsd16.pkg
+pkg add https://github.com/gohostkz/pfcontext/releases/download/v0.6.0/pfcontext-0.6.0-freebsd16.pkg
 ```
 
 Contextualization runs at the next boot; to run it now: `/etc/context.d/ContextOnly`.
@@ -45,7 +45,7 @@ All variables and their values: [pfSense/CONTEXT.md](pfSense/CONTEXT.md).
 
 ## Status
 
-Current version: 0.5.14 (pre-release, branch `builds`). The bridges (`BRIDGEn`) have never been created on pfSense. What was checked on pfSense CE 2.9.2 by version is in [pfSense/ROADMAP.md](pfSense/ROADMAP.md#5-verification-by-version); the known limitations are in [pfSense/ROADMAP.md](pfSense/ROADMAP.md#6-known-limitations).
+Current version: 0.6.0. What was checked on pfSense CE 2.9.2 by version is in [pfSense/ROADMAP.md](pfSense/ROADMAP.md#5-verification-by-version); the known limitations are in [pfSense/ROADMAP.md](pfSense/ROADMAP.md#6-known-limitations).
 
 ## Build and test
 

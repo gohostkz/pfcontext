@@ -2,6 +2,9 @@
 
 Short history of pfcontext. Versions 0.4.02–0.4.26 were experimental development builds without customer installations; upgrade compatibility is guaranteed only starting from the first published stable release.
 
+## [0.6.0] - 2026-12-11
+- Fixed: on ZFS, when the root partition grew by 1 MiB or more and `zpool online -e` added nothing (seen on the first boot of a clone: about 4 MiB), `ResizeZfs` logged `zpool_size_not_increased` as an error and left the boot state `PARTIAL`; the queue retry then reported the pool at full size. Now, when the pool does not grow and `expandsize` is 0 before and after, a pool that trails its partition by at most max(1 GiB, 1/32 of the partition) counts as full (`UNCHANGED`); a larger gap is still an error and is retried when growth was expected (a partition growth of 1 MiB or more, or a resumed run). Inside that gap no retry is queued: after the one short retry of `zpool online -e` within the run, a growth the pool has not taken yet waits for the next event or boot. UFS is unchanged.
+
 ## [0.5.14] - 2026-12-09
 - Fixed: `pfcontext-golden-image --all` on a template with an own bridge `BRIDGEn` stopped on pfSense after removing the bridge from `config.xml` (the awk of pfSense, version 20250804, rejects a multi-line `-v` value: "newline in string"); the bridge line in `/etc/context.d/bridges` stayed and the admin password was not changed. The list of removed bridges is now read from a temporary file.
 
