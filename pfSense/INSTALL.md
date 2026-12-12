@@ -37,6 +37,8 @@ After an install, upgrade or rollback: `pkg info pfcontext && cat /etc/context.d
 
 Two steps on the template VM, as `root`. Do **not** reboot the template between them or afterwards: the first boot replaces the web GUI certificate and the SSH host keys, and all clones would share the new ones. If it was booted, repeat both steps.
 
+Start from a freshly installed pfSense without bridges `BRIDGEn` (see the limitation in [ROADMAP.md](ROADMAP.md#6-known-limitations)).
+
 **1. Install the package.** Reinstall if the template was rebooted after an earlier installation (an upgrade records neither the certificate nor the SSH host keys):
 
 ```sh
