@@ -8,7 +8,7 @@ Statuses: **done** (released), **in progress**, **open** (known, not done), **pl
 
 | Item | State |
 | --- | --- |
-| Version | `0.6.1` (branch `builds`, not released); the latest release is `v0.6.0` from `main`; pre-releases are made from `builds`; update this row at every release |
+| Version | `0.6.1` (release `v0.6.1` from `main`); pre-releases are made from `builds`; update this row at every release |
 | Automated tests | 641 passed, 0 failed, 0 skipped (`FAIL_ON_SKIP=1 REQUIRE_REAL_XMLSTARLET=1 sh tests/run.sh`; Linux, mocked FreeBSD tools) |
 | Run on pfSense CE 2.9.2 | by version in [section 5](#5-verification-by-version); a bridge (`BRIDGEn`) was created on pfSense only at boot with RSTP `YES` (0.6.0 code); the whole test suite does not run there |
 | Not yet checked on pfSense | the open native checks in [section 3](#3-open-work-by-what-blocks-it) |
