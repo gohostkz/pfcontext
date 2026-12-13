@@ -5906,7 +5906,7 @@ if [ "${_ctx_early:-0}" -eq 1 ]; then
         SAVED|UNCHANGED|SAVED_UNVERIFIED|UNKNOWN) : ;;
         *) rm -f "$backup_xml_file" 2>/dev/null || true ;;
     esac
-    pfctx_log "WARN" "ContextOnly" "SKIPPED" 1 "Early context not applied (xml=${XML_COMMIT_STATE:-unknown}); the boot service applies the context"
+    pfctx_log "WARN" "ContextOnly" "SKIPPED" 1 "Early context not applied (xml=${XML_COMMIT_STATE:-unknown}); the boot service applies the context once the interfaces are assigned, if pfSense does not stop at the assignment prompt first"
     exit 1
 fi
 # Targeted recovery / XML_COMMIT_STATE policy dispatch (before service reload):

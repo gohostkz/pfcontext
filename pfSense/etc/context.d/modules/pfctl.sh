@@ -267,7 +267,7 @@ else
         CONTEXT_ERROR="YES"
         export XML_SYNC_FAILED CONTEXT_ERROR
     elif [ "$_pfctl_c_wan" -eq 0 ]; then
-        pfctx_log "WARN" "pfctl.sh" "SKIPPED" 0 "WARNING: target interface $_pfctl_target_if not found in $backup_xml_file, skipping blockpriv/blockbogons"
+        pfctx_log "DEBUG" "pfctl.sh" "SKIPPED" 0 "target interface $_pfctl_target_if not found in $backup_xml_file, skipping blockpriv/blockbogons"
     else
         if ! _pfctl_reconcile_flags; then
             XML_SYNC_FAILED="YES"

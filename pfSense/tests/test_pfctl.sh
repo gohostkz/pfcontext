@@ -622,8 +622,22 @@ run_pipeline() {
         && [ "$lan_before" = "$(node_xml_dump "$xml_file" "lan")" ] \
         && [ "$opt1_before" = "$(node_xml_dump "$xml_file" "opt1")" ] \
         && [ "${RC_RELOAD_IFACE}" = "NO" ] && [ "$(cat "$RESTART_COUNT_FILE")" -eq 0 ] \
-        && grep -q "target interface wan not found" "$LOG"
+        && ! grep -q "target interface wan not found" "$LOG"
 ) && report_case "16" "WAN отсутствует в XML" "PASS" "wan_not_created_lan_opt_untouched" || report_case "16" "WAN отсутствует в XML" "FAIL" "wan_created_or_other_modified"
+
+# 16b: the same skip (no wan role) is still recorded at DEBUG level
+(
+    d="$TMPDIR_ROOT/c16b"; mkdir -p "$d"
+    xml_file="$d/config.xml"; backup_xml_file="$d/backup.xml"; LOG="$d/ctx.log"; PID="$d/net.pid"
+    : > "$LOG"; echo add > "$PID"
+    build_iface_xml "$xml_file" "lan,opt1" 0 0
+    cp "$xml_file" "$backup_xml_file"
+    reset_env; export RESTART_COUNT_FILE="$d/r.cnt"; echo 0 > "$RESTART_COUNT_FILE"
+    export PFCTX_LOG_DEBUG=1
+    BLOCK_PRIVATE_NETWORKS="YES"; BLOCK_BOGON_NETWORKS="YES"
+    run_pipeline
+    grep -q "target interface wan not found" "$LOG"
+) && report_case "16b" "WAN отсутствует в XML: skip логируется на уровне DEBUG" "PASS" "debug_skip_recorded" || report_case "16b" "WAN отсутствует в XML: skip логируется на уровне DEBUG" "FAIL" "debug_skip_missing"
 
 # 17: Config contains WAN, LAN, and multiple OPT interfaces
 (

@@ -74,9 +74,9 @@ A native check is a run on pfSense of code that is implemented and covered by au
 
 ### 3.4 Needs no hardware (code, tests, wording)
 
-- [ ] **Log line of the early step:** when the early context cannot be applied it says "the boot service applies the context"; that does not hold when pfSense stops at the interface assignment prompt first.
+- [x] **Log line of the early step** (fixed, unreleased): when the early context cannot be applied it says "the boot service applies the context"; that does not hold when pfSense stops at the interface assignment prompt first.
 - [ ] **Early network context, code items (0.5.02):** the config cache can survive a kill between rename and invalidation (the early step writes no apply intent); the image script prepares physical roles only (an address on a VLAN/bridge role, `system/dnsNgw` and provider alias fields stay); a `config.xml` save between the image preflight and the commit is not re-checked; on a configured VM the early step rewrites the network from the context again after a manual XML change; a password over 72 bytes is rejected later by the boot service; with an empty `defaultgw4` and several inherited gateways the early step does not check the default; no test delivers a signal while the context disc is mounted.
-- [ ] **A VM without WAN logs a warning (0.5.12)** about the skipped WAN `blockpriv`/`blockbogons` settings.
+- [x] **A VM without WAN logs a warning (0.5.12)** (fixed, unreleased: logged at DEBUG) about the skipped WAN `blockpriv`/`blockbogons` settings.
 - [x] **Boot state `DEFERRED` after a collision with the queue service (seen once on CE 2.9.2):** documented, not fixed in code (owner decision 2026-12-13), see §6. The cron queue service and the boot service started in the same second; the queue run processed the boot event, the state file kept `DEFERRED`.
 - [ ] **`PF_CONTEXT`, known limits (0.5.09):** `timeout` cannot stop uninterruptible kernel I/O; on FreeBSD a background command of `context.sh` still running at the limit makes the value invalid; `context.sh` runs twice per `ContextOnly` run, once in `iface-remap.sh` and every minute while the `PFCTL=NO` watchdog is active.
 
