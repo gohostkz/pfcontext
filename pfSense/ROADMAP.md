@@ -70,7 +70,7 @@ A native check is a run on pfSense of code that is implemented and covered by au
 
 ### 3.3 Test infrastructure
 
-- [ ] **Run the whole test suite on pfSense:** the mocks no longer need `python3` or `flock`, except in `test_pfctl.sh` (next step). Every lock helper of the tests takes `lockf(1)` first, as `modules/lock.sh` does; `tests/emulate_pfsense_path.sh` runs the suite on Linux without `python3` and `flock`, with a php model of FreeBSD `lockf` (617 passed, 0 failed, 1 skipped: `test_pfctl.sh`; every lock call goes through `lockf`). `test_golden_image.sh` case 27 now also runs as root (a running program in place of the log: `Text file busy`, checked on the VM's ZFS). Still open: `test_pfctl.sh` without `python3`, then a run of the whole suite on the test VM.
+- [ ] **Run the whole test suite on pfSense:** the mocks no longer need `python3` or `flock`. Every lock helper of the tests takes `lockf(1)` first, as `modules/lock.sh` does; `tests/emulate_pfsense_path.sh` runs the suite on Linux without `python3` and `flock`, with a php model of FreeBSD `lockf` (649 passed, 0 failed, 0 skipped, as the normal run; every lock call goes through `lockf`). The `xml` mock of `test_pfctl.sh` is a shell wrapper around the real `xmlstarlet` with the same fault injection (each fault checked by a mutation). `test_golden_image.sh` case 27 now also runs as root (a running program in place of the log: `Text file busy`, checked on the VM's ZFS). Still open: a run of the whole suite on the test VM.
 
 ### 3.4 Needs no hardware (code, tests, wording)
 

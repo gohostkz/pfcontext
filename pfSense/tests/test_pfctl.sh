@@ -19,12 +19,6 @@ FAIL_COUNT=0
 SKIP_COUNT=0
 
 
-if ! command -v python3 >/dev/null 2>&1; then
-    report_case "0" "Проверка зависимостей (python3)" "SKIP" "python3 not found"
-    echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
-    exit 0
-fi
-
 if ! command -v md5 >/dev/null 2>&1 && ! command -v md5sum >/dev/null 2>&1; then
     report_case "0" "Проверка зависимостей (md5/md5sum)" "SKIP" "md5 and md5sum not found"
     echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
@@ -41,8 +35,8 @@ done
 
 
 REAL_XMLSTARLET=$(resolve_xmlstarlet_binary || true)
-if [ "${REQUIRE_REAL_XMLSTARLET:-0}" = "1" ] && [ -z "$REAL_XMLSTARLET" ]; then
-    report_case "0" "Проверка зависимостей (real xmlstarlet)" "SKIP" "xmlstarlet binary not found (REQUIRE_REAL_XMLSTARLET=1)"
+if [ -z "$REAL_XMLSTARLET" ]; then
+    report_case "0" "Проверка зависимостей (real xmlstarlet)" "SKIP" "xmlstarlet binary not found"
     echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
     exit 0
 fi
@@ -54,195 +48,98 @@ export PFCTX_LOGLEVEL_FILE="$TMPDIR_ROOT/loglevel"
 MOCK_BIN="$TMPDIR_ROOT/bin"
 mkdir -p "$MOCK_BIN"
 
-# Wrapper for xml (uses real xmlstarlet when installed unless fault-injected; otherwise Python ElementTree subset)
+# xml (xmlstarlet) wrapper: runs the real xmlstarlet (REAL_XMLSTARLET_BIN) with fault injection;
+# MOCK_REAL_XML=1 disables the faults. The target file is the last argument.
+#   sel: MOCK_FAIL_XML_SEL_FILE fails; MOCK_FAIL_XML_COUNT_FILE prints 99 and fails a count() query;
+#        MOCK_FAIL_XML_HASH_SEL_FILE fails `-c //interfaces`; MOCK_XML_SEL_EXTRA_LINE_FILE adds a line BOGUS.
+#   fo:  MOCK_FAIL_XML_FO=1 fails.
+#   ed:  MOCK_FAIL_XML_ED_FILE fails; MOCK_NOOP_XML_ED_FILE succeeds without a change. After a successful
+#        edit MOCK_ED_DROP_FLAG=<tag> removes that element from every interface and MOCK_ED_DUP_WAN=1
+#        appends a full copy of the first wan without its direct flag elements (dup_wan.xsl; only the count of
+#        wan itself changes).
 cat > "$MOCK_BIN/xml" <<'EOF'
-#!/usr/bin/env python3
-import copy
-import os
-import subprocess
-import sys
-import xml.etree.ElementTree as ET
-
-args = sys.argv[1:]
-real_bin = os.environ.get('REAL_XMLSTARLET_BIN', '')
-real_mode = os.environ.get('MOCK_REAL_XML') == '1'
-
-def check_faults():
-    if real_mode or not args:
-        return
-    subcmd = args[0]
-    if subcmd == 'sel':
-        target_file = args[-1]
-        fail_sel = os.environ.get('MOCK_FAIL_XML_SEL_FILE', '')
-        fail_count = os.environ.get('MOCK_FAIL_XML_COUNT_FILE', '')
-        fail_hash_sel = os.environ.get('MOCK_FAIL_XML_HASH_SEL_FILE', '')
-        is_count = '-v' in args and any(a.startswith('count(') for a in args)
-        is_ifaces = '-c' in args and '//interfaces' in args
-        if fail_sel and os.path.abspath(target_file) == os.path.abspath(fail_sel):
-            sys.stderr.write('Simulated xml sel failure\n')
-            sys.exit(1)
-        if is_count and fail_count and os.path.abspath(target_file) == os.path.abspath(fail_count):
-            print('99')
-            sys.stderr.write('Simulated xml count failure\n')
-            sys.exit(1)
-        if is_ifaces and fail_hash_sel and os.path.abspath(target_file) == os.path.abspath(fail_hash_sel):
-            sys.stderr.write('Simulated xml sel //interfaces failure\n')
-            sys.exit(1)
-    elif subcmd == 'fo':
-        if os.environ.get('MOCK_FAIL_XML_FO') == '1':
-            sys.stderr.write('Simulated xml fo failure\n')
-            sys.exit(1)
-    elif subcmd == 'ed':
-        target_file = args[-1]
-        fail_ed = os.environ.get('MOCK_FAIL_XML_ED_FILE', '')
-        noop_ed = os.environ.get('MOCK_NOOP_XML_ED_FILE', '')
-        if fail_ed and os.path.abspath(target_file) == os.path.abspath(fail_ed):
-            sys.stderr.write('Simulated xml ed failure\n')
-            sys.exit(1)
-        if noop_ed and os.path.abspath(target_file) == os.path.abspath(noop_ed):
-            sys.exit(0)
-
-check_faults()
-
-def after_ed(file_path):
-    # Fault injection: side effects of an otherwise successful edit that the post-write verification has to
-    # notice. MOCK_ED_DROP_FLAG=<tag> removes that element from every interface; MOCK_ED_DUP_WAN=1 duplicates wan.
-    if real_mode:
-        return
-    drop = os.environ.get('MOCK_ED_DROP_FLAG', '')
-    dup_wan = os.environ.get('MOCK_ED_DUP_WAN', '') == '1'
-    if not drop and not dup_wan:
-        return
-    tree = ET.parse(file_path)
-    ifaces = tree.getroot().find('interfaces')
-    if drop:
-        for parent in list(ifaces):
-            for child in list(parent):
-                if child.tag == drop:
-                    parent.remove(child)
-    if dup_wan and ifaces.find('wan') is not None:
-        # The copy carries no flag elements: only the count of the target interface itself changes.
-        dup = copy.deepcopy(ifaces.find('wan'))
-        for child in list(dup):
-            if child.tag in ('blockpriv', 'blockbogons'):
-                dup.remove(child)
-        ifaces.append(dup)
-    tree.write(file_path, encoding='utf-8', xml_declaration=True)
-
-def sel_extra(file_path):
-    # Fault injection: MOCK_XML_SEL_EXTRA_LINE_FILE=<file> makes `sel` on that file print a second, bogus line.
-    extra = os.environ.get('MOCK_XML_SEL_EXTRA_LINE_FILE', '')
-    return (not real_mode) and bool(extra) and os.path.abspath(file_path) == os.path.abspath(extra)
-
-if real_bin:
-    if args and args[0] == 'sel' and sel_extra(args[-1]):
-        res = subprocess.run([real_bin] + args, stdout=subprocess.PIPE, universal_newlines=True)
-        sys.stdout.write(res.stdout.rstrip('\n') + '\nBOGUS\n')
-        sys.exit(res.returncode)
-    res = subprocess.run([real_bin] + args)
-    if res.returncode == 0 and args and args[0] == 'ed':
-        after_ed(args[-1])
-    sys.exit(res.returncode)
-
-def find_nodes(root, xpath):
-    parts = [p for p in xpath.strip('/').split('/') if p]
-    if parts == ['interfaces']:
-        return root.findall('./interfaces')
-    if len(parts) == 2 and parts[0] == 'interfaces':
-        return root.findall('./interfaces/' + parts[1])
-    if len(parts) == 3 and parts[0] == 'interfaces':
-        return root.findall('./interfaces/' + parts[1] + '/' + parts[2])
-    return []
-
-def delete_nodes(root, xpath):
-    parts = [p for p in xpath.strip('/').split('/') if p]
-    if len(parts) == 3 and parts[0] == 'interfaces':
-        for parent in root.findall('./interfaces/' + parts[1]):
-            for child in list(parent):
-                if child.tag == parts[2]:
-                    parent.remove(child)
-
-if args[0] == 'sel':
-    file_path = args[-1]
-    tree = ET.parse(file_path)
-    root = tree.getroot()
-    if '-v' in args:
-        # Walk the option list: every -v count(...) adds its number, every -o adds its literal text, so the
-        # batched `-v count(a) -o " " -v count(b) ...` call of pfctl.sh yields "1 0 0" like the real xml sel.
-        out = []
-        counted = False
-        i = 1
-        while i < len(args) - 1:
-            if args[i] == '-v' and args[i + 1].startswith('count(') and args[i + 1].endswith(')'):
-                out.append(str(len(find_nodes(root, args[i + 1][len('count('):-1]))))
-                counted = True
-                i += 2
-            elif args[i] == '-o':
-                out.append(args[i + 1])
-                i += 2
-            elif args[i] == '-v':
-                counted = False
-                break
-            else:
-                i += 1
-        if counted:
-            if sel_extra(file_path):
-                out.append('\nBOGUS')
-            print(''.join(out))
-            sys.exit(0)
-    if '-c' in args:
-        idx = args.index('-c')
-        xp = args[idx + 1]
-        nodes = find_nodes(root, xp)
-        if nodes:
-            sys.stdout.write(''.join(ET.tostring(n, encoding='unicode') for n in nodes))
-            sys.exit(0)
-        sys.exit(1)
-    sys.exit(1)
-
-elif args[0] == 'fo':
-    data = sys.stdin.read()
-    if not data.strip():
-        sys.exit(1)
-    el = ET.fromstring(data)
-    try:
-        ET.indent(el, space='  ')
-    except AttributeError:
-        pass
-    sys.stdout.write(ET.tostring(el, encoding='unicode'))
-    sys.exit(0)
-
-elif args[0] == 'ed':
-    file_path = args[-1]
-    tree = ET.parse(file_path)
-    root = tree.getroot()
-    i = 1
-    while i < len(args) - 1:
-        if args[i] == '-L':
-            i += 1
-        elif args[i] == '-d':
-            xp = args[i + 1]
-            delete_nodes(root, xp)
-            i += 2
-        elif args[i] == '-s':
-            # -s <xpath> -t elem -n <name> -v <val>
-            xp = args[i + 1]
-            name = args[i + 5]
-            val = args[i + 7]
-            for parent in find_nodes(root, xp):
-                sub = ET.SubElement(parent, name)
-                if val:
-                    sub.text = val
-            i += 8
-        else:
-            i += 1
-    tree.write(file_path, encoding='utf-8', xml_declaration=True)
-    after_ed(file_path)
-    sys.exit(0)
-
-sys.exit(1)
+#!/bin/sh
+real="${REAL_XMLSTARLET_BIN:?REAL_XMLSTARLET_BIN not set}"
+if [ "${MOCK_REAL_XML:-}" = "1" ] || [ "$#" -eq 0 ]; then
+    exec "$real" "$@"
+fi
+for _xt in "$@"; do :; done
+_has_v=0; _has_count=0; _has_c=0; _has_ifaces=0
+for _xa in "$@"; do
+    case "$_xa" in
+        -v) _has_v=1 ;;
+        -c) _has_c=1 ;;
+        count\(*) _has_count=1 ;;
+        //interfaces) _has_ifaces=1 ;;
+    esac
+done
+case "$1" in
+    sel)
+        if [ -n "${MOCK_FAIL_XML_SEL_FILE:-}" ] && [ "$_xt" = "$MOCK_FAIL_XML_SEL_FILE" ]; then
+            echo "Simulated xml sel failure" >&2; exit 1
+        fi
+        if [ "$_has_v$_has_count" = "11" ] && [ -n "${MOCK_FAIL_XML_COUNT_FILE:-}" ] \
+            && [ "$_xt" = "$MOCK_FAIL_XML_COUNT_FILE" ]; then
+            echo 99; echo "Simulated xml count failure" >&2; exit 1
+        fi
+        if [ "$_has_c$_has_ifaces" = "11" ] && [ -n "${MOCK_FAIL_XML_HASH_SEL_FILE:-}" ] \
+            && [ "$_xt" = "$MOCK_FAIL_XML_HASH_SEL_FILE" ]; then
+            echo "Simulated xml sel //interfaces failure" >&2; exit 1
+        fi
+        if [ -n "${MOCK_XML_SEL_EXTRA_LINE_FILE:-}" ] && [ "$_xt" = "$MOCK_XML_SEL_EXTRA_LINE_FILE" ]; then
+            _xo=$("$real" "$@"); _xrc=$?
+            printf '%s\nBOGUS\n' "$_xo"
+            exit "$_xrc"
+        fi
+        ;;
+    fo)
+        if [ "${MOCK_FAIL_XML_FO:-0}" = "1" ]; then
+            echo "Simulated xml fo failure" >&2; exit 1
+        fi
+        ;;
+    ed)
+        if [ -n "${MOCK_FAIL_XML_ED_FILE:-}" ] && [ "$_xt" = "$MOCK_FAIL_XML_ED_FILE" ]; then
+            echo "Simulated xml ed failure" >&2; exit 1
+        fi
+        if [ -n "${MOCK_NOOP_XML_ED_FILE:-}" ] && [ "$_xt" = "$MOCK_NOOP_XML_ED_FILE" ]; then exit 0; fi
+        "$real" "$@" || exit $?
+        if [ -n "${MOCK_ED_DROP_FLAG:-}" ]; then
+            "$real" ed -L -d "/*/interfaces/*/$MOCK_ED_DROP_FLAG" "$_xt" || exit 1
+        fi
+        if [ "${MOCK_ED_DUP_WAN:-}" = "1" ] && [ "$("$real" sel -t -v 'count(/*/interfaces/wan)' "$_xt")" != "0" ]; then
+            # A full copy of the first wan (attributes and nested elements kept) without its direct
+            # blockpriv/blockbogons children, appended to interfaces; the file is rewritten in place.
+            _xd="$_xt.dupwan.$$"
+            "$real" tr "${0%/*}/dup_wan.xsl" "$_xt" > "$_xd" && cat "$_xd" > "$_xt" || { rm -f "$_xd"; exit 1; }
+            rm -f "$_xd"
+        fi
+        exit 0
+        ;;
+esac
+exec "$real" "$@"
 EOF
 chmod +x "$MOCK_BIN/xml"
+
+# Used by the xml mock for MOCK_ED_DUP_WAN=1.
+cat > "$MOCK_BIN/dup_wan.xsl" <<'EOF'
+<?xml version="1.0"?>
+<xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+  <xsl:template match="@*|node()">
+    <xsl:copy><xsl:apply-templates select="@*|node()"/></xsl:copy>
+  </xsl:template>
+  <xsl:template match="/*/interfaces">
+    <xsl:copy>
+      <xsl:apply-templates select="@*|node()"/>
+      <xsl:apply-templates select="wan[1]" mode="dup"/>
+    </xsl:copy>
+  </xsl:template>
+  <xsl:template match="wan" mode="dup">
+    <xsl:copy>
+      <xsl:apply-templates select="@*|node()[not(self::blockpriv or self::blockbogons)]"/>
+    </xsl:copy>
+  </xsl:template>
+</xsl:stylesheet>
+EOF
 
 cat > "$MOCK_BIN/pfSsh.php" <<'EOF'
 #!/bin/sh
@@ -288,54 +185,45 @@ iface_md5() {
         | if command -v md5 >/dev/null 2>&1; then md5; else md5sum | awk '{print $1}'; fi
 }
 
+# One interface node of config.xml as one line without the whitespace between elements, so a re-indented
+# but otherwise equal node compares equal. Every caller dumps a node that exists: a missing node or a dump
+# that does not start with that element prints a value unique to this call, so a before/after comparison
+# can never pass on two empty or broken dumps.
 node_xml_dump() {
-    python3 - "$1" "$2" <<'PYEOF'
-import sys, xml.etree.ElementTree as ET
-tree = ET.parse(sys.argv[1])
-root = tree.getroot()
-el = root.find('./interfaces/' + sys.argv[2])
-if el is not None:
-    for n in el.iter():
-        if n.text is not None and not n.text.strip():
-            n.text = None
-        if n.tail is not None and not n.tail.strip():
-            n.tail = None
-    print(ET.tostring(el, encoding='unicode'))
-else:
-    print('')
-PYEOF
+    _nxd=$({ MOCK_REAL_XML=1 "$MOCK_BIN/xml" sel -t -c "/*/interfaces/$2" "$1" 2>/dev/null || true; } \
+        | tr -d '\n' | sed 's/>[[:space:]]*</></g')
+    case "$_nxd" in
+        "<$2>"*"</$2>" | "<$2/>") printf '%s\n' "$_nxd" ;;
+        *) printf 'node_xml_dump_failed %s %s\n' "$2" "$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')" ;;
+    esac
 }
 
+# Build config.xml from the fixture with only the listed interfaces (descr, if vtnetN, ipaddr, subnet);
+# wan also gets <wan_priv> blockpriv and <wan_bogon> blockbogons elements.
 build_iface_xml() {
-    target="$1"
-    ifaces_spec="$2"
-    wan_priv="$3"
-    wan_bogon="$4"
-    python3 - "$FIXTURE_XML" "$target" "$ifaces_spec" "$wan_priv" "$wan_bogon" <<'PYEOF'
-import sys
-import xml.etree.ElementTree as ET
-
-src, dst, spec, priv_cnt, bogon_cnt = sys.argv[1:6]
-tree = ET.parse(src)
-root = tree.getroot()
-ifaces = root.find('interfaces')
-for ch in list(ifaces):
-    ifaces.remove(ch)
-
-for idx, name in enumerate([s for s in spec.split(',') if s]):
-    el = ET.SubElement(ifaces, name)
-    ET.SubElement(el, 'descr').text = name.upper()
-    ET.SubElement(el, 'if').text = f'vtnet{idx}'
-    ET.SubElement(el, 'ipaddr').text = f'10.0.{idx}.1'
-    ET.SubElement(el, 'subnet').text = '24'
-    if name == 'wan':
-        for _ in range(int(priv_cnt)):
-            ET.SubElement(el, 'blockpriv')
-        for _ in range(int(bogon_cnt)):
-            ET.SubElement(el, 'blockbogons')
-
-tree.write(dst, encoding='utf-8', xml_declaration=True)
-PYEOF
+    _bix_t="$1"
+    _bix_spec="$2"
+    _bix_priv="$3"
+    _bix_bogon="$4"
+    set -- -d '/*/interfaces/*'
+    _bix_i=0
+    _bix_ifs=$IFS; IFS=,
+    for _bix_n in $_bix_spec; do
+        [ -n "$_bix_n" ] || continue
+        _bix_p="/*/interfaces/$_bix_n"
+        set -- "$@" -s '/*/interfaces' -t elem -n "$_bix_n" \
+            -s "$_bix_p" -t elem -n descr -v "$(printf '%s' "$_bix_n" | tr '[:lower:]' '[:upper:]')" \
+            -s "$_bix_p" -t elem -n if -v "vtnet$_bix_i" \
+            -s "$_bix_p" -t elem -n ipaddr -v "10.0.$_bix_i.1" \
+            -s "$_bix_p" -t elem -n subnet -v 24
+        if [ "$_bix_n" = "wan" ]; then
+            _bix_k=0; while [ "$_bix_k" -lt "$_bix_priv" ]; do set -- "$@" -s "$_bix_p" -t elem -n blockpriv -v ""; _bix_k=$((_bix_k + 1)); done
+            _bix_k=0; while [ "$_bix_k" -lt "$_bix_bogon" ]; do set -- "$@" -s "$_bix_p" -t elem -n blockbogons -v ""; _bix_k=$((_bix_k + 1)); done
+        fi
+        _bix_i=$((_bix_i + 1))
+    done
+    IFS=$_bix_ifs
+    MOCK_REAL_XML=1 "$MOCK_BIN/xml" ed "$@" "$FIXTURE_XML" > "$_bix_t"
 }
 
 reset_env() {

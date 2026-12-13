@@ -44,7 +44,6 @@ The build script targets CE 2.9.x. The default `--target all` also writes a top-
 - `lockf(1)` (FreeBSD, pfSense) or `flock(1)` (util-linux)
 - `md5sum`, `sha256sum`, `base64`, `timeout`, `bsdtar` (present on pfSense CE 2.9.2)
 - Standard utilities: `mktemp`, `grep`, `sed`, `diff`, `cp`, `rm`
-- `python3` only for `tests/test_pfctl.sh` (its `xml` mock; the other suites do not need it)
 
 ## Running
 
