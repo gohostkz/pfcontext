@@ -29,7 +29,6 @@ first_executable() { first_executable_strict "$@"; }
 PKG_REAL=$(first_executable "${PFCTX_PKG_BIN:-}" pkg-static pkg /opt/pf/pkg-tools/sbin/pkg /opt/pf/pkg-tools/bin/pkg || true)
 BSDTAR_BIN=$(first_executable bsdtar || true)
 SHA256_BIN=$(first_executable sha256sum sha256 || true)
-REAL_FLOCK=$(first_executable flock || true)
 
 if [ -z "$PKG_REAL" ] || ! "$PKG_REAL" help create >/dev/null 2>&1 || ! "$PKG_REAL" help repo >/dev/null 2>&1; then
     report_case "0" "Проверка зависимостей (compatible FreeBSD pkg)" "SKIP" "pkg_missing"
@@ -37,8 +36,8 @@ if [ -z "$PKG_REAL" ] || ! "$PKG_REAL" help create >/dev/null 2>&1 || ! "$PKG_RE
     exit 0
 fi
 
-if [ -z "$BSDTAR_BIN" ] || [ -z "$SHA256_BIN" ] || [ -z "$REAL_FLOCK" ]; then
-    report_case "0" "Проверка зависимостей (bsdtar, sha256sum/sha256, flock)" "SKIP" "tool_missing"
+if [ -z "$BSDTAR_BIN" ] || [ -z "$SHA256_BIN" ] || [ -z "$T_LOCK_BIN" ]; then
+    report_case "0" "Проверка зависимостей (bsdtar, sha256sum/sha256, lockf|flock)" "SKIP" "tool_missing"
     echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
     exit 0
 fi
@@ -854,7 +853,11 @@ t17() {
         -e "s|/var/run/pfcontext.resize.lock|$_d/root/var/run/pfcontext.resize.lock|g" \
         -e "s|/var/run/pfcontext.events|$_d/root/var/run/pfcontext.events|g" \
         -e "s|/var/log/context.log|$_d/ctx.log|g" \
+        -e "s|^PATH=|PATH=$_d/lockbin:|" \
         "$SRC_DIR/etc/context.d/modules/queue-runner.sh" > "$_d/root/etc/context.d/modules/queue-runner.sh"
+    # queue-runner.sh and ResizeZfs reset PATH to system directories: a leading directory with only the
+    # host lock tool (rzbin gets it too) keeps lock.sh on the suite's branch (lockf under the emulation).
+    t_lock_tool_install "$_d/lockbin" || return 1
     sed -e "s|/etc/context.d/modules/|$_d/root/etc/context.d/modules/|g" \
         -e "s|/var/run/pfcontext.lock|$_d/root/var/run/pfcontext.lock|g" \
         -e "s|/var/run/pfctlcontext.pid|$_d/root/var/run/pfctlcontext.pid|g" \
@@ -872,8 +875,8 @@ t17() {
     : > "$_d/root/var/run/pfcontext.boot.lock"
 
     # (a) RED: held pfcontext.lock causes pkg-pre-install to abort cleanly without deleting lock
-    sh -c 'exec 9>"$1"; "$3" -x 9; touch "$2"; while :; do sleep 0.1; done' sh \
-        "$_d/root/var/run/pfcontext.lock" "$_d/lock1.held" "$REAL_FLOCK" &
+    sh -c 'exec 9>"$1"; "$3" $4 9; touch "$2"; while :; do sleep 0.1; done' sh \
+        "$_d/root/var/run/pfcontext.lock" "$_d/lock1.held" "$T_LOCK_BIN" "$T_LOCK_FDX" &
     _lp1=$!
     wait_for_file "$_d/lock1.held" || { kill "$_lp1" 2>/dev/null; return 1; }
     _pre_rc=0
@@ -883,8 +886,8 @@ t17() {
     [ "$_pre_rc" -ne 0 ] && [ -f "$_d/root/var/run/pfcontext.lock" ] && [ ! -e "$_d/root/var/run/pfcontext.pkg.busy" ] || return 1
 
     # (b) RED: held pfcontext.resize.lock or pfcontext.boot.lock causes pkg-pre-deinstall/install to abort cleanly
-    sh -c 'exec 9>"$1"; "$3" -x 9; touch "$2"; while :; do sleep 0.1; done' sh \
-        "$_d/root/var/run/pfcontext.resize.lock" "$_d/lock2.held" "$REAL_FLOCK" &
+    sh -c 'exec 9>"$1"; "$3" $4 9; touch "$2"; while :; do sleep 0.1; done' sh \
+        "$_d/root/var/run/pfcontext.resize.lock" "$_d/lock2.held" "$T_LOCK_BIN" "$T_LOCK_FDX" &
     _lp2=$!
     wait_for_file "$_d/lock2.held" || { kill "$_lp2" 2>/dev/null; return 1; }
     _dep_rc=0
@@ -893,8 +896,8 @@ t17() {
     wait "$_lp2" 2>/dev/null || true
     [ "$_dep_rc" -ne 0 ] && [ -f "$_d/root/var/run/pfcontext.resize.lock" ] && [ ! -e "$_d/root/var/run/pfcontext.pkg.busy" ] || return 1
 
-    sh -c 'exec 9>"$1"; "$3" -x 9; touch "$2"; while :; do sleep 0.1; done' sh \
-        "$_d/root/var/run/pfcontext.boot.lock" "$_d/lock3.held" "$REAL_FLOCK" &
+    sh -c 'exec 9>"$1"; "$3" $4 9; touch "$2"; while :; do sleep 0.1; done' sh \
+        "$_d/root/var/run/pfcontext.boot.lock" "$_d/lock3.held" "$T_LOCK_BIN" "$T_LOCK_FDX" &
     _lp3=$!
     wait_for_file "$_d/lock3.held" || { kill "$_lp3" 2>/dev/null; return 1; }
     _boot_rc=0
@@ -905,6 +908,7 @@ t17() {
 
     # (b2) Real ResizeZfs serializes via fd 6 on pfcontext.resize.lock (concurrent ResizeZfs exits 75)
     mkdir -p "$_d/rzbin"
+    t_lock_tool_install "$_d/rzbin" || return 1
     cat > "$_d/rzbin/mount" <<'EOF'
 #!/bin/sh
 [ "${1:-}" = "-p" ] && echo "zroot/ROOT/default / zfs rw,noatime 0 0"
@@ -1147,8 +1151,8 @@ t21() {
     : > "$_d/root/var/run/pfcontext.boot.lock.worker"
     printf '999\n' > "$_d/root/var/run/pfctlcontext.pid"
     printf 'state=RUNNING\n' > "$_d/root/var/run/pfcontext.boot.state"
-    sh -c 'exec 9>"$1"; "$3" -x 9; touch "$2"; while :; do sleep 0.1; done' sh \
-        "$_d/root/var/run/pfcontext.boot.lock.worker" "$_d/wlock.held" "$REAL_FLOCK" &
+    sh -c 'exec 9>"$1"; "$3" $4 9; touch "$2"; while :; do sleep 0.1; done' sh \
+        "$_d/root/var/run/pfcontext.boot.lock.worker" "$_d/wlock.held" "$T_LOCK_BIN" "$T_LOCK_FDX" &
     _wlp=$!
     wait_for_file "$_d/wlock.held" || { kill "$_wlp" 2>/dev/null; return 1; }
     _rc_w=0
@@ -1805,13 +1809,13 @@ t33() {
         grep -qx 'kind=fresh' "$_b" || return 1
         case "$_t33_c" in
             none) rm -f "$_b" ;;
-            pid) sed -i 's/^pkg_pid=.*/pkg_pid=1/' "$_b" ;;
-            start_empty) sed -i 's/^pkg_start=.*/pkg_start=/' "$_b" ;;
-            start_other) sed -i 's/^pkg_start=.*/pkg_start=Thu Jan  1 00:00:00 1970/' "$_b" ;;
-            boot) sed -i 's/^boot_id=.*/boot_id=other-boot/' "$_b" ;;
+            pid) sed -i.bak 's/^pkg_pid=.*/pkg_pid=1/' "$_b" && rm -f "$_b.bak" ;;
+            start_empty) sed -i.bak 's/^pkg_start=.*/pkg_start=/' "$_b" && rm -f "$_b.bak" ;;
+            start_other) sed -i.bak 's/^pkg_start=.*/pkg_start=Thu Jan  1 00:00:00 1970/' "$_b" && rm -f "$_b.bak" ;;
+            boot) sed -i.bak 's/^boot_id=.*/boot_id=other-boot/' "$_b" && rm -f "$_b.bak" ;;
             symlink) mv "$_b" "$_d/busy.copy" && ln -s "$_d/busy.copy" "$_b" ;;
-            nokind) sed -i '/^kind=/d' "$_b" ;;
-            kindbad) sed -i 's/^kind=.*/kind=fresh2/' "$_b" ;;
+            nokind) sed -i.bak '/^kind=/d' "$_b" && rm -f "$_b.bak" ;;
+            kindbad) sed -i.bak 's/^kind=.*/kind=fresh2/' "$_b" && rm -f "$_b.bak" ;;
         esac
         _t33_u=""
         [ "$_t33_c" != upgrade ] || _t33_u=true

@@ -881,19 +881,46 @@ t26() {
 }
 
 # ---------------------------------------------------------------- 27
-# 0.5.04: a failing truncation (read-only target) is an error, not a silent exit of the shell.
-# As root the permission bits do not stop the truncation, so the case cannot test anything there: it is
-# reported as SKIP (not as a PASS that checked nothing); with FAIL_ON_SKIP=1 the run then fails honestly.
-t27() {
-    if [ "$(id -u)" = "0" ]; then
-        skip_case "running as root: permission bits do not stop the truncation"
-        return
-    fi
-    mk_sandbox t26f
-    chmod 444 "$S/logs/auth.log"
-    gi --all --yes --keep-admin-password
-    chmod 644 "$S/logs/auth.log"
+# 0.5.04: a failing truncation is an error, not a silent exit of the shell.
+# Two ways to make the truncation fail:
+#   (a) not root: the log file is read-only (as root the permission bits do not stop it);
+#   (b) any user, root included: the log file is a program that is running. open(2) for writing gives
+#       ETXTBSY on FreeBSD and Linux on any file system (chflags uchg is not supported on ZFS /tmp).
+# The case fails when (b) cannot be set up (no copy of sleep(1) can run in the sandbox) for non-root
+# users, and skips with that reason only for root, where (a) does not exist.
+# Succeeds when the run reports the failed truncation and stops before the shutdown. Returns: 0/1.
+t27_failed_cleanup() {
     [ "$RC" -eq 1 ] && grep -q 'cannot empty' "$OUT" && grep -q 'cleanup incomplete' "$OUT" && [ ! -e "$S/mock/shutdown.calls" ]
+}
+
+t27() {
+    if [ "$(id -u)" != "0" ]; then
+        mk_sandbox t26f
+        chmod 444 "$S/logs/auth.log"
+        gi --all --yes --keep-admin-password
+        chmod 644 "$S/logs/auth.log"
+        t27_failed_cleanup || { echo "(a) read-only log"; return 1; }
+    fi
+    mk_sandbox t27b
+    _t27_sleep=$(command -v sleep) && cp "$_t27_sleep" "$S/logs/auth.log" && chmod 0755 "$S/logs/auth.log" || return 1
+    "$S/logs/auth.log" 60 &
+    _t27_pid=$!
+    # Ready once the running copy refuses a writer (append, so nothing is truncated meanwhile).
+    _t27_w=0
+    while ( : >> "$S/logs/auth.log" ) 2>/dev/null && [ "$_t27_w" -lt 100 ]; do
+        sleep 0.05; _t27_w=$((_t27_w + 1))
+    done
+    if ( : >> "$S/logs/auth.log" ) 2>/dev/null; then
+        kill "$_t27_pid" 2>/dev/null; wait "$_t27_pid" 2>/dev/null
+        if [ "$(id -u)" = "0" ]; then
+            skip_case "a running copy of sleep(1) in the sandbox is still writable (no ETXTBSY): nothing makes the truncation fail as root"
+            return
+        fi
+        echo "(b) the running log file is writable"; return 1
+    fi
+    gi --all --yes --keep-admin-password
+    kill "$_t27_pid" 2>/dev/null; wait "$_t27_pid" 2>/dev/null
+    t27_failed_cleanup || { echo "(b) running log"; return 1; }
 }
 
 # ---------------------------------------------------------------- 28-31: bridges BRIDGEn
@@ -1251,7 +1278,7 @@ run_case 23 "0.5.02: PPP, группы шлюзов, VIP и DHCP-сервер о
 run_case 24 "0.5.04: --all опустошает журналы /var/log и nginx, записи входов и context.log последним шагом; ротации удаляются" t24
 run_case 25 "0.5.04: --clean-backups удаляет копии конфигурации, по умолчанию они остаются с пометкой; только с --all" t25
 run_case 26 "0.5.04: сбой очистки не выключает ВМ; жёсткие ссылки, ссылка вместо каталога и похожие имена не трогаются; состояние на входе в shutdown" t26
-run_case 27 "0.5.04: сбой усечения лога (только чтение) даёт ошибку; под root случай пропускается (SKIP)" t27
+run_case 27 "0.5.04: сбой усечения лога (только чтение; выполняемый файл, в том числе под root) даёт ошибку" t27
 run_case 28 "Мосты: свой мост удаляется первым шагом до смены пароля, роли участников и чужие записи остаются" t28
 run_case 29 "Мосты: ссылки на optM/bridgeN (правила, NAT, VLAN, группы, туннели, DHCP, другой мост) - отказ с перечнем без изменений" t29
 run_case 30 "Мосты: чужой мост, метка без записи, другой id или bridgeif не удаляются; намерение и ссылка вместо записи - отказ" t30

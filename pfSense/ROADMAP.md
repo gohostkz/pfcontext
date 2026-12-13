@@ -70,7 +70,7 @@ A native check is a run on pfSense of code that is implemented and covered by au
 
 ### 3.3 Test infrastructure
 
-- [ ] **Run the whole test suite on pfSense:** the mocks need `python3` and `flock`, which pfSense lacks (install them on a test VM or replace them in the tests). The golden-image suite already runs there; it found the awk defect fixed in 0.5.14. Also open: without `xmlstarlet` 18 cases of `test_pfctl.sh` fail (as on HEAD), and the root branch of `test_golden_image.sh` case 27 is checked only by substituting the condition.
+- [ ] **Run the whole test suite on pfSense:** the mocks no longer need `python3` or `flock`, except in `test_pfctl.sh` (next step). Every lock helper of the tests takes `lockf(1)` first, as `modules/lock.sh` does; `tests/emulate_pfsense_path.sh` runs the suite on Linux without `python3` and `flock`, with a php model of FreeBSD `lockf` (617 passed, 0 failed, 1 skipped: `test_pfctl.sh`; every lock call goes through `lockf`). `test_golden_image.sh` case 27 now also runs as root (a running program in place of the log: `Text file busy`, checked on the VM's ZFS). Still open: `test_pfctl.sh` without `python3`, then a run of the whole suite on the test VM.
 
 ### 3.4 Needs no hardware (code, tests, wording)
 

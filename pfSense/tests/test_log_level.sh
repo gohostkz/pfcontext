@@ -22,7 +22,7 @@
 #   XMLSTARLET_BINARY, PFCTX_CASE_JOBS, PFCTX_DEBUG.
 # Outputs: one result row per case and "SUMMARY: PASS=n FAIL=n SKIP=n"; exit 1 on FAIL.
 # Dependencies: tests/lib_common.sh, tests/lib_netmock.sh, php, xmlstarlet, md5sum,
-#   flock, tar, timeout.
+#   lockf or flock, tar, timeout.
 # Modified files: only its own mktemp directory (removed on exit).
 # Side effects: none outside the sandbox; OS mutators are mocks.
 # FreeBSD / pfSense specifics: tar archives stand in for ISO 9660 images; mount/umount,
@@ -53,11 +53,10 @@ SKIP_COUNT=0
 PHP_REAL=$(first_executable "${PHP_BINARY:-php}" php php8.3 /opt/pf/php-tools/extracted/usr/bin/php8.3 || true)
 REAL_XMLSTARLET=$(first_executable "${XMLSTARLET_BINARY:-xmlstarlet}" xmlstarlet xml /opt/pf/php-tools/extracted/usr/bin/xmlstarlet || true)
 REAL_MD5SUM=$(first_executable md5sum || true)
-REAL_FLOCK=$(first_executable flock || true)
 REAL_TIMEOUT=$(first_executable timeout || true)
-if [ -z "$PHP_REAL" ] || [ -z "$REAL_XMLSTARLET" ] || [ -z "$REAL_MD5SUM" ] || [ -z "$REAL_FLOCK" ] \
+if [ -z "$PHP_REAL" ] || [ -z "$REAL_XMLSTARLET" ] || [ -z "$REAL_MD5SUM" ] || [ -z "$T_LOCK_BIN" ] \
     || [ -z "$REAL_TIMEOUT" ] || ! command -v tar >/dev/null 2>&1; then
-    report_case "0" "Dependencies (php, xmlstarlet, md5sum, flock, tar, timeout)" "SKIP" "dependency_missing"
+    report_case "0" "Dependencies (php, xmlstarlet, md5sum, lockf|flock, tar, timeout)" "SKIP" "dependency_missing"
     echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
     exit 0
 fi
@@ -74,6 +73,10 @@ TMPDIR_ROOT=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/pfctx_loglevel.XXXXXX")
 trap 'chmod -R u+w "$TMPDIR_ROOT" 2>/dev/null || true; rm -rf "$TMPDIR_ROOT"' EXIT
 MOCK_BIN="$TMPDIR_ROOT/bin"
 mkdir -p "$MOCK_BIN"
+# rc.d/pfcontext.sh resets PATH to system directories: run a copy whose PATH starts with a directory
+# holding only the host lock tool, so lock.sh keeps the suite's branch (lockf under the emulation).
+mkdir -p "$TMPDIR_ROOT/rcd"
+RC_SERVICE=$(t_lock_path_copy "$RC_SERVICE" "$TMPDIR_ROOT/rcd") || { echo "cannot copy rc.d/pfcontext.sh"; exit 1; }
 
 netmock_install "$MOCK_BIN"
 cat > "$MOCK_BIN/xml" <<EOF
@@ -85,9 +88,9 @@ cat > "$MOCK_BIN/php" <<EOF
 #!/bin/sh
 exec "$PHP_REAL" "\$@"
 EOF
-cat > "$MOCK_BIN/flock" <<EOF
+cat > "$MOCK_BIN/$T_LOCK_TOOL" <<EOF
 #!/bin/sh
-exec "$REAL_FLOCK" "\$@"
+exec "$T_LOCK_BIN" "\$@"
 EOF
 cat > "$MOCK_BIN/pfSsh.php" <<'EOF'
 #!/bin/sh
@@ -824,8 +827,9 @@ EOF
         sandbox "t07f_$_sig" || return 1
         ctx ""
         _sf="$d/in_mount"
-        if [ "$_sig" = "INT" ] && command -v python3 >/dev/null 2>&1; then
-            MOCK_MOUNT_SIGNAL_FILE="$_sf" python3 -c 'import os,signal,sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execvp("sh", ["sh", sys.argv[1]])' "$d/ContextOnly" >/dev/null 2>&1 &
+        if [ "$_sig" = "INT" ]; then
+            t_php_has_pcntl "$PHP_REAL" || { skip_case "php has no pcntl: cannot reset SIGINT for the background run"; return; }
+            ( MOCK_MOUNT_SIGNAL_FILE="$_sf"; export MOCK_MOUNT_SIGNAL_FILE; t_exec_dfl "$PHP_REAL" INT "$d/ContextOnly" ) >/dev/null 2>&1 &
         else
             MOCK_MOUNT_SIGNAL_FILE="$_sf" sh "$d/ContextOnly" >/dev/null 2>&1 &
         fi
@@ -866,8 +870,9 @@ EOF
         sandbox "t07h_$_sig" || return 1
         ctx ""
         _sf="$d/in_flush_date"
-        if [ "$_sig" = "INT" ] && command -v python3 >/dev/null 2>&1; then
-            MOCK_DATE_SIG_FILE="$_sf" python3 -c 'import os,signal,sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execvp("sh", ["sh", sys.argv[1]])' "$d/ContextOnly" >/dev/null 2>&1 &
+        if [ "$_sig" = "INT" ]; then
+            t_php_has_pcntl "$PHP_REAL" || { skip_case "php has no pcntl: cannot reset SIGINT for the background run"; return; }
+            ( MOCK_DATE_SIG_FILE="$_sf"; export MOCK_DATE_SIG_FILE; t_exec_dfl "$PHP_REAL" INT "$d/ContextOnly" ) >/dev/null 2>&1 &
         else
             MOCK_DATE_SIG_FILE="$_sf" sh "$d/ContextOnly" >/dev/null 2>&1 &
         fi
@@ -1099,6 +1104,7 @@ EOF
 }
 
 t10_run_gi() {
+    t_lock_tool_install "$S/bin" || return 1
     PATH="$S/bin:/usr/bin:/bin" TMPDIR="$S/tmp" \
         PFCTX_MODULES_DIR="$SRC_DIR/etc/context.d/modules" \
         PFCTX_STATE_DIR="$S/state" PFCTX_XML_FILE="$S/conf/config.xml" \
@@ -1239,7 +1245,7 @@ if [ -n \"\${MOCK_SRC_SIG_FILE:-}\" ]; then : > \"\$MOCK_SRC_SIG_FILE\"; sleep 1
     _rc=0
     wait "$_pid" || _rc=$?
     if [ "$_rc" -ne 130 ] || [ -n "$(find "$d/tmp" -maxdepth 1 -name 'pfctx_base.*')" ] \
-        || ! "$REAL_FLOCK" -n "$PFCTX_RUN_LOCK" true; then
+        || ! t_lock_try "$PFCTX_RUN_LOCK"; then
         echo "t12b TERM readonly PF_CONTEXT_LOG_LEVEL rc=$_rc"; return 1
     fi
 
@@ -1251,7 +1257,7 @@ if [ -n \"\${MOCK_SRC_SIG_FILE:-}\" ]; then : > \"\$MOCK_SRC_SIG_FILE\"; sleep 1
     _rc=0
     run_ctx || _rc=$?
     if [ "$_rc" -ne 7 ] || [ -n "$(find "$d/tmp" -maxdepth 1 -name 'pfctx_base.*')" ] \
-        || ! "$REAL_FLOCK" -n "$PFCTX_RUN_LOCK" true; then
+        || ! t_lock_try "$PFCTX_RUN_LOCK"; then
         echo "t12c exit 7 readonly PF_CONTEXT_LOG_LEVEL rc=$_rc"; return 1
     fi
 
@@ -1263,7 +1269,7 @@ if [ -n \"\${MOCK_SRC_SIG_FILE:-}\" ]; then : > \"\$MOCK_SRC_SIG_FILE\"; sleep 1
     _rc=0
     run_ctx || _rc=$?
     if [ "$_rc" -ne 7 ] || [ -n "$(find "$d/tmp" -maxdepth 1 -name 'pfctx_base.*')" ] \
-        || ! "$REAL_FLOCK" -n "$PFCTX_RUN_LOCK" true; then
+        || ! t_lock_try "$PFCTX_RUN_LOCK"; then
         echo "t12d_exit readonly PASSWORD rc=$_rc"; return 1
     fi
 
@@ -1281,7 +1287,7 @@ if [ -n \"\${MOCK_SRC_SIG_FILE:-}\" ]; then : > \"\$MOCK_SRC_SIG_FILE\"; sleep 1
     _rc=0
     wait "$_pid" || _rc=$?
     if [ "$_rc" -ne 130 ] || [ -n "$(find "$d/tmp" -maxdepth 1 -name 'pfctx_base.*')" ] \
-        || ! "$REAL_FLOCK" -n "$PFCTX_RUN_LOCK" true; then
+        || ! t_lock_try "$PFCTX_RUN_LOCK"; then
         echo "t12d_term readonly PASSWORD rc=$_rc"; return 1
     fi
 
@@ -1299,7 +1305,7 @@ if [ -n \"\${MOCK_SRC_SIG_FILE:-}\" ]; then : > \"\$MOCK_SRC_SIG_FILE\"; sleep 1
     _rc=0
     ENV_DUMP_ON_DATE="$d/date.env" run_ctx >/dev/null 2>&1 || _rc=$?
     if [ "$_rc" -eq 0 ] || [ -n "$(find "$d/tmp" -maxdepth 1 -name 'pfctx_base.*')" ] \
-        || ! "$REAL_FLOCK" -n "$PFCTX_RUN_LOCK" true; then
+        || ! t_lock_try "$PFCTX_RUN_LOCK"; then
         echo "t12f readonly PASSWORD control rc=$_rc"; return 1
     fi
 }

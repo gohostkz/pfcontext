@@ -28,11 +28,10 @@ SKIP_COUNT=0
 
 PHP_REAL=$(first_executable "${PHP_BINARY:-php}" php php8.3 /opt/pf/php-tools/extracted/usr/bin/php8.3 || true)
 REAL_XMLSTARLET=$(first_executable "${XMLSTARLET_BINARY:-xmlstarlet}" xmlstarlet xml /opt/pf/php-tools/extracted/usr/bin/xmlstarlet || true)
-REAL_FLOCK=$(first_executable flock || true)
 REAL_MD5SUM=$(first_executable md5sum || true)
 
-if [ -z "$PHP_REAL" ] || [ -z "$REAL_XMLSTARLET" ] || [ -z "$REAL_FLOCK" ] || [ -z "$REAL_MD5SUM" ]; then
-    report_case "0" "Проверка зависимостей (php, xmlstarlet, flock, md5sum)" "SKIP" "dependency_missing"
+if [ -z "$PHP_REAL" ] || [ -z "$REAL_XMLSTARLET" ] || [ -z "$T_LOCK_BIN" ] || [ -z "$REAL_MD5SUM" ]; then
+    report_case "0" "Проверка зависимостей (php, xmlstarlet, lockf|flock, md5sum)" "SKIP" "dependency_missing"
     echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
     exit 0
 fi
@@ -57,6 +56,38 @@ REAL_CP=$(command -v cp)
 REAL_MV=$(command -v mv)
 REAL_SED=$(command -v sed)
 REAL_MKTEMP=$(command -v mktemp)
+
+# ---- Lock tool wrapper ----
+# ContextOnly runs with PATH=$MOCK_BIN:/usr/bin:/bin (setup_sandbox), so the host lock tool is put
+# here under its own name (lockf or flock, tests/lib_common.sh) and lock.sh takes the same branch as
+# on pfSense under the emulation. With MOCK_CONFIG_LOCK_BUSY set, a fd-form call on the config lock
+# (matched by dev:inode through php://fd) that finds the lock held leaves that file: the sign that
+# ContextOnly met another holder's lock. flock -w waits in the kernel, so for flock a no-wait probe on
+# the same descriptor comes first (it locks nothing the real call would not lock next).
+cat > "$MOCK_BIN/$T_LOCK_TOOL" <<EOF
+#!/bin/sh
+if [ -n "\${MOCK_CONFIG_LOCK_BUSY:-}" ] && [ "\$#" -gt 0 ]; then
+    eval "_mlb_fd=\\\${\$#}"
+    case "\$_mlb_fd" in
+        ''|*[!0-9]*) ;;
+        *)
+            if "$PHP_REAL" -r '\$a = @fstat(@fopen("php://fd/" . \$argv[1], "r")); \$b = @stat(\$argv[2]);
+                    exit(\$a && \$b && \$a["dev"] === \$b["dev"] && \$a["ino"] === \$b["ino"] ? 0 : 1);' \
+                    "\$_mlb_fd" "\${PFCTX_CONFIG_LOCK:-}" 2>/dev/null; then
+                if [ "$T_LOCK_TOOL" = "lockf" ]; then
+                    _mlb_rc=0; "$T_LOCK_BIN" "\$@" || _mlb_rc=\$?
+                    [ "\$_mlb_rc" -ne 75 ] || : > "\$MOCK_CONFIG_LOCK_BUSY"
+                    exit "\$_mlb_rc"
+                fi
+                _mlb_rc=0; "$T_LOCK_BIN" -x -n -E 75 "\$_mlb_fd" || _mlb_rc=\$?
+                [ "\$_mlb_rc" -ne 75 ] || : > "\$MOCK_CONFIG_LOCK_BUSY"
+            fi
+            ;;
+    esac
+fi
+exec "$T_LOCK_BIN" "\$@"
+EOF
+chmod +x "$MOCK_BIN/$T_LOCK_TOOL"
 
 # ---- pfSense include mocks for ChangePassTool ----
 cat > "$INC_DIR/config.inc" <<'EOF'
@@ -134,7 +165,7 @@ EOF
 cat > "$MOCK_BIN/sed" <<EOF
 #!/bin/sh
 # Translate FreeBSD "sed -i ''" to GNU "sed -i" inside sandboxed tests.
-if [ "\${1:-}" = "-i" ] && [ "\${2:-}" = "" ]; then
+if [ "$T_SED_GNU" = "1" ] && [ "\${1:-}" = "-i" ] && [ "\${2:-}" = "" ]; then
     shift 2
     exec "$REAL_SED" -i "\$@"
 fi
@@ -331,8 +362,8 @@ export PATH="$MOCK_BIN:$PATH"
 file_md5() { "$REAL_MD5SUM" "$1" | awk '{print $1}'; }
 xsel() { "$REAL_XMLSTARLET" sel -t -v "$1" "$2"; }
 count_lines() { if [ -f "$1" ]; then wc -l < "$1" | awk '{print $1}'; else echo 0; fi; }
-run_lock_free() { "$REAL_FLOCK" -n "$PFCTX_RUN_LOCK" true; }
-cfg_lock_free() { "$REAL_FLOCK" -n "$PFCTX_CONFIG_LOCK" true; }
+run_lock_free() { t_lock_try "$PFCTX_RUN_LOCK"; }
+cfg_lock_free() { t_lock_try "$PFCTX_CONFIG_LOCK"; }
 verify_pw() { printf '%s\n%s' "$2" "$1" | "$PHP_REAL" -r '$p = explode("\n", stream_get_contents(STDIN), 2); exit(password_verify($p[1], $p[0]) ? 0 : 1);'; }
 admin_hash() { "$REAL_XMLSTARLET" sel -t -m "//user[name='admin']" -v "bcrypt-hash" -n "$1"; }
 
@@ -344,7 +375,7 @@ build_xml() {
 reset_env() {
     for v in MOCK_HOSTNAME_HOOK MOCK_IFACE_WRITE_HOOK MOCK_ROUTE_HOOK MOCK_RESTART_HOOK \
              MOCK_CD_SOURCE MOCK_MNT_DIR MOCK_MNT_STATE MOCK_CUR_GW MOCK_FAIL_BASE_CP \
-             MOCK_CP_LOCK_LOG PFCTX_EVENT_TYPE PFCTX_MAX_RERUNS PFCTX_RERUN_COUNT \
+             MOCK_CP_LOCK_LOG MOCK_CONFIG_LOCK_BUSY PFCTX_EVENT_TYPE PFCTX_MAX_RERUNS PFCTX_RERUN_COUNT \
              PFCTX_LOCK_INHERITED _pfctx_rl_dir _pfctx_rl_pid XML_BASELINE_FILE \
              XML_BASELINE_HASH XML_BASELINE_TRACKED AUTHORIZED_KEYS_FILE PASSWORD PASSWORD_ROOT \
              SSH_PUBLIC_KEY WAN_GATEWAY SET_HOSTNAME; do
@@ -732,13 +763,13 @@ EOF
     wait_for_file "$d/a_held" || { : > "$d/a_go"; wait "$pa" 2>/dev/null; return 1; }
     wait_for_file "$d/sleeper.pid" || { : > "$d/a_go"; wait "$pa" 2>/dev/null; return 1; }
     lock_held_before=0
-    "$REAL_FLOCK" -n "$PFCTX_RUN_LOCK" true || lock_held_before=1
+    t_lock_try "$PFCTX_RUN_LOCK" || lock_held_before=1
     kill -KILL "$pa"
     : > "$d/a_go"
     wait "$pa" 2>/dev/null || true
     # Wait up to 5s via flock -w 5 for holder to see EOF (while sleeper is STILL ALIVE)
     lock_released=0
-    if "$REAL_FLOCK" -w 5 "$PFCTX_RUN_LOCK" true; then lock_released=1; fi
+    if t_lock_wait 5 "$PFCTX_RUN_LOCK"; then lock_released=1; fi
     sleeper_alive=0
     kill -0 "$(cat "$d/sleeper.pid")" 2>/dev/null && sleeper_alive=1
     : > "$d/stop_sleeper"
@@ -761,7 +792,7 @@ EOF
     pa=$!
     wait_for_file "$d/a_held" || return 1
     kill -KILL "$pa"; : > "$d/a_go"; wait "$pa" 2>/dev/null || true
-    "$REAL_FLOCK" -w 5 "$PFCTX_RUN_LOCK" true || return 1
+    t_lock_wait 5 "$PFCTX_RUN_LOCK" || return 1
     unset MOCK_HOSTNAME_HOOK
     run_sandbox || return 1
     [ "$(xsel //system/hostname "$xml_file")" = "recovered-host" ] && [ ! -f "$PID" ] && run_lock_free
@@ -790,21 +821,32 @@ SET_HOSTNAME="cfg-lock-coexist"
 EOF
     : > "$PFCTX_CONFIG_LOCK"
     : > "$d/gate"
+    # The holder releases config.lock only once ContextOnly's own attempt on it found it held
+    # (cfg_busy, left by the lock tool wrapper): the run must meet the lock, wait and then finish.
+    # Exit 2 = released by the 120 s orphan bound without that sign. Holders never release on their
+    # own timer: a loaded host can make the run slower than any fixed hold.
     "$PHP_REAL" -r '
         $fp = fopen($argv[1], "c+");
         if (!$fp || !flock($fp, LOCK_EX)) { exit(1); }
         file_put_contents($argv[2], "1");
         $t0 = time();
-        while (!file_exists($argv[3]) && time() - $t0 < 5) { usleep(20000); }
-        usleep(150000);
+        while (!file_exists($argv[3]) && time() - $t0 < 120) { usleep(20000); }
+        $met = file_exists($argv[3]);
         flock($fp, LOCK_UN);
         fclose($fp);
-    ' "$PFCTX_CONFIG_LOCK" "$d/cfg_held" "$d/ctx_started" &
+        exit($met ? 0 : 2);
+    ' "$PFCTX_CONFIG_LOCK" "$d/cfg_held" "$d/cfg_busy" &
     php_p=$!
-    wait_for_file "$d/cfg_held" || return 1
-    export MOCK_HOSTNAME_HOOK=": > '$d/ctx_started'"
-    run_sandbox || { rm -f "$d/ctx_started"; wait "$php_p" 2>/dev/null; return 1; }
-    wait "$php_p"
+    wait_for_file "$d/cfg_held" 1200 || { : > "$d/cfg_busy"; t_reap "$php_p" 600; return 1; }
+    export MOCK_CONFIG_LOCK_BUSY="$d/cfg_busy"
+    _t15_rc=0; run_sandbox || _t15_rc=$?
+    unset MOCK_CONFIG_LOCK_BUSY
+    _t15_held=0; t_pid_running "$php_p" && _t15_held=1
+    : > "$d/cfg_busy"
+    _t15_hrc=0; wait "$php_p" || _t15_hrc=$?
+    [ "$_t15_held" -eq 0 ] || { echo "t15a config.lock holder still held the lock after the run"; return 1; }
+    [ "$_t15_hrc" -eq 0 ] || { echo "t15a holder exit $_t15_hrc: the run never met the held config.lock"; return 1; }
+    [ "$_t15_rc" -eq 0 ] || { echo "t15a run failed (rc=$_t15_rc)"; return 1; }
     [ "$(xsel //system/hostname "$xml_file")" = "cfg-lock-coexist" ] && run_lock_free && cfg_lock_free || return 1
 
     # Subcase: config.lock timeout must fail cleanly AND release run lock
@@ -819,14 +861,16 @@ EOF
         if (!$fp || !flock($fp, LOCK_EX)) { exit(1); }
         file_put_contents($argv[2], "1");
         $t0 = time();
-        while (file_exists($argv[3]) && time() - $t0 < 5) { usleep(50000); }
+        while (file_exists($argv[3]) && time() - $t0 < 120) { usleep(50000); }
         flock($fp, LOCK_UN);
         fclose($fp);
     ' "$PFCTX_CONFIG_LOCK" "$d/cfg_held" "$d/gate" &
     php_p=$!
-    wait_for_file "$d/cfg_held" || return 1
+    wait_for_file "$d/cfg_held" 1200 || return 1
     rc=0; run_sandbox || rc=$?
+    _t15_held=0; kill -0 "$php_p" 2>/dev/null || _t15_held=1
     rm -f "$d/gate"; wait "$php_p" 2>/dev/null
+    [ "$_t15_held" -eq 0 ] || { echo "t15b config.lock holder ended before the run did"; return 1; }
     [ "$rc" -eq 1 ] && run_lock_free && grep -q 'STATE=NOT_SAVED' "$LOG"
 }
 

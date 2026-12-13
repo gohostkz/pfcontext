@@ -11,7 +11,7 @@
 #   PFCTX_CASE_JOBS (default 4).
 # Outputs / Exit codes:
 #   PASS/FAIL/SKIP per scenario and SUMMARY line; exits 0 when FAIL=0.
-# Dependencies: tests/lib_common.sh, tests/lib_netmock.sh, php, xmlstarlet, md5sum, flock.
+# Dependencies: tests/lib_common.sh, tests/lib_netmock.sh, php, xmlstarlet, md5sum, lockf or flock.
 # Modified files: only its own mktemp directory (removed on exit).
 # Side effects: none outside sandbox; all OS mutators are mocks.
 # FreeBSD / pfSense specifics: ifconfig/netstat/route/sysctl/pfSsh.php/xml mocks
@@ -37,9 +37,8 @@ SKIP_COUNT=0
 PHP_REAL=$(first_executable "${PHP_BINARY:-php}" php php8.3 /opt/pf/php-tools/extracted/usr/bin/php8.3 || true)
 REAL_XMLSTARLET=$(first_executable "${XMLSTARLET_BINARY:-xmlstarlet}" xmlstarlet xml /opt/pf/php-tools/extracted/usr/bin/xmlstarlet || true)
 REAL_MD5SUM=$(first_executable md5sum || true)
-REAL_FLOCK=$(first_executable flock || true)
-if [ -z "$PHP_REAL" ] || [ -z "$REAL_XMLSTARLET" ] || [ -z "$REAL_MD5SUM" ] || [ -z "$REAL_FLOCK" ]; then
-    report_case "0" "Dependencies (php, xmlstarlet, md5sum, flock)" "SKIP" "dependency_missing"
+if [ -z "$PHP_REAL" ] || [ -z "$REAL_XMLSTARLET" ] || [ -z "$REAL_MD5SUM" ] || [ -z "$T_LOCK_BIN" ]; then
+    report_case "0" "Dependencies (php, xmlstarlet, md5sum, lockf|flock)" "SKIP" "dependency_missing"
     echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
     exit 0
 fi
@@ -129,9 +128,9 @@ cat > "$MOCK_BIN/php" <<EOF
 #!/bin/sh
 exec "$PHP_REAL" "\$@"
 EOF
-cat > "$MOCK_BIN/flock" <<EOF
+cat > "$MOCK_BIN/$T_LOCK_TOOL" <<EOF
 #!/bin/sh
-exec "$REAL_FLOCK" "\$@"
+exec "$T_LOCK_BIN" "\$@"
 EOF
 cat > "$MOCK_BIN/pfSsh.php" <<EOF
 #!/bin/sh
@@ -225,7 +224,7 @@ if [ -f "${MOCK_ROUTES6_FILE:-}" ] && [ -s "${MOCK_ROUTES6_FILE:-}" ]; then
 fi
 exit 0
 EOF
-chmod +x "$MOCK_BIN/xml" "$MOCK_BIN/php" "$MOCK_BIN/flock" \
+chmod +x "$MOCK_BIN/xml" "$MOCK_BIN/php" "$MOCK_BIN/$T_LOCK_TOOL" \
     "$MOCK_BIN/pfSsh.php" "$MOCK_BIN/rc.reload_all" "$MOCK_BIN/dns-reload" \
     "$MOCK_BIN/sysctl" "$MOCK_BIN/netstat"
 

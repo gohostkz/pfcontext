@@ -32,17 +32,20 @@ first_executable() { first_executable_strict "$@"; }
 
 PHP_REAL=$(first_executable "${PHP_BINARY:-php}" php php8.3 /opt/pf/php-tools/extracted/usr/bin/php8.3 || true)
 REAL_XMLSTARLET=$(first_executable "${XMLSTARLET_BINARY:-xmlstarlet}" xmlstarlet xml /opt/pf/php-tools/extracted/usr/bin/xmlstarlet || true)
-REAL_FLOCK=$(first_executable flock || true)
 PKG_REAL=$(first_executable "${PFCTX_PKG_BIN:-}" pkg-static pkg /opt/pf/pkg-tools/sbin/pkg /opt/pf/pkg-tools/bin/pkg || true)
 
-if [ -z "$PHP_REAL" ] || [ -z "$REAL_XMLSTARLET" ] || [ -z "$REAL_FLOCK" ]; then
-    report_case "0" "Проверка зависимостей (php, xmlstarlet, flock)" "SKIP" "dependency_missing"
+if [ -z "$PHP_REAL" ] || [ -z "$REAL_XMLSTARLET" ] || [ -z "$T_LOCK_BIN" ]; then
+    report_case "0" "Проверка зависимостей (php, xmlstarlet, lockf|flock)" "SKIP" "dependency_missing"
     echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
     exit 0
 fi
 
 TMPDIR_ROOT=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/pfctx_log71.XXXXXX")
 trap 'rm -rf "$TMPDIR_ROOT"' EXIT
+# rc.d/pfcontext.sh resets PATH to system directories: run a copy whose PATH starts with a directory
+# holding only the host lock tool, so lock.sh keeps the suite's branch (lockf under the emulation).
+mkdir -p "$TMPDIR_ROOT/rcd"
+RC_SERVICE=$(t_lock_path_copy "$RC_SERVICE" "$TMPDIR_ROOT/rcd") || { echo "cannot copy rc.d/pfcontext.sh"; exit 1; }
 
 LOG_LINE_RE='^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} \[(INFO|WARN|ERROR|DEBUG)\] \[pfcontext:[^]]+\] \[PID:[0-9]+\] \[RUN:[^]]+\] \[SRC:[^]]+\] \[[^]]+\] \[RES:(OK|CHANGED|UNCHANGED|SKIPPED|ERROR|PARTIAL|RECOVERED|DEFERRED)\] \[RC:[0-9]+\] .+$'
 
@@ -158,7 +161,7 @@ EOF
     _real_sed=$(command -v sed)
     cat > "$BIN/sed" <<EOF
 #!/bin/sh
-if [ "\${1:-}" = "-i" ] && [ "\${2:-}" = "" ]; then
+if [ "$T_SED_GNU" = "1" ] && [ "\${1:-}" = "-i" ] && [ "\${2:-}" = "" ]; then
     shift 2
     exec "$_real_sed" -i "\$@"
 fi

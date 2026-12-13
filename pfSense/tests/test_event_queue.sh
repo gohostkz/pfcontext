@@ -28,7 +28,6 @@ SKIP_COUNT=0
 
 PHP_REAL=$(first_executable "${PHP_BINARY:-php}" php php8.3 /opt/pf/php-tools/extracted/usr/bin/php8.3 || true)
 REAL_XMLSTARLET=$(first_executable "${XMLSTARLET_BINARY:-xmlstarlet}" xmlstarlet xml /opt/pf/php-tools/extracted/usr/bin/xmlstarlet || true)
-REAL_FLOCK=$(first_executable flock || true)
 REAL_MD5SUM=$(first_executable md5sum || true)
 
 if [ "${REQUIRE_REAL_XMLSTARLET:-0}" = "1" ] && [ -z "$REAL_XMLSTARLET" ]; then
@@ -37,8 +36,8 @@ if [ "${REQUIRE_REAL_XMLSTARLET:-0}" = "1" ] && [ -z "$REAL_XMLSTARLET" ]; then
     exit 0
 fi
 
-if [ -z "$PHP_REAL" ] || [ -z "$REAL_XMLSTARLET" ] || [ -z "$REAL_FLOCK" ] || [ -z "$REAL_MD5SUM" ]; then
-    report_case "0" "Проверка зависимостей (php, xmlstarlet, flock, md5sum)" "SKIP" "dependency_missing"
+if [ -z "$PHP_REAL" ] || [ -z "$REAL_XMLSTARLET" ] || [ -z "$T_LOCK_BIN" ] || [ -z "$REAL_MD5SUM" ]; then
+    report_case "0" "Проверка зависимостей (php, xmlstarlet, lockf|flock, md5sum)" "SKIP" "dependency_missing"
     echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
     exit 0
 fi
@@ -127,17 +126,20 @@ eval(\$code);
 EOF
 
 # ---- Stateful OS / pfSense command mocks ----
-cat > "$MOCK_BIN/flock" <<EOF
+cat > "$MOCK_BIN/$T_LOCK_TOOL" <<EOF
 #!/bin/sh
+# One refused no-wait attempt: "flock -n" or "lockf -t 0".
 if [ -n "\${MOCK_FLOCK_CONFLICT_ONCE_DIR:-}" ] && [ ! -e "\$MOCK_FLOCK_CONFLICT_ONCE_DIR" ]; then
+    _fp=""
     for _fa in "\$@"; do
-        if [ "\$_fa" = "-n" ]; then
+        if [ "\$_fa" = "-n" ] || { [ "\$_fp" = "-t" ] && [ "\$_fa" = "0" ]; }; then
             mkdir -p "\$MOCK_FLOCK_CONFLICT_ONCE_DIR" 2>/dev/null || true
             exit 75
         fi
+        _fp=\$_fa
     done
 fi
-exec "$REAL_FLOCK" "\$@"
+exec "$T_LOCK_BIN" "\$@"
 EOF
 
 cat > "$MOCK_BIN/php" <<EOF
@@ -152,7 +154,7 @@ EOF
 
 cat > "$MOCK_BIN/sed" <<EOF
 #!/bin/sh
-if [ "\${1:-}" = "-i" ] && [ "\${2:-}" = "" ]; then
+if [ "$T_SED_GNU" = "1" ] && [ "\${1:-}" = "-i" ] && [ "\${2:-}" = "" ]; then
     shift 2
     exec "$REAL_SED" -i "\$@"
 fi
@@ -429,7 +431,7 @@ export PATH="$MOCK_BIN:$PATH"
 file_md5() { "$REAL_MD5SUM" "$1" | awk '{print $1}'; }
 xsel() { "$REAL_XMLSTARLET" sel -t -v "$1" "$2"; }
 count_lines() { if [ -f "$1" ]; then wc -l < "$1" | awk '{print $1}'; else echo 0; fi; }
-run_lock_free() { "$REAL_FLOCK" -n "$PFCTX_RUN_LOCK" true; }
+run_lock_free() { t_lock_try "$PFCTX_RUN_LOCK"; }
 cur_default_gw() { awk '/^default[[:space:]]/{print $2; exit}' "$MOCK_ROUTES_FILE" 2>/dev/null; }
 cur_hostname() { cat "$MOCK_HOSTNAME_FILE" 2>/dev/null; }
 iface_primary_ip() { sed -n 's/^IP=\([^|]*\)|.*/\1/p' "$MOCK_NET_DIR/ifaces/$1" 2>/dev/null | head -n 1; }
@@ -630,7 +632,7 @@ EOF
     pa=$!
     wait_for_file "$d/killed_once" || return 1
     kill -KILL "$pa"; : > "$d/stop_kill"; wait "$pa" 2>/dev/null || true
-    "$REAL_FLOCK" -w 5 "$PFCTX_RUN_LOCK" true || return 1
+    t_lock_wait 5 "$PFCTX_RUN_LOCK" || return 1
     [ "$(ev_count -name 'inflight.*')" -ge 1 ] || return 1
     unset MOCK_HOSTNAME_HOOK
     run_queue || return 1
@@ -655,7 +657,7 @@ EOF
     pb=$!
     wait_for_file "$d/killed_post" || return 1
     kill -KILL "$pb"; : > "$d/stop_kill"; wait "$pb" 2>/dev/null || true
-    "$REAL_FLOCK" -w 5 "$PFCTX_RUN_LOCK" true || return 1
+    t_lock_wait 5 "$PFCTX_RUN_LOCK" || return 1
     [ "$(count_lines "$MV_COUNT_FILE")" -eq 1 ] && [ "$(ev_count -name 'inflight.*')" -ge 1 ] || return 1
     unset MOCK_RESTART_HOOK
     mv_before=$(count_lines "$MV_COUNT_FILE")
@@ -735,20 +737,25 @@ EOF
     export PFCTX_LOCK_TIMEOUT=1
     export PFCTX_NOW_EPOCH=3000
     export PFCTX_RETRY_BASE_DELAY=60
+    # The holder keeps config.lock until the case releases it (cfg_unlock): the run must meet a held
+    # lock from start to end however slow it is (lock.sh counts its timeout in polls, and on a loaded
+    # host a poll can take far longer than 50 ms). 120 s only bounds an orphan.
     "$PHP_REAL" -r '
         $fp = fopen($argv[1], "c+");
         flock($fp, LOCK_EX);
         file_put_contents($argv[2], "1");
         $t0 = time();
-        while (!file_exists($argv[3]) && time() - $t0 < 10) { usleep(50000); }
+        while (!file_exists($argv[3]) && time() - $t0 < 120) { usleep(50000); }
         flock($fp, LOCK_UN); fclose($fp);
     ' "$PFCTX_CONFIG_LOCK" "$d/cfg_locked" "$d/cfg_unlock" &
     lpid=$!
-    wait_for_file "$d/cfg_locked" || { kill "$lpid" 2>/dev/null; return 1; }
+    wait_for_file "$d/cfg_locked" 1200 || { kill "$lpid" 2>/dev/null; return 1; }
     before_md5=$(file_md5 "$xml_file")
     rc=0; run_sandbox || rc=$?
+    _t07_held=0; kill -0 "$lpid" 2>/dev/null || _t07_held=1
     : > "$d/cfg_unlock"
     wait "$lpid" 2>/dev/null || true
+    [ "$_t07_held" -eq 0 ] || { echo "config.lock holder ended before the run did"; return 1; }
     rfile=$(find "$PFCTX_EVENT_DIR" -maxdepth 1 -name 'retry.*' | head -n 1)
     [ "$rc" -eq 1 ] && [ "$(file_md5 "$xml_file")" = "$before_md5" ] \
         && [ -n "$rfile" ] \
@@ -1039,7 +1046,7 @@ EOF
     pa=$!
     wait_for_file "$d/kill_now" || return 1
     kill -KILL "$pa"; : > "$d/stop_kill"; wait "$pa" 2>/dev/null || true
-    "$REAL_FLOCK" -w 5 "$PFCTX_RUN_LOCK" true || return 1
+    t_lock_wait 5 "$PFCTX_RUN_LOCK" || return 1
     # Verify journal persisted in TMPDIR (uncleaned after SIGKILL), IP/route changed, XML still old
     orphan_j=$(find "$d/tmp" -maxdepth 2 -name 'journal' | wc -l | awk '{print $1}')
     [ "$orphan_j" -ge 1 ] \
@@ -1071,7 +1078,7 @@ EOF
     pb=$!
     wait_for_file "$d/kill_now" || return 1
     kill -KILL "$pb"; : > "$d/stop_kill"; wait "$pb" 2>/dev/null || true
-    "$REAL_FLOCK" -w 5 "$PFCTX_RUN_LOCK" true || return 1
+    t_lock_wait 5 "$PFCTX_RUN_LOCK" || return 1
     # Simulate independent WebGUI edit to domain after SIGKILL
     "$REAL_XMLSTARLET" ed -L -u "//system/domain" -v "webgui-preserved.local" "$xml_file"
     unset MOCK_HOSTNAME_HOOK

@@ -37,10 +37,9 @@ SKIP_COUNT=0
 PHP_REAL=$(first_executable "${PHP_BINARY:-php}" php php8.3 /opt/pf/php-tools/extracted/usr/bin/php8.3 || true)
 REAL_XMLSTARLET=$(first_executable "${XMLSTARLET_BINARY:-xmlstarlet}" xmlstarlet xml /opt/pf/php-tools/extracted/usr/bin/xmlstarlet || true)
 REAL_MD5SUM=$(first_executable md5sum || true)
-REAL_FLOCK=$(first_executable flock || true)
-if [ -z "$PHP_REAL" ] || [ -z "$REAL_XMLSTARLET" ] || [ -z "$REAL_MD5SUM" ] || [ -z "$REAL_FLOCK" ] \
+if [ -z "$PHP_REAL" ] || [ -z "$REAL_XMLSTARLET" ] || [ -z "$REAL_MD5SUM" ] || [ -z "$T_LOCK_BIN" ] \
     || ! command -v tar >/dev/null 2>&1; then
-    report_case "0" "Dependencies (php, xmlstarlet, md5sum, flock, tar)" "SKIP" "dependency_missing"
+    report_case "0" "Dependencies (php, xmlstarlet, md5sum, lockf|flock, tar)" "SKIP" "dependency_missing"
     echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
     exit 0
 fi
@@ -57,6 +56,10 @@ TMPDIR_ROOT=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/pfctx_policy.XXXXXX")
 trap 'rm -rf "$TMPDIR_ROOT"' EXIT
 MOCK_BIN="$TMPDIR_ROOT/bin"
 mkdir -p "$MOCK_BIN"
+# rc.d/pfcontext.sh resets PATH to system directories: run a copy whose PATH starts with a directory
+# holding only the host lock tool, so lock.sh keeps the suite's branch (lockf under the emulation).
+mkdir -p "$TMPDIR_ROOT/rcd"
+RC_SERVICE=$(t_lock_path_copy "$RC_SERVICE" "$TMPDIR_ROOT/rcd") || { echo "cannot copy rc.d/pfcontext.sh"; exit 1; }
 
 # ---- Mocks: OS state from lib_netmock.sh; xml logs every edit; pfSense entry points log calls ----
 netmock_install "$MOCK_BIN"
@@ -70,9 +73,9 @@ cat > "$MOCK_BIN/php" <<EOF
 echo "php \$*" >> "\${PHP_LOG:-/dev/null}"
 exec "$PHP_REAL" "\$@"
 EOF
-cat > "$MOCK_BIN/flock" <<EOF
+cat > "$MOCK_BIN/$T_LOCK_TOOL" <<EOF
 #!/bin/sh
-exec "$REAL_FLOCK" "\$@"
+exec "$T_LOCK_BIN" "\$@"
 EOF
 # pfSense PHP entry points: every call is logged; the one-time jobs report a final result.
 cat > "$MOCK_BIN/pfSsh.php" <<'EOF'
@@ -682,8 +685,8 @@ fi"
         esac
         [ -s "$d/bg.pid" ] || { echo "$_t16_p: context.sh not run"; _ok=0; }
         if [ -e "$d/fds.open" ]; then echo "$_t16_p: open fds $(tr '\n' ' ' < "$d/fds.open")"; _ok=0; fi
-        "$REAL_FLOCK" -n "$PFCTX_RUN_LOCK" true || { echo "$_t16_p: run lock held"; _ok=0; }
-        "$REAL_FLOCK" -n "$PFCTX_CONFIG_LOCK" true || { echo "$_t16_p: config lock held"; _ok=0; }
+        t_lock_try "$PFCTX_RUN_LOCK" || { echo "$_t16_p: run lock held"; _ok=0; }
+        t_lock_try "$PFCTX_CONFIG_LOCK" || { echo "$_t16_p: config lock held"; _ok=0; }
         rm -f "$d/fds.open"
     done
     while read -r _p; do kill "$_p" 2>/dev/null || true; done < "$d/bg.pid"

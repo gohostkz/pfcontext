@@ -27,7 +27,7 @@
 # Inputs: PFCTX_SRC_DIR (default: repo root), PHP_BINARY, XMLSTARLET_BINARY,
 #   PFCTX_CASE_JOBS, PFCTX_DEBUG.
 # Outputs: one row per case + "SUMMARY: PASS=n FAIL=n SKIP=n"; exit 1 on FAIL.
-# Dependencies: tests/lib_common.sh, tests/lib_netmock.sh, php, xmlstarlet, md5sum, flock.
+# Dependencies: tests/lib_common.sh, tests/lib_netmock.sh, php, xmlstarlet, md5sum, lockf or flock.
 # Modified files: only its own mktemp directory (removed on exit).
 # Side effects: none outside sandbox; all OS mutators are mocks.
 # FreeBSD / pfSense specifics: netstat/route/ifconfig/pfSsh.php/xml mocks emulate CE 2.9.2.
@@ -53,12 +53,13 @@ SKIP_COUNT=0
 PHP_REAL=$(first_executable "${PHP_BINARY:-php}" php php8.3 /opt/pf/php-tools/extracted/usr/bin/php8.3 || true)
 REAL_XMLSTARLET=$(first_executable "${XMLSTARLET_BINARY:-xmlstarlet}" xmlstarlet xml /opt/pf/php-tools/extracted/usr/bin/xmlstarlet || true)
 REAL_MD5SUM=$(first_executable md5sum || true)
-REAL_FLOCK=$(first_executable flock || true)
-if [ -z "$PHP_REAL" ] || [ -z "$REAL_XMLSTARLET" ] || [ -z "$REAL_MD5SUM" ] || [ -z "$REAL_FLOCK" ]; then
-    report_case "0" "Dependencies (php, xmlstarlet, md5sum, flock)" "SKIP" "dependency_missing"
+if [ -z "$PHP_REAL" ] || [ -z "$REAL_XMLSTARLET" ] || [ -z "$REAL_MD5SUM" ] || [ -z "$T_LOCK_BIN" ]; then
+    report_case "0" "Dependencies (php, xmlstarlet, md5sum, lockf|flock)" "SKIP" "dependency_missing"
     echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
     exit 0
 fi
+# The netstat mock (a quoted here-document) holds the config lock with the host's lock tool.
+export T_LOCK_BIN T_LOCK_HOLD
 for _req in "$CONTEXT_ONLY" "$GOLDEN_BIN" "$FIXTURE_XML"; do
     if [ ! -f "$_req" ]; then
         report_case "0" "Project file $_req" "FAIL" "missing_required_file"
@@ -92,9 +93,9 @@ cat > "$MOCK_BIN/php" <<EOF
 #!/bin/sh
 exec "$PHP_REAL" "\$@"
 EOF
-cat > "$MOCK_BIN/flock" <<EOF
+cat > "$MOCK_BIN/$T_LOCK_TOOL" <<EOF
 #!/bin/sh
-exec "$REAL_FLOCK" "\$@"
+exec "$T_LOCK_BIN" "\$@"
 EOF
 cat > "$MOCK_BIN/pfSsh.php" <<'EOF'
 #!/bin/sh
@@ -140,13 +141,18 @@ if [ -n "${MOCK_NETSTAT_HOLD_LOCK:-}" ] && [ -f "$MOCK_NETSTAT_HOLD_LOCK" ] \
         rm -f "$MOCK_NETSTAT_HOLD_LOCK"
         _ns_rdy="${MOCK_NETSTAT_HOLD_LOCK}.ready"
         _ns_pidf="${MOCK_NETSTAT_HOLD_LOCK}.pid"
-        flock "$PFCTX_CONFIG_LOCK" sh -c 'printf "1\n" > "$1"; sleep 4' _ "$_ns_rdy" </dev/null >/dev/null 2>&1 &
+        # The holder keeps config.lock until the case creates <trigger>.release (600 polls of 0.2 s
+        # only bound an orphan); netstat returns only once the lock is held, else it leaves
+        # <trigger>.notready for the case to fail on: never a silent run against a free lock.
+        # shellcheck disable=SC2086 # T_LOCK_HOLD is an option list (lockf or flock, tests/lib_common.sh).
+        "$T_LOCK_BIN" $T_LOCK_HOLD "$PFCTX_CONFIG_LOCK" sh -c 'printf "1\n" > "$1"; _i=0; while [ ! -e "$2" ] && [ "$_i" -lt 600 ]; do sleep 0.2; _i=$((_i + 1)); done' _ "$_ns_rdy" "${MOCK_NETSTAT_HOLD_LOCK}.release" </dev/null >/dev/null 2>&1 &
         printf '%s\n' "$!" > "$_ns_pidf"
         _ns_w=0
-        while [ ! -s "$_ns_rdy" ] && [ "$_ns_w" -lt 40 ]; do
+        while [ ! -s "$_ns_rdy" ] && [ "$_ns_w" -lt 600 ]; do
             sleep 0.05 2>/dev/null || sleep 1
             _ns_w=$((_ns_w + 1))
         done
+        [ -s "$_ns_rdy" ] || : > "${MOCK_NETSTAT_HOLD_LOCK}.notready"
     else
         printf '%s\n' "$_ns_hrem" > "$MOCK_NETSTAT_HOLD_LOCK"
     fi
@@ -797,9 +803,13 @@ ETH0_TYPE='lan'
 ETH0_GATEWAY='192.168.1.1'"
     _rc=0
     PFCTX_LOCK_TIMEOUT=1 MOCK_NETSTAT_HOLD_LOCK="$d/holdlock.trig" run_ctx || _rc=$?
-    if [ -s "$d/holdlock.trig.pid" ]; then
-        _hpid=$(cat "$d/holdlock.trig.pid" 2>/dev/null || true)
-        [ -n "$_hpid" ] && kill "$_hpid" 2>/dev/null || true
+    _hpid=$(cat "$d/holdlock.trig.pid" 2>/dev/null || true)
+    _held=1
+    [ -n "$_hpid" ] && kill -0 "$_hpid" 2>/dev/null && _held=0
+    : > "$d/holdlock.trig.release"
+    [ -n "$_hpid" ] && { wait_for_pid_exit "$_hpid" || kill "$_hpid" 2>/dev/null || true; }
+    if [ -e "$d/holdlock.trig.notready" ] || [ "$_held" -ne 0 ]; then
+        echo "t07h config.lock holder not ready before netstat returned, or ended before the run did"; return 1
     fi
     if [ "$_rc" -ne 0 ] || ! assert_langw_xml "192.168.1.1" \
         || [ "$(count_lines "$ROUTE_LOG")" -ne 0 ] \
@@ -922,6 +932,7 @@ EOF
 exit 0
 EOF
     chmod +x "$S/bin"/*
+    t_lock_tool_install "$S/bin" || return 1
     PATH="$S/bin:/usr/bin:/bin" TMPDIR="$S/tmp" \
         PFCTX_MODULES_DIR="$SRC_DIR/etc/context.d/modules" \
         PFCTX_STATE_DIR="$S/state" PFCTX_XML_FILE="$S/conf/config.xml" \

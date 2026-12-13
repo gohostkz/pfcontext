@@ -28,7 +28,6 @@ SKIP_COUNT=0
 
 PHP_REAL=$(first_executable "${PHP_BINARY:-php}" php php8.3 /opt/pf/php-tools/extracted/usr/bin/php8.3 || true)
 REAL_XMLSTARLET=$(first_executable "${XMLSTARLET_BINARY:-xmlstarlet}" xmlstarlet xml /opt/pf/php-tools/extracted/usr/bin/xmlstarlet || true)
-REAL_FLOCK=$(first_executable flock || true)
 REAL_MD5SUM=$(first_executable md5sum || true)
 
 if [ "${REQUIRE_REAL_XMLSTARLET:-0}" = "1" ] && [ -z "$REAL_XMLSTARLET" ]; then
@@ -37,8 +36,8 @@ if [ "${REQUIRE_REAL_XMLSTARLET:-0}" = "1" ] && [ -z "$REAL_XMLSTARLET" ]; then
     exit 0
 fi
 
-if [ -z "$PHP_REAL" ] || [ -z "$REAL_XMLSTARLET" ] || [ -z "$REAL_FLOCK" ] || [ -z "$REAL_MD5SUM" ]; then
-    report_case "0" "Проверка зависимостей (php, xmlstarlet, flock, md5sum)" "SKIP" "dependency_missing"
+if [ -z "$PHP_REAL" ] || [ -z "$REAL_XMLSTARLET" ] || [ -z "$T_LOCK_BIN" ] || [ -z "$REAL_MD5SUM" ]; then
+    report_case "0" "Проверка зависимостей (php, xmlstarlet, lockf|flock, md5sum)" "SKIP" "dependency_missing"
     echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
     exit 0
 fi
@@ -88,9 +87,9 @@ cat > "$INC_DIR/pfSsh_runner.php" <<EOF
 eval(\$code);
 EOF
 
-cat > "$MOCK_BIN/flock" <<EOF
+cat > "$MOCK_BIN/$T_LOCK_TOOL" <<EOF
 #!/bin/sh
-exec "$REAL_FLOCK" "\$@"
+exec "$T_LOCK_BIN" "\$@"
 EOF
 
 cat > "$MOCK_BIN/php" <<EOF
@@ -105,7 +104,7 @@ EOF
 
 cat > "$MOCK_BIN/sed" <<EOF
 #!/bin/sh
-if [ "\${1:-}" = "-i" ] && [ "\${2:-}" = "" ]; then
+if [ "$T_SED_GNU" = "1" ] && [ "\${1:-}" = "-i" ] && [ "\${2:-}" = "" ]; then
     shift 2
     exec "$REAL_SED" -i "\$@"
 fi
@@ -117,7 +116,7 @@ EOF
 cat > "$MOCK_BIN/date" <<EOF
 #!/bin/sh
 if [ -n "\${MOCK_QR_SIG_HOOK:-}" ] && [ -n "\${PFCTX_RUN_LOCK:-}" ]; then
-    if ! "$REAL_FLOCK" -n "\$PFCTX_RUN_LOCK" true 2>/dev/null; then
+    if ! "$T_LOCK_BIN" $T_LOCK_NB "\$PFCTX_RUN_LOCK" true 2>/dev/null; then
         if [ -n "\${MOCK_QR_READY_FILE:-}" ] && mkdir "\${MOCK_QR_READY_FILE}.once" 2>/dev/null; then
             : > "\$MOCK_QR_READY_FILE"
             _sq_i=0
@@ -246,8 +245,8 @@ export PATH="$MOCK_BIN:$PATH"
 
 xsel() { "$REAL_XMLSTARLET" sel -t -v "$1" "$2"; }
 count_lines() { if [ -f "$1" ]; then wc -l < "$1" | awk '{print $1}'; else echo 0; fi; }
-run_lock_free() { "$REAL_FLOCK" -n "$PFCTX_RUN_LOCK" true; }
-boot_lock_free() { "$REAL_FLOCK" -n "$PFCTX_BOOT_LOCK" true; }
+run_lock_free() { t_lock_try "$PFCTX_RUN_LOCK"; }
+boot_lock_free() { t_lock_try "$PFCTX_BOOT_LOCK"; }
 cur_hostname() { cat "$MOCK_HOSTNAME_FILE" 2>/dev/null; }
 
 state_field() {
@@ -777,11 +776,8 @@ EOF
     export MOCK_QR_SIG_HOOK=1
     export MOCK_QR_READY_FILE="$d/qr.ready"
     export MOCK_QR_GO_FILE="$d/qr.go"
-    if command -v python3 >/dev/null 2>&1; then
-        python3 -c 'import os,signal,sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execvp("sh", ["sh", sys.argv[1]])' "$d/modules/queue-runner.sh" &
-    else
-        sh "$d/modules/queue-runner.sh" &
-    fi
+    t_php_has_pcntl "$PHP_REAL" || { skip_case "php has no pcntl: cannot reset SIGINT for the background run"; return; }
+    t_exec_dfl "$PHP_REAL" INT "$d/modules/queue-runner.sh" &
     qp=$!
     wait_for_file "$d/qr.ready" || { : > "$d/qr.go"; wait "$qp" 2>/dev/null; return 1; }
     kill -TERM "$qp"
@@ -805,11 +801,8 @@ EOF
     export MOCK_QR_SIG_HOOK=1
     export MOCK_QR_READY_FILE="$d/qr.ready"
     export MOCK_QR_GO_FILE="$d/qr.go"
-    if command -v python3 >/dev/null 2>&1; then
-        python3 -c 'import os,signal,sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execvp("sh", ["sh", sys.argv[1]])' "$d/modules/queue-runner.sh" &
-    else
-        sh "$d/modules/queue-runner.sh" &
-    fi
+    t_php_has_pcntl "$PHP_REAL" || { skip_case "php has no pcntl: cannot reset SIGINT for the background run"; return; }
+    t_exec_dfl "$PHP_REAL" INT "$d/modules/queue-runner.sh" &
     qp=$!
     wait_for_file "$d/qr.ready" || { : > "$d/qr.go"; wait "$qp" 2>/dev/null; return 1; }
     kill -INT "$qp"

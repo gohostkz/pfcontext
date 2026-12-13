@@ -26,11 +26,10 @@ SKIP_COUNT=0
 
 PHP_REAL=$(first_executable "${PHP_BINARY:-php}" php php8.3 /opt/pf/php-tools/extracted/usr/bin/php8.3 || true)
 REAL_XMLSTARLET=$(first_executable "${XMLSTARLET_BINARY:-xmlstarlet}" xmlstarlet xml /opt/pf/php-tools/extracted/usr/bin/xmlstarlet || true)
-REAL_FLOCK=$(first_executable flock || true)
 REAL_MD5SUM=$(first_executable md5sum || true)
 
-if [ -z "$PHP_REAL" ] || [ -z "$REAL_XMLSTARLET" ] || [ -z "$REAL_FLOCK" ] || [ -z "$REAL_MD5SUM" ] || [ ! -r /proc/locks ]; then
-    report_case "0" "Проверка зависимостей (php, xmlstarlet, flock, md5sum, /proc/locks)" "SKIP" "dependency_missing"
+if [ -z "$PHP_REAL" ] || [ -z "$REAL_XMLSTARLET" ] || [ -z "$T_LOCK_BIN" ] || [ -z "$REAL_MD5SUM" ]; then
+    report_case "0" "Проверка зависимостей (php, xmlstarlet, lockf|flock, md5sum)" "SKIP" "dependency_missing"
     echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
     exit 0
 fi
@@ -194,11 +193,15 @@ cat > "$MOCK_BIN/sync" <<EOF
 if [ -n "\${MOCK_SYNC_HOOK_CMD:-}" ]; then sh -c "\$MOCK_SYNC_HOOK_CMD"; fi
 exec "$REAL_SYNC" "\$@"
 EOF
-cat > "$MOCK_BIN/flock" <<EOF
+cat > "$MOCK_BIN/$T_LOCK_TOOL" <<EOF
 #!/bin/sh
-# Marker for t17: this process (exec keeps the PID) and dev:inode of the lock file it was given on fd 3.
-if [ -n "\${MOCK_FLOCK_MARK:-}" ]; then { echo "\$\$"; stat -L -c '%d:%i' /dev/fd/3 2>/dev/null; } > "\$MOCK_FLOCK_MARK"; fi
-exec "$REAL_FLOCK" "\$@"
+# Marker for t17: the holder subshell of lock.sh that called this lock tool (it lives for the whole wait
+# with either tool: flock waits in the kernel, "lockf -t 0" is run again in a poll loop) and dev:inode of
+# the lock file on fd 3, read through php://fd (FreeBSD has no /dev/fd/3 without fdescfs).
+if [ -n "\${MOCK_FLOCK_MARK:-}" ]; then
+    { echo "\$PPID"; "$PHP_REAL" -r '\$s = @fstat(fopen("php://fd/3", "r")); if (\$s) { echo \$s["dev"], ":", \$s["ino"], "\\n"; }'; } > "\$MOCK_FLOCK_MARK"
+fi
+exec "$T_LOCK_BIN" "\$@"
 EOF
 chmod +x "$MOCK_BIN"/*
 
@@ -225,7 +228,7 @@ count_lines() { if [ -f "$1" ]; then wc -l < "$1" | awk '{print $1}'; else echo 
 verify_pw() { printf '%s\n%s' "$2" "$1" | "$PHP_REAL" -r '$p = explode("\n", stream_get_contents(STDIN), 2); exit(password_verify($p[1], $p[0]) ? 0 : 1);'; }
 admin_hash() { "$REAL_XMLSTARLET" sel -t -m "//user[name='admin']" -v "bcrypt-hash" -n "$1"; }
 wait_for_file() { _wait_for_file_n "$1" 600; }
-lock_free() { "$REAL_FLOCK" -n "$PFCTX_CONFIG_LOCK" true; }
+lock_free() { t_lock_try "$PFCTX_CONFIG_LOCK"; }
 
 build_xml() {
     h=$("$PHP_REAL" -r 'echo password_hash("initial_password", PASSWORD_BCRYPT);')
@@ -409,7 +412,7 @@ t11() {
 t12() {
     new_case t12
     prep_backup "lock-host"
-    export MOCK_MV_HOOK_CMD="if '$REAL_FLOCK' -n '$PFCTX_CONFIG_LOCK' true; then echo FREE >> '$d/probe'; else echo BUSY >> '$d/probe'; fi; if '$PHP_REAL' -r '\$fp=fopen(getenv(\"PFCTX_CONFIG_LOCK\"),\"w\"); exit(flock(\$fp, LOCK_EX|LOCK_NB)?0:1);'; then echo PHP_FREE >> '$d/probe'; else echo PHP_BUSY >> '$d/probe'; fi"
+    export MOCK_MV_HOOK_CMD="if '$T_LOCK_BIN' $T_LOCK_NB '$PFCTX_CONFIG_LOCK' true; then echo FREE >> '$d/probe'; else echo BUSY >> '$d/probe'; fi; if '$PHP_REAL' -r '\$fp=fopen(getenv(\"PFCTX_CONFIG_LOCK\"),\"w\"); exit(flock(\$fp, LOCK_EX|LOCK_NB)?0:1);'; then echo PHP_FREE >> '$d/probe'; else echo PHP_BUSY >> '$d/probe'; fi"
     run_sync
     [ "$tail_rc" -eq 0 ] && grep -qx 'BUSY' "$d/probe" && grep -qx 'PHP_BUSY' "$d/probe" \
         && lock_free && [ -f "$PFCTX_CONFIG_LOCK" ] \
@@ -460,7 +463,7 @@ t15() {
     lock_free && return 1                       # must be held while inside the critical section
     kill -KILL "$pid"; : > "$d/go"
     wait "$pid" 2>/dev/null
-    "$REAL_FLOCK" -w 5 "$PFCTX_CONFIG_LOCK" true || return 1   # holder noticed the dead parent and released
+    t_lock_wait 5 "$PFCTX_CONFIG_LOCK" || return 1   # holder noticed the dead parent and released
     [ "$before" = "$(file_md5 "$xml_file")" ] || return 1
     # SIGTERM: trap must clean own tmp and release the lock
     rm -f "$d/go" "$d/in_lock"; find "$d" -maxdepth 1 -name '.config.xml.tmp.*' -exec rm -f {} +
@@ -480,10 +483,10 @@ t17() {
     # Control experiment, independent of the code under test: the sandbox must give exclusive flock(2)
     # locks at all. If it does not, nothing below proves anything, so the honest result is SKIP.
     : > "$d/ctl.lock"
-    ( exec 9>"$d/ctl.lock"; "$REAL_FLOCK" -x 9 || exit 1; : > "$d/ctl_held"; exec sleep 30 ) &
+    ( exec 9>"$d/ctl.lock"; t_lock_fd 9 || exit 1; : > "$d/ctl_held"; exec sleep 30 ) &
     _t17_ctl=$!
     _t17_ok=0
-    if wait_for_file "$d/ctl_held" && ! "$REAL_FLOCK" -n "$d/ctl.lock" true; then _t17_ok=1; fi
+    if wait_for_file "$d/ctl_held" && ! t_lock_try "$d/ctl.lock"; then _t17_ok=1; fi
     kill "$_t17_ctl" 2>/dev/null; wait "$_t17_ctl" 2>/dev/null
     if [ "$_t17_ok" -ne 1 ]; then
         skip_case "flock(2) locks are not exclusive in this sandbox (control experiment failed)"
@@ -503,7 +506,8 @@ t17() {
         . "$SYNC_CONF"; echo "$XML_SYNC_FAILED" > "$d/B.flag" ) &
     pb=$!
     wait_for_file "$d/B_at_flock" || return 1
-    # The mock flock wrote its PID and the dev:inode of the lock file on its fd 3; wait for both lines.
+    # The lock tool mock wrote the PID of B's lock holder and the dev:inode of the lock file on its fd 3;
+    # wait for both lines.
     i=0; bpid=""; binode=""
     while [ "$i" -lt 100 ] && [ -z "$binode" ]; do
         bpid=$(sed -n 1p "$d/B_at_flock"); binode=$(sed -n 2p "$d/B_at_flock")
@@ -511,8 +515,8 @@ t17() {
         i=$((i + 1))
     done
     [ -n "$bpid" ] && [ "$bpid" != "$pa" ] || return 1
-    [ "$binode" = "$(stat -c %d:%i "$PFCTX_CONFIG_LOCK")" ] || return 1   # B waits on the very lock file A holds
-    # B is waiting on A when, in two probes at least 0.3 s apart, its flock process is alive, a third
+    [ "$binode" = "$(t_path_devino "$PHP_REAL" "$PFCTX_CONFIG_LOCK")" ] || return 1   # B waits on the very lock file A holds
+    # B is waiting on A when, in two probes at least 0.3 s apart, its lock holder is alive, a third
     # process (this shell) is still refused the lock, and B has neither written nor finished.
     # No /proc/locks and no wchan: only flock(2) itself and the counters of the case.
     mv0=$(cat "$d/mvB.cnt")
@@ -702,34 +706,39 @@ EOF
         && [ "$(grep '^HASH=' "$d/head.out" | cut -d= -f2)" = "$(grep '^REALHASH=' "$d/head.out" | cut -d= -f2)" ]
 }
 
+# lockf(1) for t25, t26 and t29 in directory $1: the host's own lockf (pfSense) or, on Linux, the model
+# tests/fixtures/lockf_freebsd_model.php. Returns: 0 on success.
+ccy_lockf_install() {
+    if [ "$T_LOCK_TOOL" = "lockf" ]; then ln -sf "$T_LOCK_BIN" "$1/lockf"; else t_lockf_model_install "$PHP_REAL" "$1"; fi
+}
+
 # D-08/D-19: ownership of config.lock must be provable from the holder itself.
-# tests/fixtures/lockf_freebsd_model.py reproduces FreeBSD lockf(1): in command
+# FreeBSD lockf(1) (or tests/fixtures/lockf_freebsd_model.php on Linux): in command
 # mode only lockf holds the lock (its child closes lockfd); fd mode locks a
 # caller-owned descriptor and exits. Killing the real kernel-lock owner must
 # never leave pfctx_flock_is_held true while another writer can take the lock.
 t25() {
     d="$TMPDIR_ROOT/t25"; mkdir -p "$d/bin" "$d/tmp"
-    command -v python3 >/dev/null 2>&1 || return 1
-    ln -sf "$SCRIPT_DIR/fixtures/lockf_freebsd_model.py" "$d/bin/lockf"
+    ccy_lockf_install "$d/bin" || return 1
     ( PATH="$d/bin:$PATH"; TMPDIR="$d/tmp"; export PATH TMPDIR
       . "$SRC_DIR/etc/context.d/modules/lock.sh"
       command -v pfctx_flock_is_held >/dev/null 2>&1 || exit 1
       for sig in TERM KILL; do
           pfctx_flock_acquire "$d/config.lock" 2 8 _cfl 0666 || exit 1
           pfctx_flock_is_held _cfl || exit 1
-          "$REAL_FLOCK" -n "$d/config.lock" true && exit 1
+          t_lock_try "$d/config.lock" && exit 1
           kill -"$sig" "$_cfl_pid" 2>/dev/null || true
           # Builtins only: nothing reaps the holder before the predicate runs.
           n=0; while [ "$n" -lt 4000 ]; do n=$((n + 1)); done
           if pfctx_flock_is_held _cfl; then
               # Claimed ownership must be real ownership.
-              "$REAL_FLOCK" -n "$d/config.lock" true && exit 1
+              t_lock_try "$d/config.lock" && exit 1
           else
               [ "$sig" = KILL ] || exit 1
-              "$REAL_FLOCK" -w 2 "$d/config.lock" true || exit 1
+              t_lock_wait 2 "$d/config.lock" || exit 1
           fi
           pfctx_flock_release 8 _cfl
-          "$REAL_FLOCK" -w 2 "$d/config.lock" true || exit 1
+          t_lock_wait 2 "$d/config.lock" || exit 1
       done
       [ -z "$(ls -A "$d/tmp")" ] )
 }
@@ -739,8 +748,7 @@ t25() {
 # process-group style SIGTERM to the holder; the lock ends with the child.
 t26() {
     d="$TMPDIR_ROOT/t26"; mkdir -p "$d/bin" "$d/tmp"
-    command -v python3 >/dev/null 2>&1 || return 1
-    ln -sf "$SCRIPT_DIR/fixtures/lockf_freebsd_model.py" "$d/bin/lockf"
+    ccy_lockf_install "$d/bin" || return 1
     ( PATH="$d/bin:$PATH"; TMPDIR="$d/tmp"; export PATH TMPDIR
       . "$SRC_DIR/etc/context.d/modules/lock.sh"
       pfctx_flock_acquire "$d/resize.lock" 0 6 _rz_rl 0644 || exit 1
@@ -751,9 +759,9 @@ t26() {
       pfctx_flock_release 6 _rz_rl keep_if_held
       kill -TERM "$holder" 2>/dev/null || true
       sleep 0.3
-      "$REAL_FLOCK" -n "$d/resize.lock" true && { : > "$d/go"; exit 1; }
+      t_lock_try "$d/resize.lock" && { : > "$d/go"; exit 1; }
       : > "$d/go"; wait "$child" 2>/dev/null || true
-      "$REAL_FLOCK" -w 5 "$d/resize.lock" true || exit 1
+      t_lock_wait 5 "$d/resize.lock" || exit 1
       n=0; while kill -0 "$holder" 2>/dev/null && [ "$n" -lt 100 ]; do sleep 0.05; n=$((n + 1)); done
       [ -z "$(ls -A "$d/tmp")" ] )
 }
@@ -788,14 +796,14 @@ t28() {
 
 # D-19: a parent killed while waiting for a contended lock must not leave an
 # orphan holder: once the contender releases, the lock is free again and the
-# handshake directory is gone (both the FreeBSD lockf model and flock(1)).
+# handshake directory is gone (both lockf(1), real or the FreeBSD model, and flock(1) where it exists).
 t29() {
     d="$TMPDIR_ROOT/t29"; mkdir -p "$d/bin" "$d/tmp"
-    command -v python3 >/dev/null 2>&1 || return 1
-    ln -sf "$SCRIPT_DIR/fixtures/lockf_freebsd_model.py" "$d/bin/lockf"
-    for model in lockf flock; do
+    ccy_lockf_install "$d/bin" || return 1
+    _t29_models="lockf"; [ "$T_LOCK_TOOL" = "flock" ] && _t29_models="lockf flock"
+    for model in $_t29_models; do
         rm -f "$d/go" "$d/held"
-        ( exec 9>>"$d/config.lock"; "$REAL_FLOCK" -x 9; : > "$d/held"; while [ ! -e "$d/go" ]; do sleep 0.05; done ) &
+        ( exec 9>>"$d/config.lock"; t_lock_fd 9; : > "$d/held"; while [ ! -e "$d/go" ]; do sleep 0.05; done ) &
         cpid=$!
         wait_for_file "$d/held" || return 1
         if [ "$model" = lockf ]; then mp="$d/bin:$PATH"; else mp="$PATH"; fi
@@ -806,10 +814,10 @@ t29() {
         sleep 0.5
         kill -KILL "$wpid"; wait "$wpid" 2>/dev/null || true
         : > "$d/go"; wait "$cpid" 2>/dev/null || true
-        "$REAL_FLOCK" -w 5 "$d/config.lock" true || return 1
+        t_lock_wait 5 "$d/config.lock" || return 1
         n=0; while [ -n "$(ls -A "$d/tmp")" ] && [ "$n" -lt 100 ]; do sleep 0.05; n=$((n + 1)); done
         [ -z "$(ls -A "$d/tmp")" ] || return 1
-        "$REAL_FLOCK" -n "$d/config.lock" true || return 1
+        t_lock_try "$d/config.lock" || return 1
     done
 }
 

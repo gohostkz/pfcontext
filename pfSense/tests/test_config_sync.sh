@@ -164,28 +164,21 @@ EOF
 chmod +x "$MOCK_BIN/pfctl"
 
 cat > "$MOCK_BIN/xml" <<'EOF'
-#!/usr/bin/env python3
-import os
-import subprocess
-import sys
-import time
-
-args = sys.argv[1:]
-real_bin = os.environ.get('REAL_XMLSTARLET_BIN', '')
-real_mode = os.environ.get('MOCK_REAL_XML') == '1'
-
-if not real_mode and args and args[0] == 'val':
-    slow_pidfile = os.environ.get('MOCK_SLOW_VAL_PIDFILE', '')
-    if slow_pidfile:
-        with open(slow_pidfile, 'w') as f:
-            f.write(str(os.getpid()))
-        time.sleep(5)
-    if os.environ.get('MOCK_FAIL_XML_VAL') == '1':
-        sys.stderr.write('Simulated xml val error\n')
-        sys.exit(1)
-
-res = subprocess.run([real_bin] + args)
-sys.exit(res.returncode)
+#!/bin/sh
+# xml (xmlstarlet) wrapper with fault injection for "xml val"; MOCK_REAL_XML=1 disables the faults.
+# MOCK_SLOW_VAL_PIDFILE: write this PID there and wait 5 s before validating (a run blocked in validation).
+# MOCK_FAIL_XML_VAL=1: "xml val" fails.
+if [ "${MOCK_REAL_XML:-}" != "1" ] && [ "${1:-}" = "val" ]; then
+    if [ -n "${MOCK_SLOW_VAL_PIDFILE:-}" ]; then
+        printf '%s' "$$" > "$MOCK_SLOW_VAL_PIDFILE"
+        sleep 5
+    fi
+    if [ "${MOCK_FAIL_XML_VAL:-}" = "1" ]; then
+        echo "Simulated xml val error" >&2
+        exit 1
+    fi
+fi
+exec "$REAL_XMLSTARLET_BIN" "$@"
 EOF
 chmod +x "$MOCK_BIN/xml"
 

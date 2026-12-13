@@ -26,11 +26,10 @@ first_executable() { first_executable_strict "$@"; }
 
 PHP_REAL=$(first_executable "${PHP_BINARY:-php}" php php8.3 /opt/pf/php-tools/extracted/usr/bin/php8.3 || true)
 REAL_XMLSTARLET=$(first_executable "${XMLSTARLET_BINARY:-xmlstarlet}" xmlstarlet xml /opt/pf/php-tools/extracted/usr/bin/xmlstarlet || true)
-REAL_FLOCK=$(first_executable flock || true)
 REAL_MD5SUM=$(first_executable md5sum || true)
 
-if [ -z "$PHP_REAL" ] || [ -z "$REAL_XMLSTARLET" ] || [ -z "$REAL_FLOCK" ] || [ -z "$REAL_MD5SUM" ]; then
-    report_case "0" "Проверка зависимостей (php, xmlstarlet, flock, md5sum)" "SKIP" "dependency_missing"
+if [ -z "$PHP_REAL" ] || [ -z "$REAL_XMLSTARLET" ] || [ -z "$T_LOCK_BIN" ] || [ -z "$REAL_MD5SUM" ]; then
+    report_case "0" "Проверка зависимостей (php, xmlstarlet, lockf|flock, md5sum)" "SKIP" "dependency_missing"
     echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
     exit 0
 fi
@@ -53,8 +52,8 @@ assert_all_lines_unified() {
     return 0
 }
 
-resize_lock_free() { _wl=0; while ! "$REAL_FLOCK" -n "$PFCTX_RESIZE_LOCK" true 2>/dev/null && [ "$_wl" -lt 40 ]; do sleep 0.05; _wl=$((_wl + 1)); done; "$REAL_FLOCK" -n "$PFCTX_RESIZE_LOCK" true; }
-run_lock_free() { "$REAL_FLOCK" -n "$PFCTX_RUN_LOCK" true; }
+resize_lock_free() { _wl=0; while ! t_lock_try "$PFCTX_RESIZE_LOCK" 2>/dev/null && [ "$_wl" -lt 40 ]; do sleep 0.05; _wl=$((_wl + 1)); done; t_lock_try "$PFCTX_RESIZE_LOCK"; }
+run_lock_free() { t_lock_try "$PFCTX_RUN_LOCK"; }
 mutating_calls_count() {
     if [ ! -f "$d/cmds.log" ]; then echo 0; return 0; fi
     grep -cE '^(gpart recover|gpart resize|zpool online|growfs -y)' "$d/cmds.log" || true
@@ -152,9 +151,9 @@ EOF
 eval(\$code);
 EOF
 
-    cat > "$BIN/flock" <<EOF
+    cat > "$BIN/$T_LOCK_TOOL" <<EOF
 #!/bin/sh
-exec "$REAL_FLOCK" "\$@"
+exec "$T_LOCK_BIN" "\$@"
 EOF
     cat > "$BIN/php" <<EOF
 #!/bin/sh
@@ -166,7 +165,7 @@ exec "$REAL_XMLSTARLET" "\$@"
 EOF
     cat > "$BIN/sed" <<EOF
 #!/bin/sh
-if [ "\${1:-}" = "-i" ] && [ "\${2:-}" = "" ]; then
+if [ "$T_SED_GNU" = "1" ] && [ "\${1:-}" = "-i" ] && [ "\${2:-}" = "" ]; then
     shift 2
     exec "$_real_sed" -i "\$@"
 fi
@@ -1011,11 +1010,8 @@ t13() {
 if mkdir "$d/sig_once" 2>/dev/null; then : > "$d/sig.ready"; while [ ! -e "$d/sig.go" ]; do sleep 0.05; done; fi
 EOF
     export MOCK_GPART_SHOW_HOOK=". $d/sig_hook.sh"
-    if command -v python3 >/dev/null 2>&1; then
-        python3 -c 'import os,signal,sys; signal.signal(signal.SIGTERM, signal.SIG_DFL); os.execvp("sh", ["sh", sys.argv[1]])' "$MODDIR/ResizeZfs" &
-    else
-        sh "$MODDIR/ResizeZfs" &
-    fi
+    t_php_has_pcntl "$PHP_REAL" || { skip_case "php has no pcntl: cannot reset SIGTERM for the background run"; return; }
+    t_exec_dfl "$PHP_REAL" TERM "$MODDIR/ResizeZfs" &
     _rzp=$!
     wait_for_file "$d/sig.ready" || { : > "$d/sig.go"; kill "$_rzp" 2>/dev/null; return 1; }
     kill -TERM "$_rzp"
@@ -1269,14 +1265,24 @@ EOF
     chmod +x "$d/rz_stub"
 
     # Hold PFCTX_RESIZE_LOCK briefly? Actually hook queue-runner under fd 6 via PATH flock wrapper
-    _real_flock_bin="$BIN/flock"
-    mv "$BIN/flock" "$BIN/flock.real"
-    cat > "$BIN/flock" <<EOF
+    mv "$BIN/$T_LOCK_TOOL" "$BIN/$T_LOCK_TOOL.real"
+    cat > "$BIN/$T_LOCK_TOOL" <<EOF
 #!/bin/sh
-# The lock target is a path argument or, in fd form, an inherited descriptor.
-if { printf '%s\n' "\$*"; for _fa in "\$@"; do case "\$_fa" in ''|*[!0-9]*) ;; *) readlink "/proc/\$\$/fd/\$_fa" 2>/dev/null ;; esac; done; } | grep -q 'pfcontext\.resize\.lock'; then
+# The lock target is a path argument or, in fd form, an inherited descriptor (compared with the resize
+# lock by dev:inode through php://fd: FreeBSD has no /proc).
+_hit=0
+for _fa in "\$@"; do
+    case "\$_fa" in
+        *pfcontext.resize.lock*) _hit=1 ;;
+        ''|*[!0-9]*) ;;
+        *) "$PHP_REAL" -r '\$a = @fstat(@fopen("php://fd/" . \$argv[1], "r")); \$b = @stat(\$argv[2]);
+               exit(\$a && \$b && \$a["dev"] === \$b["dev"] && \$a["ino"] === \$b["ino"] ? 0 : 1);' \
+               "\$_fa" "$PFCTX_RESIZE_LOCK" 2>/dev/null && _hit=1 ;;
+    esac
+done
+if [ "\$_hit" -eq 1 ]; then
     if mkdir "$d/qr_rz_once" 2>/dev/null; then
-        "$BIN/flock.real" "\$@" &
+        "$BIN/$T_LOCK_TOOL.real" "\$@" &
         _fp=\$!
         : > "$d/qr_rz.ready"
         while [ ! -e "$d/qr_rz.go" ]; do sleep 0.05; done
@@ -1284,21 +1290,18 @@ if { printf '%s\n' "\$*"; for _fa in "\$@"; do case "\$_fa" in ''|*[!0-9]*) ;; *
         exit \$?
     fi
 fi
-exec "$BIN/flock.real" "\$@"
+exec "$BIN/$T_LOCK_TOOL.real" "\$@"
 EOF
-    chmod +x "$BIN/flock"
+    chmod +x "$BIN/$T_LOCK_TOOL"
 
-    if command -v python3 >/dev/null 2>&1; then
-        PFCTX_RESIZE_BIN="$d/rz_stub" python3 -c 'import os,signal,sys; signal.signal(signal.SIGTERM, signal.SIG_DFL); os.execvp("sh", ["sh", sys.argv[1]])' "$MODDIR/queue-runner.sh" &
-    else
-        PFCTX_RESIZE_BIN="$d/rz_stub" sh "$MODDIR/queue-runner.sh" &
-    fi
+    t_php_has_pcntl "$PHP_REAL" || { skip_case "php has no pcntl: cannot reset SIGTERM for the background run"; return; }
+    ( PFCTX_RESIZE_BIN="$d/rz_stub"; export PFCTX_RESIZE_BIN; t_exec_dfl "$PHP_REAL" TERM "$MODDIR/queue-runner.sh" ) &
     _qp=$!
     wait_for_file "$d/qr_rz.ready" || { : > "$d/qr_rz.go"; kill "$_qp" 2>/dev/null; return 1; }
     kill -TERM "$_qp"
     : > "$d/qr_rz.go"
     _qrc=0; wait "$_qp" 2>/dev/null || _qrc=$?
-    mv -f "$BIN/flock.real" "$BIN/flock"
+    mv -f "$BIN/$T_LOCK_TOOL.real" "$BIN/$T_LOCK_TOOL"
 
     [ "$_qrc" -eq 143 ] \
         && [ ! -e "$d/rz_stub.ran" ] \
@@ -1594,18 +1597,18 @@ t25() {
     . "$MODDIR/lock.sh"
 
     # (a) Unexpected holder death before ready/fail returns rc=3 promptly (not timeout rc=2)
-    mv "$BIN/flock" "$BIN/flock.real"
-    cat > "$BIN/flock" <<'EOF'
+    mv "$BIN/$T_LOCK_TOOL" "$BIN/$T_LOCK_TOOL.real"
+    cat > "$BIN/$T_LOCK_TOOL" <<'EOF'
 #!/bin/sh
 kill -9 "$PPID" 2>/dev/null || true
 exit 1
 EOF
-    chmod +x "$BIN/flock"
+    chmod +x "$BIN/$T_LOCK_TOOL"
     _t0=$(date +%s)
     _arc=0
     PATH="$BIN:$PATH" pfctx_flock_acquire "$d/var/run/test_dead.lock" 10 9 _t25a || _arc=$?
     _t1=$(date +%s)
-    mv -f "$BIN/flock.real" "$BIN/flock"
+    mv -f "$BIN/$T_LOCK_TOOL.real" "$BIN/$T_LOCK_TOOL"
     [ "$_arc" -eq 3 ] && [ $((_t1 - _t0)) -le 4 ] || return 1
 
     # (b) pfctx_flock_release does not hang on a stuck holder (bounded wait + termination)
@@ -1815,7 +1818,8 @@ case "\$*" in
 esac
 EOF
     chmod +x "$BIN/rm"
-    python3 -c 'import os,signal,sys; signal.signal(signal.SIGTERM, signal.SIG_DFL); os.execvp("sh", ["sh", sys.argv[1]])' "$MODDIR/ResizeZfs" &
+    t_php_has_pcntl "$PHP_REAL" || { skip_case "php has no pcntl: cannot reset SIGTERM for the background run"; return; }
+    t_exec_dfl "$PHP_REAL" TERM "$MODDIR/ResizeZfs" &
     child=$!
     wait_for_file "$d/claim.ready" || { : > "$d/claim.go"; kill "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; return 1; }
     kill -TERM "$child"; : > "$d/claim.go"
@@ -1948,7 +1952,8 @@ t37() {
     setup_sandbox t37
     init_zfs_single vtbd0 pfSense 4 20971520 0 20000000000 30000000000
     sed "s|^if _rz_claim_work; then|: > '$d/claim.ready'; while [ ! -e '$d/claim.go' ]; do sleep 0.05; done\nif _rz_claim_work; then|" "$MODDIR/ResizeZfs" > "$MODDIR/ResizeZfs.signal"
-    python3 -c 'import os,signal,sys; signal.signal(signal.SIGTERM, signal.SIG_DFL); os.execvp("sh", ["sh", sys.argv[1]])' "$MODDIR/ResizeZfs.signal" & child=$!
+    t_php_has_pcntl "$PHP_REAL" || { skip_case "php has no pcntl: cannot reset SIGTERM for the background run"; return; }
+    t_exec_dfl "$PHP_REAL" TERM "$MODDIR/ResizeZfs.signal" & child=$!
     wait_for_file "$d/claim.ready" || { : > "$d/claim.go"; kill "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; return 1; }
     kill -TERM "$child"; : > "$d/claim.go"; wait "$child" 2>/dev/null || true
     # Nothing was claimed or changed yet: the work is queued as a deferred event.

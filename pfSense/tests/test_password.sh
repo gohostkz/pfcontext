@@ -28,16 +28,10 @@ if [ -z "$PHP_REAL" ]; then
     exit 0
 fi
 
-if ! command -v python3 >/dev/null 2>&1; then
-    report_case "0" "Проверка зависимостей (python3)" "SKIP" "python3 not found"
-    echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
-    exit 0
-fi
-
 
 REAL_XMLSTARLET=$(resolve_xmlstarlet_binary || true)
-if [ "${REQUIRE_REAL_XMLSTARLET:-0}" = "1" ] && [ -z "$REAL_XMLSTARLET" ]; then
-    report_case "0" "Проверка зависимостей (real xmlstarlet)" "SKIP" "xmlstarlet binary not found (REQUIRE_REAL_XMLSTARLET=1)"
+if [ -z "$REAL_XMLSTARLET" ]; then
+    report_case "0" "Проверка зависимостей (real xmlstarlet)" "SKIP" "xmlstarlet binary not found"
     echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
     exit 0
 fi
@@ -210,71 +204,33 @@ exit 0
 EOF
 chmod +x "$MOCK_BIN/pfctl"
 
-# Wrapper for xml (uses real xmlstarlet when installed unless fault-injected; otherwise Python ElementTree subset)
-cat > "$MOCK_BIN/xml" <<'EOF'
-#!/usr/bin/env python3
-import os
-import subprocess
-import sys
-import xml.etree.ElementTree as ET
-
-args = sys.argv[1:]
-real_bin = os.environ.get('REAL_XMLSTARLET_BIN', '')
-real_mode = os.environ.get('MOCK_REAL_XML') == '1'
-file_path = args[-1]
-
-if not real_mode:
-    fail_sel_file = os.environ.get('MOCK_FAIL_XML_SEL_FILE', '')
-    fail_sel_hash_file = os.environ.get('MOCK_FAIL_XML_SEL_WITH_HASH_FILE', '')
-    fail_sel_hash = os.environ.get('MOCK_FAIL_XML_SEL_HASH', '')
-    fail_ed_file = os.environ.get('MOCK_FAIL_XML_ED_FILE', '')
-    noop_ed_file = os.environ.get('MOCK_NOOP_XML_ED_FILE', '')
-    if args[0] == 'sel' and fail_sel_hash_file and os.path.abspath(file_path) == os.path.abspath(fail_sel_hash_file):
-        if fail_sel_hash:
-            print(fail_sel_hash)
-        sys.stderr.write('Simulated xml sel failure with stdout hash\n')
-        sys.exit(1)
-    if args[0] == 'sel' and fail_sel_file and os.path.abspath(file_path) == os.path.abspath(fail_sel_file):
-        sys.stderr.write('Simulated xml sel failure\n')
-        sys.exit(1)
-    if args[0] == 'ed' and fail_ed_file and os.path.abspath(file_path) == os.path.abspath(fail_ed_file):
-        sys.stderr.write('Simulated xml ed failure\n')
-        sys.exit(1)
-    if args[0] == 'ed' and noop_ed_file and os.path.abspath(file_path) == os.path.abspath(noop_ed_file):
-        sys.exit(0)
-
-if real_bin:
-    res = subprocess.run([real_bin] + args)
-    sys.exit(res.returncode)
-
-if args[0] == 'sel':
-    tree = ET.parse(file_path)
-    root = tree.getroot()
-    for user in root.findall('.//user'):
-        name_el = user.find('name')
-        if name_el is not None and name_el.text == 'admin':
-            h = user.find('bcrypt-hash')
-            if h is not None and h.text is not None:
-                print(h.text)
-                sys.exit(0)
-    sys.exit(1)
-elif args[0] == 'ed':
-    val = None
-    for i, a in enumerate(args):
-        if a == '-v' and i + 1 < len(args):
-            val = args[i + 1]
-    tree = ET.parse(file_path)
-    root = tree.getroot()
-    for user in root.findall('.//user'):
-        name_el = user.find('name')
-        if name_el is not None and name_el.text == 'admin':
-            h = user.find('bcrypt-hash')
-            if h is None:
-                h = ET.SubElement(user, 'bcrypt-hash')
-            h.text = val
-    tree.write(file_path, encoding='utf-8', xml_declaration=True)
-    sys.exit(0)
-sys.exit(1)
+# Wrapper for xml: the real xmlstarlet with fault injection; MOCK_REAL_XML=1 disables the faults.
+# The target file is the last argument. sel: MOCK_FAIL_XML_SEL_WITH_HASH_FILE prints MOCK_FAIL_XML_SEL_HASH
+# and fails, MOCK_FAIL_XML_SEL_FILE fails. ed: MOCK_FAIL_XML_ED_FILE fails, MOCK_NOOP_XML_ED_FILE succeeds
+# without a change.
+cat > "$MOCK_BIN/xml" <<EOF
+#!/bin/sh
+if [ "\${MOCK_REAL_XML:-}" != "1" ] && [ "\$#" -gt 0 ]; then
+    for _xt in "\$@"; do :; done
+    case "\$1" in
+        sel)
+            if [ -n "\${MOCK_FAIL_XML_SEL_WITH_HASH_FILE:-}" ] && [ "\$_xt" = "\$MOCK_FAIL_XML_SEL_WITH_HASH_FILE" ]; then
+                [ -z "\${MOCK_FAIL_XML_SEL_HASH:-}" ] || printf '%s\n' "\$MOCK_FAIL_XML_SEL_HASH"
+                echo "Simulated xml sel failure with stdout hash" >&2; exit 1
+            fi
+            if [ -n "\${MOCK_FAIL_XML_SEL_FILE:-}" ] && [ "\$_xt" = "\$MOCK_FAIL_XML_SEL_FILE" ]; then
+                echo "Simulated xml sel failure" >&2; exit 1
+            fi
+            ;;
+        ed)
+            if [ -n "\${MOCK_FAIL_XML_ED_FILE:-}" ] && [ "\$_xt" = "\$MOCK_FAIL_XML_ED_FILE" ]; then
+                echo "Simulated xml ed failure" >&2; exit 1
+            fi
+            if [ -n "\${MOCK_NOOP_XML_ED_FILE:-}" ] && [ "\$_xt" = "\$MOCK_NOOP_XML_ED_FILE" ]; then exit 0; fi
+            ;;
+    esac
+fi
+exec "$REAL_XMLSTARLET" "\$@"
 EOF
 chmod +x "$MOCK_BIN/xml"
 
@@ -291,26 +247,11 @@ make_xml() {
     target="$1"
     hash_val="$2"
     include_tag="$3"
-    python3 - "$FIXTURE_XML" "$target" "$hash_val" "$include_tag" <<'PYEOF'
-import sys
-import xml.etree.ElementTree as ET
-
-src, dst, hval, inc = sys.argv[1:5]
-tree = ET.parse(src)
-root = tree.getroot()
-for user in root.findall('.//user'):
-    name_el = user.find('name')
-    if name_el is not None and name_el.text == 'admin':
-        h = user.find('bcrypt-hash')
-        if inc == 'yes':
-            if h is None:
-                h = ET.SubElement(user, 'bcrypt-hash')
-            h.text = hval
-        else:
-            if h is not None:
-                user.remove(h)
-tree.write(dst, encoding='utf-8', xml_declaration=True)
-PYEOF
+    if [ "$include_tag" = "yes" ]; then
+        "$REAL_XMLSTARLET" ed -u "//user[name='admin']/bcrypt-hash" -v "$hash_val" "$FIXTURE_XML" > "$target"
+    else
+        "$REAL_XMLSTARLET" ed -d "//user[name='admin']/bcrypt-hash" "$FIXTURE_XML" > "$target"
+    fi
 }
 
 get_xml_hash() {
@@ -1666,6 +1607,7 @@ XEOF
 (
     case_dir="$TMPDIR_ROOT/case_56"
     mkdir -p "$case_dir/mnt" "$case_dir/bak" "$case_dir/bin" "$case_dir/events"
+    t_lock_tool_install "$case_dir/bin" || exit 1
     xml_file="$case_dir/config.xml"
     LOG="$case_dir/context.log"
     ENV_DUMP="$case_dir/child.env"

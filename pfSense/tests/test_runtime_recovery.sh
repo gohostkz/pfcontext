@@ -25,11 +25,10 @@ SKIP_COUNT=0
 
 PHP_REAL=$(first_executable "${PHP_BINARY:-php}" php php8.3 /opt/pf/php-tools/extracted/usr/bin/php8.3 || true)
 REAL_XMLSTARLET=$(first_executable "${XMLSTARLET_BINARY:-xmlstarlet}" xmlstarlet xml /opt/pf/php-tools/extracted/usr/bin/xmlstarlet || true)
-REAL_FLOCK=$(first_executable flock || true)
 REAL_MD5SUM=$(first_executable md5sum || true)
 
-if [ -z "$PHP_REAL" ] || [ -z "$REAL_XMLSTARLET" ] || [ -z "$REAL_FLOCK" ] || [ -z "$REAL_MD5SUM" ]; then
-    report_case "0" "Проверка зависимостей (php, xmlstarlet, flock, md5sum)" "SKIP" "dependency_missing"
+if [ -z "$PHP_REAL" ] || [ -z "$REAL_XMLSTARLET" ] || [ -z "$T_LOCK_BIN" ] || [ -z "$REAL_MD5SUM" ]; then
+    report_case "0" "Проверка зависимостей (php, xmlstarlet, lockf|flock, md5sum)" "SKIP" "dependency_missing"
     echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
     exit 0
 fi
@@ -119,24 +118,33 @@ eval(\$code);
 EOF
 
 # ---- Stateful OS / pfSense command mocks ----
-cat > "$MOCK_BIN/flock" <<EOF
+cat > "$MOCK_BIN/$T_LOCK_TOOL" <<EOF
 #!/bin/sh
+# Lock tool mock (lockf or flock, whichever the host has; tests/lib_common.sh).
 if [ -n "\${MOCK_CONFIG_LOCK_READY:-}" ]; then
     for _fa in "\$@"; do
-        # The lock target is a path argument or, in fd form, an inherited descriptor.
-        case "\$_fa" in ''|*[!0-9]*) _ft="\$_fa" ;; *) _ft=\$(readlink "/proc/\$\$/fd/\$_fa" 2>/dev/null || true) ;; esac
-        [ "\$_ft" = "\${PFCTX_CONFIG_LOCK:-}" ] && : > "\$MOCK_CONFIG_LOCK_READY"
+        # The lock target is a path argument or, in fd form, an inherited descriptor: compared by
+        # dev:inode through php://fd (no /proc on FreeBSD).
+        case "\$_fa" in
+            ''|*[!0-9]*) [ "\$_fa" = "\${PFCTX_CONFIG_LOCK:-}" ] && : > "\$MOCK_CONFIG_LOCK_READY" ;;
+            *) "$PHP_REAL" -r '\$a = @fstat(@fopen("php://fd/" . \$argv[1], "r")); \$b = @stat(\$argv[2]);
+                   exit(\$a && \$b && \$a["dev"] === \$b["dev"] && \$a["ino"] === \$b["ino"] ? 0 : 1);' \
+                   "\$_fa" "\${PFCTX_CONFIG_LOCK:-}" 2>/dev/null && : > "\$MOCK_CONFIG_LOCK_READY" ;;
+        esac
     done
 fi
+# One refused no-wait attempt: "flock -n" or "lockf -t 0".
 if [ -n "\${MOCK_FLOCK_CONFLICT_ONCE_DIR:-}" ] && [ ! -e "\$MOCK_FLOCK_CONFLICT_ONCE_DIR" ]; then
+    _fp=""
     for _fa in "\$@"; do
-        if [ "\$_fa" = "-n" ]; then
+        if [ "\$_fa" = "-n" ] || { [ "\$_fp" = "-t" ] && [ "\$_fa" = "0" ]; }; then
             mkdir -p "\$MOCK_FLOCK_CONFLICT_ONCE_DIR" 2>/dev/null || true
             exit 75
         fi
+        _fp=\$_fa
     done
 fi
-exec "$REAL_FLOCK" "\$@"
+exec "$T_LOCK_BIN" "\$@"
 EOF
 
 cat > "$MOCK_BIN/php" <<EOF
@@ -170,7 +178,7 @@ EOF
 
 cat > "$MOCK_BIN/sed" <<EOF
 #!/bin/sh
-if [ "\${1:-}" = "-i" ] && [ "\${2:-}" = "" ]; then
+if [ "$T_SED_GNU" = "1" ] && [ "\${1:-}" = "-i" ] && [ "\${2:-}" = "" ]; then
     shift 2
     exec "$REAL_SED" -i "\$@"
 fi
@@ -584,7 +592,7 @@ xsel() { "$REAL_XMLSTARLET" sel -t -v "$1" "$2"; }
 count_lines() { if [ -f "$1" ]; then wc -l < "$1" | awk '{print $1}'; else echo 0; fi; }
 verify_pw() { printf '%s\n%s' "$2" "$1" | "$PHP_REAL" -r '$p = explode("\n", stream_get_contents(STDIN), 2); exit(password_verify($p[1], $p[0]) ? 0 : 1);'; }
 admin_hash() { "$REAL_XMLSTARLET" sel -t -m "//user[name='admin']" -v "bcrypt-hash" -n "$1"; }
-run_lock_free() { "$REAL_FLOCK" -n "$PFCTX_RUN_LOCK" true; }
+run_lock_free() { t_lock_try "$PFCTX_RUN_LOCK"; }
 
 add_iface() {
     # Usage: add_iface <ifname> <mac> <flags> <descr> [<ip> <mask> [alias_ip alias_mask]]
@@ -1519,7 +1527,7 @@ ETH0_IP="10.0.0.31"
 ETH0_MASK="255.255.255.0"
 ETH0_TYPE="wan"
 EOF
-    "$REAL_FLOCK" -x "$PFCTX_CONFIG_LOCK" sh -c ': > "$1"; while [ ! -e "$2" ]; do sleep 0.05; done' sh "$d/lock_ready" "$d/lock_go" &
+    t_lock_hold "$PFCTX_CONFIG_LOCK" sh -c ': > "$1"; while [ ! -e "$2" ]; do sleep 0.05; done' sh "$d/lock_ready" "$d/lock_go" &
     holder=$!
     wait_for_file "$d/lock_ready" || { : > "$d/lock_go"; wait "$holder"; return 1; }
     export MOCK_CONFIG_LOCK_READY="$d/config_lock_waiting"
@@ -1580,7 +1588,7 @@ EOF
     : > "$d/move_go"
     wait "$ctx_pid" 2>/dev/null || true
     unset MOCK_MV_AFTER_HOOK
-    "$REAL_FLOCK" -w 5 "$PFCTX_RUN_LOCK" true || return 1
+    t_lock_wait 5 "$PFCTX_RUN_LOCK" || return 1
     [ "$marker_ok" -eq 1 ] || return 1
     printf 'state=PERMANENT_FAILED\nrun_id=unrelated-old-run\n' > "$PFCTX_EVENT_DIR/failed.old"
     # A marker alone must wake the minute queue runner after SIGKILL.
@@ -1755,7 +1763,7 @@ t39() {
     present=0; [ -f "$PFCTX_APPLY_PENDING_FILE" ] && present=1
     kill -KILL "$ctx_pid"; : > "$d/move_go"; wait "$ctx_pid" 2>/dev/null || true
     unset MOCK_MV_AFTER_HOOK
-    "$REAL_FLOCK" -w 5 "$PFCTX_RUN_LOCK" true || return 1
+    t_lock_wait 5 "$PFCTX_RUN_LOCK" || return 1
     [ "$present" -eq 1 ] || return 1
     printf 'stale-cache\n' > "$PFCTX_CONFIG_CACHE"; touch -t 203001010000 "$PFCTX_CONFIG_CACHE"
     sed "s|^PATH=.*|PATH=$MOCK_BIN:/usr/bin:/bin|" "$d/modules/queue-runner.sh" > "$d/queue-runner.sh"
@@ -1941,14 +1949,36 @@ EOF
     sed "s|    _ctx_rb_lock_rc=0|    _ctx_rb_lock_rc=0\n    : > '$d/rb_ready'\n    while [ ! -e '$d/rb_go' ]; do sleep 0.05; done|" "$d/ContextOnly" > "$d/ContextOnly.race"
     export MOCK_FAIL_MV=1 MOCK_CONFIG_LOCK_READY="$d/rb_lock_wait"
     sh "$d/ContextOnly.race" & ctx_pid=$!
-    wait_for_file "$d/rb_ready" || { : > "$d/rb_go"; kill "$ctx_pid" 2>/dev/null || true; wait "$ctx_pid" 2>/dev/null || true; return 1; }
+    # Each step waits for an explicit sign (rb_ready, holder_ready, rb_lock_wait), never for a fixed
+    # time, and every wait is bounded: 1200 polls (60 s or more) for a sign; the holder takes the lock
+    # within 120 s and keeps it at most 2400 polls; t48_stop reaps both processes within a bound,
+    # killing them (and the holder's command) when they do not end. The holder must end with status 0
+    # (released on holder_go, not on its own bound) and be alive, holding the lock, when the signal
+    # is sent: rb_lock_wait is written before the real lock call and does not prove that by itself.
+    holder=""
+    t48_stop() {
+        : > "$d/rb_go"; : > "$d/holder_go"
+        _t48_ok=0
+        t_reap "$ctx_pid" 1200 || _t48_ok=1
+        # shellcheck disable=SC2046 # An optional PID.
+        if [ -n "$holder" ]; then
+            t_reap "$holder" 1200 $(cat "$d/holder_cmd.pid" 2>/dev/null) || _t48_ok=1
+            [ "$T_REAP_RC" -eq 0 ] || { echo "config.lock holder exit $T_REAP_RC"; _t48_ok=1; }
+        fi
+        return "$_t48_ok"
+    }
+    wait_for_file "$d/rb_ready" 1200 || { echo "no rb_ready"; t48_stop; return 1; }
     rm -f "$d/rb_lock_wait"
-    "$REAL_FLOCK" -x "$PFCTX_CONFIG_LOCK" sh -c '"$1" ed -L -u //interfaces/wan/ipaddr -v 10.0.0.48 "$2"; : > "$3"; while [ ! -e "$4" ]; do sleep 0.05; done' sh "$REAL_XMLSTARLET" "$xml_file" "$d/holder_ready" "$d/holder_go" & holder=$!
-    wait_for_file "$d/holder_ready" || { : > "$d/rb_go"; : > "$d/holder_go"; wait "$holder"; return 1; }
+    t_lock_hold_to 120 "$PFCTX_CONFIG_LOCK" sh -c 'echo "$$" > "$5"; "$1" ed -L -u //interfaces/wan/ipaddr -v 10.0.0.48 "$2"; : > "$3"; _i=0; while [ ! -e "$4" ] && [ "$_i" -lt 2400 ]; do sleep 0.05; _i=$((_i + 1)); done; [ -e "$4" ]' sh "$REAL_XMLSTARLET" "$xml_file" "$d/holder_ready" "$d/holder_go" "$d/holder_cmd.pid" & holder=$!
+    wait_for_file "$d/holder_ready" 1200 || { echo "no holder_ready"; t48_stop; return 1; }
     : > "$d/rb_go"
-    wait_for_file "$d/rb_lock_wait" || { : > "$d/holder_go"; wait "$holder"; kill "$ctx_pid" 2>/dev/null || true; wait "$ctx_pid" 2>/dev/null || true; return 1; }
-    kill -TERM "$ctx_pid"; : > "$d/holder_go"; wait "$holder"
-    wait "$ctx_pid" 2>/dev/null || true
+    wait_for_file "$d/rb_lock_wait" 1200 || { echo "no rb_lock_wait"; t48_stop; return 1; }
+    _t48_hp=$(cat "$d/holder_cmd.pid" 2>/dev/null || true)
+    if ! t_pid_running "$holder" || [ -z "$_t48_hp" ] || ! t_pid_running "$_t48_hp"; then
+        echo "config.lock holder gone before the signal"; t48_stop; return 1
+    fi
+    kill -TERM "$ctx_pid"
+    t48_stop || { echo "ContextOnly or the config.lock holder did not end in time"; return 1; }
     unset MOCK_FAIL_MV MOCK_CONFIG_LOCK_READY
     [ "$(xsel '//interfaces/wan/ipaddr' "$xml_file")" = 10.0.0.48 ] \
         && iface_has_ip vtnet0 10.0.0.48 && ! iface_has_ip vtnet0 10.0.0.10 \
@@ -2056,7 +2086,7 @@ EOF
     wait_for_file "$d/moved" || { : > "$d/move_go"; kill "$ctx_pid" 2>/dev/null || true; wait "$ctx_pid" 2>/dev/null || true; return 1; }
     kill -KILL "$ctx_pid"; : > "$d/move_go"; wait "$ctx_pid" 2>/dev/null || true
     unset MOCK_MV_AFTER_HOOK
-    "$REAL_FLOCK" -w 5 "$PFCTX_RUN_LOCK" true || return 1
+    t_lock_wait 5 "$PFCTX_RUN_LOCK" || return 1
     [ -f "$d/custom/pfcontext.apply.pending" ] || return 1
     printf '#!/bin/sh\n: > "%s/context.ran"\n' "$d" > "$d/ctx-stub"; chmod +x "$d/ctx-stub"
     sed "s|^PATH=.*|PATH=$MOCK_BIN:/usr/bin:/bin|" "$d/modules/queue-runner.sh" > "$d/queue-runner.sh"
@@ -2105,9 +2135,9 @@ t58() {
     wait_for_file "$d/route_ready" || { : > "$d/route_go"; kill "$ctx_pid" 2>/dev/null || true; wait "$ctx_pid" 2>/dev/null || true; return 1; }
     kill -KILL "$ctx_pid"; wait "$ctx_pid" 2>/dev/null || true
     held=0
-    "$REAL_FLOCK" -w 1 "$PFCTX_RUN_LOCK" true || held=1
+    t_lock_wait 1 "$PFCTX_RUN_LOCK" || held=1
     : > "$d/route_go"
-    "$REAL_FLOCK" -w 5 "$PFCTX_RUN_LOCK" true || return 1
+    t_lock_wait 5 "$PFCTX_RUN_LOCK" || return 1
     [ "$held" -eq 1 ] || return 1
     unset MOCK_ROUTE_HOOK
     run_sandbox || return 1

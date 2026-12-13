@@ -20,15 +20,10 @@ SKIP_COUNT=0
 
 
 
-if ! command -v python3 >/dev/null 2>&1; then
-    report_case "0" "Проверка зависимостей (python3)" "SKIP" "python3 not found"
-    echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
-    exit 0
-fi
 
 REAL_XMLSTARLET=$(resolve_xmlstarlet_binary || true)
-if [ "${REQUIRE_REAL_XMLSTARLET:-0}" = "1" ] && [ -z "$REAL_XMLSTARLET" ]; then
-    report_case "0" "Проверка зависимостей (real xmlstarlet)" "SKIP" "xmlstarlet binary not found (REQUIRE_REAL_XMLSTARLET=1)"
+if [ -z "$REAL_XMLSTARLET" ]; then
+    report_case "0" "Проверка зависимостей (real xmlstarlet)" "SKIP" "xmlstarlet binary not found"
     echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
     exit 0
 fi
@@ -48,48 +43,36 @@ export PFCTX_LOGLEVEL_FILE="$TMPDIR_ROOT/loglevel"
 MOCK_BIN="$TMPDIR_ROOT/bin"
 mkdir -p "$MOCK_BIN"
 
-cat > "$MOCK_BIN/xml" <<'EOF'
-#!/usr/bin/env python3
-import os
-import subprocess
-import sys
-
-args = sys.argv[1:]
-real_bin = os.environ.get('REAL_XMLSTARLET_BIN', '')
-real_mode = os.environ.get('MOCK_REAL_XML') == '1'
-
-if not real_mode and args:
-    subcmd = args[0]
-    target_file = args[-1]
-    if subcmd == 'sel':
-        fail_sel = os.environ.get('MOCK_FAIL_XML_SEL_FILE', '')
-        if fail_sel and os.path.abspath(target_file) == os.path.abspath(fail_sel):
-            sys.stderr.write('Simulated xml sel failure\n')
-            sys.exit(1)
-        trunc_match = os.environ.get('MOCK_XML_SEL_TRUNC_MATCH', '')
-        if trunc_match and any(trunc_match in a for a in args):
-            # {FS}/{RS} stand for the per-load delimiters "@PFCTXF<nonce>"/"@PFCTXR<nonce>" of this
-            # call (same rule as xmlmock_trunc_out in tests/lib_xmlmock.sh).
-            out = os.environ.get('MOCK_XML_SEL_TRUNC_OUT', '')
-            nonce = next((a[7:23] for a in args if a.startswith(('@PFCTXF', '@PFCTXR'))), '')
-            out = out.replace('{FS}', '@PFCTXF' + nonce).replace('{RS}', '@PFCTXR' + nonce)
-            sys.stdout.write(out)
-            sys.exit(0)
-    elif subcmd == 'ed':
-        fail_ed = os.environ.get('MOCK_FAIL_XML_ED_FILE', '')
-        noop_ed = os.environ.get('MOCK_NOOP_XML_ED_FILE', '')
-        if fail_ed and os.path.abspath(target_file) == os.path.abspath(fail_ed):
-            sys.stderr.write('Simulated xml ed failure\n')
-            sys.exit(1)
-        if noop_ed and os.path.abspath(target_file) == os.path.abspath(noop_ed):
-            sys.exit(0)
-
-if real_bin:
-    res = subprocess.run([real_bin] + args)
-    sys.exit(res.returncode)
-
-sys.stderr.write('xmlstarlet binary not configured\n')
-sys.exit(1)
+cat > "$MOCK_BIN/xml" <<EOF
+#!/bin/sh
+# xml (xmlstarlet) wrapper with fault injection; MOCK_REAL_XML=1 disables the faults. The target file is
+# the last argument. sel: MOCK_FAIL_XML_SEL_FILE fails, MOCK_XML_SEL_TRUNC_MATCH prints
+# MOCK_XML_SEL_TRUNC_OUT (tests/lib_xmlmock.sh). ed: MOCK_FAIL_XML_ED_FILE fails, MOCK_NOOP_XML_ED_FILE
+# succeeds without a change.
+if [ "\${MOCK_REAL_XML:-}" != "1" ] && [ "\$#" -gt 0 ]; then
+    for _xt in "\$@"; do :; done
+    case "\$1" in
+        sel)
+            if [ -n "\${MOCK_FAIL_XML_SEL_FILE:-}" ] && [ "\$_xt" = "\$MOCK_FAIL_XML_SEL_FILE" ]; then
+                echo "Simulated xml sel failure" >&2; exit 1
+            fi
+            if [ -n "\${MOCK_XML_SEL_TRUNC_MATCH:-}" ]; then
+                for _xa in "\$@"; do
+                    case "\$_xa" in
+                        *"\$MOCK_XML_SEL_TRUNC_MATCH"*) . "$SCRIPT_DIR/lib_xmlmock.sh"; xmlmock_trunc_out "\$@"; exit 0 ;;
+                    esac
+                done
+            fi
+            ;;
+        ed)
+            if [ -n "\${MOCK_FAIL_XML_ED_FILE:-}" ] && [ "\$_xt" = "\$MOCK_FAIL_XML_ED_FILE" ]; then
+                echo "Simulated xml ed failure" >&2; exit 1
+            fi
+            if [ -n "\${MOCK_NOOP_XML_ED_FILE:-}" ] && [ "\$_xt" = "\$MOCK_NOOP_XML_ED_FILE" ]; then exit 0; fi
+            ;;
+    esac
+fi
+exec "$REAL_XMLSTARLET" "\$@"
 EOF
 chmod +x "$MOCK_BIN/xml"
 
@@ -197,29 +180,17 @@ xml_val() {
 build_gw_xml() {
     target="$1"
     with_wan="$2"
-    python3 - "$FIXTURE_XML" "$target" "$with_wan" <<'PYEOF'
-import sys, xml.etree.ElementTree as ET
-src, dst, with_wan = sys.argv[1:4]
-tree = ET.parse(src)
-root = tree.getroot()
-ifaces = root.find('interfaces')
-for ch in list(ifaces):
-    ifaces.remove(ch)
-if with_wan == 'yes':
-    wan = ET.SubElement(ifaces, 'wan')
-    ET.SubElement(wan, 'descr').text = 'WAN'
-    ET.SubElement(wan, 'if').text = 'vtnet0'
-    ET.SubElement(wan, 'ipaddr').text = '10.0.0.2'
-    ET.SubElement(wan, 'subnet').text = '24'
-    ET.SubElement(wan, 'blockpriv')
-    ET.SubElement(wan, 'blockbogons')
-lan = ET.SubElement(ifaces, 'lan')
-ET.SubElement(lan, 'descr').text = 'LAN'
-ET.SubElement(lan, 'if').text = 'vtnet1'
-ET.SubElement(lan, 'ipaddr').text = '192.168.1.1'
-ET.SubElement(lan, 'subnet').text = '24'
-tree.write(dst, encoding='utf-8', xml_declaration=True)
-PYEOF
+    set -- -d "/pfsense/interfaces/*"
+    if [ "$with_wan" = "yes" ]; then
+        set -- "$@" -s /pfsense/interfaces -t elem -n wan -v "" \
+            -s /pfsense/interfaces/wan -t elem -n descr -v WAN -s /pfsense/interfaces/wan -t elem -n if -v vtnet0 \
+            -s /pfsense/interfaces/wan -t elem -n ipaddr -v 10.0.0.2 -s /pfsense/interfaces/wan -t elem -n subnet -v 24 \
+            -s /pfsense/interfaces/wan -t elem -n blockpriv -v "" -s /pfsense/interfaces/wan -t elem -n blockbogons -v ""
+    fi
+    "$REAL_XMLSTARLET" ed "$@" -s /pfsense/interfaces -t elem -n lan -v "" \
+        -s /pfsense/interfaces/lan -t elem -n descr -v LAN -s /pfsense/interfaces/lan -t elem -n if -v vtnet1 \
+        -s /pfsense/interfaces/lan -t elem -n ipaddr -v 192.168.1.1 -s /pfsense/interfaces/lan -t elem -n subnet -v 24 \
+        "$FIXTURE_XML" > "$target"
 }
 
 reset_gw_env() {
@@ -366,24 +337,13 @@ run_gw_pipeline() {
     xml_file="$d/config.xml"; backup_xml_file="$d/backup.xml"; LOG="$d/ctx.log"; PID="$d/net.pid"
     : > "$LOG"; echo add > "$PID"
     build_gw_xml "$xml_file" "yes"
-    python3 - "$xml_file" <<'PYEOF'
-import sys, xml.etree.ElementTree as ET
-t = ET.parse(sys.argv[1]); r = t.getroot()
-gws = ET.SubElement(r, 'gateways')
-for gw in ('10.0.0.9', '10.0.0.8'):
-    gi = ET.SubElement(gws, 'gateway_item')
-    ET.SubElement(gi, 'name').text = 'WANGW'
-    ET.SubElement(gi, 'gateway').text = gw
-other = ET.SubElement(gws, 'gateway_item')
-ET.SubElement(other, 'name').text = 'OTHERGW'
-ET.SubElement(other, 'gateway').text = '172.16.0.1'
-ET.SubElement(gws, 'defaultgw4').text = 'OLDGW'
-ET.SubElement(gws, 'defaultgw4').text = 'WANGW'
-wan = r.find('./interfaces/wan')
-ET.SubElement(wan, 'gateway').text = 'OLDGW'
-ET.SubElement(wan, 'gateway').text = 'WANGW'
-t.write(sys.argv[1], encoding='utf-8', xml_declaration=True)
-PYEOF
+    "$REAL_XMLSTARLET" ed -L -s /pfsense -t elem -n gateways -v "" \
+        -s /pfsense/gateways -t elem -n gateway_item -v "" -s "/pfsense/gateways/gateway_item[last()]" -t elem -n name -v WANGW -s "/pfsense/gateways/gateway_item[last()]" -t elem -n gateway -v 10.0.0.9 \
+        -s /pfsense/gateways -t elem -n gateway_item -v "" -s "/pfsense/gateways/gateway_item[last()]" -t elem -n name -v WANGW -s "/pfsense/gateways/gateway_item[last()]" -t elem -n gateway -v 10.0.0.8 \
+        -s /pfsense/gateways -t elem -n gateway_item -v "" -s "/pfsense/gateways/gateway_item[last()]" -t elem -n name -v OTHERGW -s "/pfsense/gateways/gateway_item[last()]" -t elem -n gateway -v 172.16.0.1 \
+        -s /pfsense/gateways -t elem -n defaultgw4 -v OLDGW -s /pfsense/gateways -t elem -n defaultgw4 -v WANGW \
+        -s /pfsense/interfaces/wan -t elem -n gateway -v OLDGW -s /pfsense/interfaces/wan -t elem -n gateway -v WANGW \
+        "$xml_file" || exit 1
     cp "$xml_file" "$backup_xml_file"
     reset_gw_env
     export ROUTE_LOG="$d/route.log" ACTIVE_GW_FILE="$d/active.gw" RESTART_COUNT_FILE="$d/r.cnt"
@@ -617,23 +577,13 @@ DEOF
     d="$TMPDIR_ROOT/g15"; mkdir -p "$d"
     xml_file="$d/config.xml"; backup_xml_file="$d/backup.xml"; LOG="$d/ctx.log"; PID="$d/net.pid"
     build_gw_xml "$xml_file" "yes"
-    python3 - "$xml_file" <<'PYEOF'
-import sys, xml.etree.ElementTree as ET
-tree = ET.parse(sys.argv[1]); root = tree.getroot()
-gws = ET.SubElement(root, 'gateways')
-gi = ET.SubElement(gws, 'gateway_item')
-ET.SubElement(gi, 'interface').text = 'wan'
-ET.SubElement(gi, 'gateway').text = '10.0.0.1'
-ET.SubElement(gi, 'name').text = 'WANGW'
-ET.SubElement(gi, 'weight').text = '5'
-ET.SubElement(gi, 'ipprotocol').text = 'inet'
-ET.SubElement(gi, 'descr').text = 'Custom WAN GW'
-ET.SubElement(gi, 'monitor').text = '8.8.8.8'
-ET.SubElement(gi, 'monitor_disable').text = '1'
-ET.SubElement(gi, 'nonlocalgateway').text = ''
-ET.SubElement(gws, 'defaultgw4').text = 'WANGW'
-tree.write(sys.argv[1], encoding='utf-8', xml_declaration=True)
-PYEOF
+    "$REAL_XMLSTARLET" ed -L -s /pfsense -t elem -n gateways -v "" -s /pfsense/gateways -t elem -n gateway_item -v "" \
+        -s /pfsense/gateways/gateway_item -t elem -n interface -v wan -s /pfsense/gateways/gateway_item -t elem -n gateway -v 10.0.0.1 \
+        -s /pfsense/gateways/gateway_item -t elem -n name -v WANGW -s /pfsense/gateways/gateway_item -t elem -n weight -v 5 \
+        -s /pfsense/gateways/gateway_item -t elem -n ipprotocol -v inet -s /pfsense/gateways/gateway_item -t elem -n descr -v "Custom WAN GW" \
+        -s /pfsense/gateways/gateway_item -t elem -n monitor -v 8.8.8.8 -s /pfsense/gateways/gateway_item -t elem -n monitor_disable -v 1 \
+        -s /pfsense/gateways/gateway_item -t elem -n nonlocalgateway -v "" -s /pfsense/gateways -t elem -n defaultgw4 -v WANGW \
+        "$xml_file" || exit 1
     cp "$xml_file" "$backup_xml_file"
     : > "$LOG"
     ROUTE_LOG="$d/route.log"; : > "$ROUTE_LOG"

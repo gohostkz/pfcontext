@@ -30,7 +30,6 @@ SKIP_COUNT=0
 
 PHP_REAL=$(first_executable "${PHP_BINARY:-php}" php php8.3 /opt/pf/php-tools/extracted/usr/bin/php8.3 || true)
 REAL_XMLSTARLET=$(first_executable "${XMLSTARLET_BINARY:-xmlstarlet}" xmlstarlet xml /opt/pf/php-tools/extracted/usr/bin/xmlstarlet || true)
-REAL_FLOCK=$(first_executable flock || true)
 REAL_MD5SUM=$(first_executable md5sum || true)
 
 if [ "${REQUIRE_REAL_XMLSTARLET:-0}" = "1" ] && [ -z "$REAL_XMLSTARLET" ]; then
@@ -39,8 +38,8 @@ if [ "${REQUIRE_REAL_XMLSTARLET:-0}" = "1" ] && [ -z "$REAL_XMLSTARLET" ]; then
     exit 0
 fi
 
-if [ -z "$PHP_REAL" ] || [ -z "$REAL_XMLSTARLET" ] || [ -z "$REAL_FLOCK" ] || [ -z "$REAL_MD5SUM" ]; then
-    report_case "0" "Проверка зависимостей (php, xmlstarlet, flock, md5sum)" "SKIP" "dependency_missing"
+if [ -z "$PHP_REAL" ] || [ -z "$REAL_XMLSTARLET" ] || [ -z "$T_LOCK_BIN" ] || [ -z "$REAL_MD5SUM" ]; then
+    report_case "0" "Проверка зависимостей (php, xmlstarlet, lockf|flock, md5sum)" "SKIP" "dependency_missing"
     echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
     exit 0
 fi
@@ -138,9 +137,9 @@ eval(\$code);
 EOF
 
 # ---- Stateful OS / pfSense command mocks ----
-cat > "$MOCK_BIN/flock" <<EOF
+cat > "$MOCK_BIN/$T_LOCK_TOOL" <<EOF
 #!/bin/sh
-exec "$REAL_FLOCK" "\$@"
+exec "$T_LOCK_BIN" "\$@"
 EOF
 
 cat > "$MOCK_BIN/php" <<EOF
@@ -181,7 +180,7 @@ EOF
 
 cat > "$MOCK_BIN/sed" <<EOF
 #!/bin/sh
-if [ "\${1:-}" = "-i" ] && [ "\${2:-}" = "" ]; then
+if [ "$T_SED_GNU" = "1" ] && [ "\${1:-}" = "-i" ] && [ "\${2:-}" = "" ]; then
     shift 2
     exec "$REAL_SED" -i "\$@"
 fi
@@ -1237,7 +1236,7 @@ EOF
     fi
     kill -KILL "$ctx_pid"; : > "$d/move_go"; wait "$ctx_pid" 2>/dev/null || true
     unset MOCK_MV_AFTER_HOOK
-    "$REAL_FLOCK" -w 5 "$PFCTX_RUN_LOCK" true || return 1
+    t_lock_wait 5 "$PFCTX_RUN_LOCK" || return 1
     [ "$marker_ok" -eq 1 ] || return 1
     run_sandbox || return 1
     [ ! -e "$PFCTX_CONFIG_CACHE" ] && [ ! -e "$PFCTX_APPLY_PENDING_FILE" ] \
@@ -1255,7 +1254,7 @@ t26() {
     wait_for_file "$d/ssh_ready" || { : > "$d/ssh_go"; kill "$ctx_pid" 2>/dev/null || true; wait "$ctx_pid" 2>/dev/null || true; return 1; }
     kill -KILL "$ctx_pid"; : > "$d/ssh_go"; wait "$ctx_pid" 2>/dev/null || true
     unset MOCK_AUTH_BEFORE_RENAME
-    "$REAL_FLOCK" -w 5 "$PFCTX_RUN_LOCK" true || return 1
+    t_lock_wait 5 "$PFCTX_RUN_LOCK" || return 1
 
     [ -n "$(xsel "//user[name='admin']/authorizedkeys" "$xml_file")" ] \
         && [ ! -s "$AUTHORIZED_KEYS_FILE" ] \
@@ -1283,7 +1282,7 @@ t27() {
         "$saved_ssh" "$key_hash" "$saved_base" > "$PFCTX_APPLY_PENDING_FILE"
     "$REAL_XMLSTARLET" ed -d "//user[name='admin']/authorizedkeys" -u /pfsense/system/domain -v gui.example "$xml_file" > "$d/gui.xml" || return 1
     {
-        printf '"%s" -x "%s" cp "%s" "%s" || exit 1\n' "$REAL_FLOCK" "$PFCTX_CONFIG_LOCK" "$d/gui.xml" "$xml_file"
+        printf '"%s" %s "%s" cp "%s" "%s" || exit 1\n' "$T_LOCK_BIN" "$T_LOCK_HOLD" "$PFCTX_CONFIG_LOCK" "$d/gui.xml" "$xml_file"
         cat "$d/modules/reload-iface.sh"
     } > "$d/reload.inject"
     mv "$d/reload.inject" "$d/modules/reload-iface.sh"
@@ -1292,7 +1291,7 @@ t27() {
     [ "$rc" -eq 1 ] && cmp -s "$xml_file" "$d/gui.xml" \
         && [ ! -s "$AUTHORIZED_KEYS_FILE" ] \
         && grep -Fxq "config_hash=$saved_ssh" "$PFCTX_APPLY_PENDING_FILE" \
-        && "$REAL_FLOCK" -n "$PFCTX_RUN_LOCK" true
+        && t_lock_try "$PFCTX_RUN_LOCK"
 }
 
 # ND-02 end to end: two keys with a password change (pfSense local_user_set()
@@ -1803,7 +1802,7 @@ t39() {
     t38_setup t39 || return 1
     # A role of a vanished NIC already uses the target name.
     t38_xml re0 re2
-    sed -i 's/02:00:00:00:00:BB/02:00:00:00:00:99/' "$xml_file"
+    sed -i.bak 's/02:00:00:00:00:BB/02:00:00:00:00:99/' "$xml_file" && rm -f "$xml_file".bak
     "$REAL_XMLSTARLET" ed -L -u '//interfaces/opt3/spoofmac' -v '02:00:00:00:00:bb' "$xml_file"
     t39_unchanged || return 1
     # A VLAN, QinQ or LAGG refers to a name that would move.
@@ -1973,7 +1972,7 @@ t43() {
     # Same /24, then a /16 that contains the LAN /24.
     for _t43_c in '10.20.1.111 255.255.255.0' '10.20.200.1 255.255.0.0'; do
         set -- $_t43_c
-        sed -i -e "s/^ETH2_IP=.*/ETH2_IP=\"$1\"/" -e "s/^ETH2_MASK=.*/ETH2_MASK=\"$2\"/" "$d/mnt/context.sh"
+        sed -i.bak -e "s/^ETH2_IP=.*/ETH2_IP=\"$1\"/" -e "s/^ETH2_MASK=.*/ETH2_MASK=\"$2\"/" "$d/mnt/context.sh" && rm -f "$d/mnt/context.sh".bak
         : > "$LOG"
         run_sandbox || return 1
         [ "$(grep -c 'Overlapping subnets' "$LOG")" -eq 1 ] \
@@ -2043,7 +2042,7 @@ t44() {
     setup_sandbox t44
     pfsense_stubs
     unset MOCK_PLAYBACK_FAIL
-    sed -i "s|^PATH=.*|PATH=$d/bin:$MOCK_BIN:/usr/bin:/bin|" "$d/ContextOnly"
+    sed -i.bak "s|^PATH=.*|PATH=$d/bin:$MOCK_BIN:/usr/bin:/bin|" "$d/ContextOnly" && rm -f "$d/ContextOnly".bak
     sleep 60 & export MOCK_SSHD_LIVE_PID=$!
     t44_case() { if [ -n "$1" ]; then printf 'SSH_ENABLE="%s"\n' "$1" > "$d/mnt/context.sh"; else : > "$d/mnt/context.sh"; fi; : > "$PHP_CALLS"; }
     t44_xml() { xcount '//system/ssh/enable' "$xml_file"; }
@@ -2086,7 +2085,7 @@ t45() {
     setup_sandbox t45
     pfsense_stubs
     unset MOCK_PLAYBACK_FAIL
-    sed -i "s|^PATH=.*|PATH=$d/bin:$MOCK_BIN:/usr/bin:/bin|" "$d/modules/queue-runner.sh"
+    sed -i.bak "s|^PATH=.*|PATH=$d/bin:$MOCK_BIN:/usr/bin:/bin|" "$d/modules/queue-runner.sh" && rm -f "$d/modules/queue-runner.sh".bak
     t45_xml 192.168.1.100 192.168.1.199
     # Without a request nothing happens; during boot or on failure the request stays.
     t45_run && [ ! -s "$PHP_CALLS" ] || return 1
@@ -2140,7 +2139,7 @@ t46() {
     setup_sandbox t46
     pfsense_stubs
     unset MOCK_PLAYBACK_FAIL MOCK_CERT_FAIL MOCK_CERT_IN_USE
-    sed -i "s|^PATH=.*|PATH=$d/bin:$MOCK_BIN:/usr/bin:/bin|" "$d/modules/queue-runner.sh"
+    sed -i.bak "s|^PATH=.*|PATH=$d/bin:$MOCK_BIN:/usr/bin:/bin|" "$d/modules/queue-runner.sh" && rm -f "$d/modules/queue-runner.sh".bak
     t46_xml; t46_remember OLDCRT
     # Same boot as the installation, or still booting: nothing happens.
     : > "$d/cert.hold"; t46_run && [ ! -s "$PHP_CALLS" ] && [ "$(t46_ref)" = oldref ] || return 1
@@ -2203,7 +2202,7 @@ printf 'new-priv-%s\n' "$type" > "$out"; printf 'new-pub-%s\n' "$type" > "$out.p
 EOS
     printf '#!/bin/sh\necho "pfSctl $*" >> "%s"\n' "$PHP_CALLS" > "$d/bin/pfSctl"
     chmod +x "$d/bin/ssh-keygen" "$d/bin/pfSctl"
-    sed -i "s|^PATH=.*|PATH=$d/bin:$MOCK_BIN:/usr/bin:/bin|" "$d/modules/queue-runner.sh"
+    sed -i.bak "s|^PATH=.*|PATH=$d/bin:$MOCK_BIN:/usr/bin:/bin|" "$d/modules/queue-runner.sh" && rm -f "$d/modules/queue-runner.sh".bak
     t47_boot=$(($(date +%s) - 60))
     t47_key rsa; t47_key ed25519; : > "$d/sshkeys.installed"; t47_rec rsa; t47_rec ed25519; : > "$PHP_CALLS"
     # Same boot as the installation, or still booting: nothing happens.
@@ -2423,8 +2422,8 @@ t55() {
     [ "$(xsel '//interfaces/opt1/if' "$xml_file")" = "vtnet2" ] \
         && [ "$(xsel '//interfaces/wan/if' "$xml_file")" = "vtnet0" ] \
         && [ "$(xsel '//interfaces/lan/if' "$xml_file")" = "vtnet1" ] || return 1
-    rm -f "$MOCK_NET_DIR/ifaces/vtnet2"; sed -i '/^vtnet2$/d' "$MOCK_NET_DIR/if_order"
-    sed -i '/^ETH2_/d' "$d/mnt/context.sh"
+    rm -f "$MOCK_NET_DIR/ifaces/vtnet2"; sed -i.bak '/^vtnet2$/d' "$MOCK_NET_DIR/if_order" && rm -f "$MOCK_NET_DIR/if_order".bak
+    sed -i.bak '/^ETH2_/d' "$d/mnt/context.sh" && rm -f "$d/mnt/context.sh".bak
     run_sandbox || return 1
     [ "$(xsel '//interfaces/wan/if' "$xml_file")" = "vtnet0" ] \
         && [ "$(xsel '//interfaces/lan/if' "$xml_file")" = "vtnet1" ]

@@ -25,7 +25,6 @@ SKIP_COUNT=0
 
 PHP_REAL=$(first_executable "${PHP_BINARY:-php}" php php8.3 /opt/pf/php-tools/extracted/usr/bin/php8.3 || true)
 REAL_XMLSTARLET=$(first_executable "${XMLSTARLET_BINARY:-xmlstarlet}" xmlstarlet xml /opt/pf/php-tools/extracted/usr/bin/xmlstarlet || true)
-REAL_FLOCK=$(first_executable flock || true)
 REAL_MD5SUM=$(first_executable md5sum || true)
 
 if [ "${REQUIRE_REAL_XMLSTARLET:-0}" = "1" ] && [ -z "$REAL_XMLSTARLET" ]; then
@@ -34,8 +33,8 @@ if [ "${REQUIRE_REAL_XMLSTARLET:-0}" = "1" ] && [ -z "$REAL_XMLSTARLET" ]; then
     exit 0
 fi
 
-if [ -z "$PHP_REAL" ] || [ -z "$REAL_XMLSTARLET" ] || [ -z "$REAL_FLOCK" ] || [ -z "$REAL_MD5SUM" ]; then
-    report_case "0" "Проверка зависимостей (php, xmlstarlet, flock, md5sum)" "SKIP" "dependency_missing"
+if [ -z "$PHP_REAL" ] || [ -z "$REAL_XMLSTARLET" ] || [ -z "$T_LOCK_BIN" ] || [ -z "$REAL_MD5SUM" ]; then
+    report_case "0" "Проверка зависимостей (php, xmlstarlet, lockf|flock, md5sum)" "SKIP" "dependency_missing"
     echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
     exit 0
 fi
@@ -58,14 +57,16 @@ mkdir -p "$MOCK_BIN"
 REAL_SED=$(command -v sed)
 REAL_UNAME=$(command -v uname)
 
-cat > "$MOCK_BIN/flock" <<EOF
+cat > "$MOCK_BIN/$T_LOCK_TOOL" <<EOF
 #!/bin/sh
+# MOCK_FLOCK_ON_ACQ_HOOK runs on a lock attempt of lock.sh: "flock -x ..." or "lockf -s ..." (lockf polls,
+# so the hook may run more than once; it must be idempotent).
 if [ -n "\${MOCK_FLOCK_ON_ACQ_HOOK:-}" ]; then
     case " \$* " in
-        *" -x "*) sh -c "\$MOCK_FLOCK_ON_ACQ_HOOK" ;;
+        *" -x "*|*" -s "*) sh -c "\$MOCK_FLOCK_ON_ACQ_HOOK" ;;
     esac
 fi
-exec "$REAL_FLOCK" "\$@"
+exec "$T_LOCK_BIN" "\$@"
 EOF
 
 cat > "$MOCK_BIN/php" <<EOF
@@ -80,7 +81,7 @@ EOF
 
 cat > "$MOCK_BIN/sed" <<EOF
 #!/bin/sh
-if [ "\${1:-}" = "-i" ] && [ "\${2:-}" = "" ]; then
+if [ "$T_SED_GNU" = "1" ] && [ "\${1:-}" = "-i" ] && [ "\${2:-}" = "" ]; then
     shift 2
     exec "$REAL_SED" -i "\$@"
 fi
@@ -618,7 +619,7 @@ t17() {
     [ "$po_rc" -ne 0 ] \
         && ! grep -q -- '-d' "$PFCTL_LOG" \
         && [ "$(pf_state)" = "Enabled" ] \
-        && "$REAL_FLOCK" -n "$PFCTX_RUN_LOCK" true
+        && t_lock_try "$PFCTX_RUN_LOCK"
 }
 
 # ---------------------------------------------------------------- 18

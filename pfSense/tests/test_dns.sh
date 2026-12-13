@@ -27,7 +27,6 @@ SKIP_COUNT=0
 
 PHP_REAL=$(first_executable "${PHP_BINARY:-php}" php php8.3 /opt/pf/php-tools/extracted/usr/bin/php8.3 || true)
 REAL_XMLSTARLET=$(first_executable "${XMLSTARLET_BINARY:-xmlstarlet}" xmlstarlet xml /opt/pf/php-tools/extracted/usr/bin/xmlstarlet || true)
-REAL_FLOCK=$(first_executable flock || true)
 REAL_MD5SUM=$(first_executable md5sum || true)
 
 if [ "${REQUIRE_REAL_XMLSTARLET:-0}" = "1" ] && [ -z "$REAL_XMLSTARLET" ]; then
@@ -36,8 +35,8 @@ if [ "${REQUIRE_REAL_XMLSTARLET:-0}" = "1" ] && [ -z "$REAL_XMLSTARLET" ]; then
     exit 0
 fi
 
-if [ -z "$PHP_REAL" ] || [ -z "$REAL_XMLSTARLET" ] || [ -z "$REAL_FLOCK" ] || [ -z "$REAL_MD5SUM" ]; then
-    report_case "0" "Проверка зависимостей (php, xmlstarlet, flock, md5sum)" "SKIP" "dependency_missing"
+if [ -z "$PHP_REAL" ] || [ -z "$REAL_XMLSTARLET" ] || [ -z "$T_LOCK_BIN" ] || [ -z "$REAL_MD5SUM" ]; then
+    report_case "0" "Проверка зависимостей (php, xmlstarlet, lockf|flock, md5sum)" "SKIP" "dependency_missing"
     echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
     exit 0
 fi
@@ -122,7 +121,8 @@ function system_resolvconf_generate($dynupdate = false) {
         }
     }
     if (getenv('MOCK_SIGKILL_ON_SYS_RESOLV') === '1') {
-        $ppid = (int)preg_replace('/^[^)]+\)\s+\S+\s+(\d+).*/s', '$1', (string)@file_get_contents('/proc/self/stat'));
+        // Parent of this php process, passed by the php wrapper ($MOCK_BIN/php execs php, keeping its PID).
+        $ppid = (int)getenv('MOCK_PHP_PPID');
         if ($ppid > 1) {
             exec("kill -9 " . $ppid);
         }
@@ -194,13 +194,15 @@ function is_service_running($service, $ps = "") {
 EOF
 
 # ---- Fault-injectable command mocks ----
-cat > "$MOCK_BIN/flock" <<EOF
+cat > "$MOCK_BIN/$T_LOCK_TOOL" <<EOF
 #!/bin/sh
-exec "$REAL_FLOCK" "\$@"
+exec "$T_LOCK_BIN" "\$@"
 EOF
 
 cat > "$MOCK_BIN/php" <<EOF
 #!/bin/sh
+# MOCK_PHP_PPID: the parent of php (exec keeps this PID), for the system.inc mock (no /proc on FreeBSD).
+MOCK_PHP_PPID=\$PPID; export MOCK_PHP_PPID
 exec "$PHP_REAL" "\$@"
 EOF
 
@@ -230,7 +232,7 @@ EOF
 
 cat > "$MOCK_BIN/sed" <<EOF
 #!/bin/sh
-if [ "\${1:-}" = "-i" ] && [ "\${2:-}" = "" ]; then
+if [ "$T_SED_GNU" = "1" ] && [ "\${1:-}" = "-i" ] && [ "\${2:-}" = "" ]; then
     shift 2
     exec "$REAL_SED" -i "\$@"
 fi
@@ -498,7 +500,8 @@ setup_sandbox() {
     export PFCTX_RESOLV_CONF="$d/resolv.conf"
     export PFCTX_VAR_ETC_DIR="$d/var_etc"
     export PFCTX_PFSENSE_INC_DIR="$INC_DIR"
-    export PFCTX_DNS_PHP_BIN="$PHP_REAL"
+    # Through the php wrapper: it passes MOCK_PHP_PPID to the system.inc mock (exec keeps the PID).
+    export PFCTX_DNS_PHP_BIN="$MOCK_BIN/php"
     export PFCTX_DNS_PENDING_FILE="$d/pfcontext.dns.pending"
     export PFCTX_APPLY_PENDING_FILE="$d/pfcontext.apply.pending"
     export AUTHORIZED_KEYS_FILE="$d/authorized_keys"

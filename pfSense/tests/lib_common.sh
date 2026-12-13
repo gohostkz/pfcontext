@@ -54,6 +54,37 @@ wait_for_pid_exit() {
     ! kill -0 "$_wpe_pid" 2>/dev/null
 }
 
+# Succeeds while process $1 exists and is not a zombie (a finished child not yet reaped still
+# answers kill -0). Args: $1 - PID. Returns: 0 if running, 1 otherwise.
+t_pid_running() {
+    _tpr_st=$(ps -o stat= -p "$1" 2>/dev/null) || return 1
+    case "$_tpr_st" in *Z*|'') return 1 ;; esac
+    return 0
+}
+
+# Bounded reap of child $1: wait up to $2 polls of 0.05 s (default 600) for it to exit, else kill -KILL
+# it and the optional extra PIDs $3... (for example the command a lock holder runs); then wait for it.
+# Sets T_REAP_RC to the child's exit status (that of the kill when it was killed).
+# Args: $1 - child PID, $2 - polls, $3... - PIDs killed with it. Returns: 0 if it exited by itself
+# (whatever its status: check T_REAP_RC), 1 if it had to be killed.
+t_reap() {
+    _trp_pid="$1"; _trp_m="${2:-600}"
+    if [ "$#" -ge 2 ]; then shift 2; else shift "$#"; fi
+    _trp_i=0
+    while t_pid_running "$_trp_pid" && [ "$_trp_i" -lt "$_trp_m" ]; do
+        sleep 0.05
+        _trp_i=$((_trp_i + 1))
+    done
+    _trp_rc=0
+    if t_pid_running "$_trp_pid"; then
+        kill -KILL "$_trp_pid" "$@" 2>/dev/null
+        _trp_rc=1
+    fi
+    T_REAP_RC=0
+    wait "$_trp_pid" 2>/dev/null || T_REAP_RC=$?
+    return "$_trp_rc"
+}
+
 # Count matching entries in $PFCTX_EVENT_DIR at maxdepth 1.
 # Args: $@ - find predicate arguments. Output: integer count on stdout.
 ev_count() {
@@ -105,6 +136,140 @@ resolve_php_binary_from() {
         return $?
     fi
     first_executable "$@"
+}
+
+# ---- Advisory lock tool of the host: lockf(1) (FreeBSD, pfSense) or flock(1) (util-linux) ----
+# Resolved once when this file is sourced, in the order lock.sh uses (lockf first), so a later PATH
+# change (a case that puts the lockf model first) does not change the probes. Both take flock(2)-style
+# locks (FreeBSD lockf opens with O_EXLOCK), the same kind as the holder in lock.sh.
+# T_LOCK_TOOL - lockf|flock|"" (none); T_LOCK_BIN - its absolute path. Option lists, for scripts and
+# mocks written by a suite ("$T_LOCK_BIN" $T_LOCK_NB <file> <cmd...>):
+#   T_LOCK_NB   - take the lock on a file without waiting, run the command;
+#   T_LOCK_HOLD - wait for the lock on a file without a limit, run the command;
+#   T_LOCK_FDX  - wait for the lock on an open descriptor without a limit (the lock stays on it).
+# lockf without -k removes the lock file afterwards, so every lockf form on a file passes -k.
+if T_LOCK_BIN=$(first_executable_strict lockf); then
+    T_LOCK_TOOL=lockf; T_LOCK_NB="-k -s -t 0"; T_LOCK_HOLD="-k -s"; T_LOCK_FDX="-s"
+elif T_LOCK_BIN=$(first_executable_strict flock); then
+    T_LOCK_TOOL=flock; T_LOCK_NB="-n"; T_LOCK_HOLD="-x"; T_LOCK_FDX="-x"
+else
+    T_LOCK_BIN=""; T_LOCK_TOOL=""; T_LOCK_NB=""; T_LOCK_HOLD=""; T_LOCK_FDX=""
+fi
+
+# T_SED_GNU - 1 when sed is GNU sed (has --version). The sed mocks of the suites turn the FreeBSD form
+# "sed -i ''" into GNU "sed -i" only then: BSD sed (pfSense) takes "-i ''" itself.
+T_SED_GNU=0
+if sed --version >/dev/null 2>&1; then T_SED_GNU=1; fi
+
+# Try to take the lock on file $1 without waiting and release it at once.
+# Args: $1 - lock file. Returns: 0 if the lock was free, non-zero otherwise.
+t_lock_try() {
+    # shellcheck disable=SC2086 # An option list.
+    "$T_LOCK_BIN" $T_LOCK_NB "$1" true
+}
+
+# Wait up to $1 seconds for the lock on file $2, then release it at once.
+# Args: $1 - seconds, $2 - lock file. Returns: 0 if the lock was taken in time, non-zero otherwise.
+t_lock_wait() {
+    if [ "$T_LOCK_TOOL" = "lockf" ]; then
+        "$T_LOCK_BIN" -k -s -t "$1" "$2" true
+    else
+        "$T_LOCK_BIN" -w "$1" "$2" true
+    fi
+}
+
+# Run a command while holding the lock on file $1 (waits for the lock without a limit).
+# Args: $1 - lock file, $2... - command and arguments. Returns: exit code of the command (or of the tool).
+t_lock_hold() {
+    _tlh_f="$1"; shift
+    # shellcheck disable=SC2086 # An option list.
+    "$T_LOCK_BIN" $T_LOCK_HOLD "$_tlh_f" "$@"
+}
+
+# Like t_lock_hold, but gives up (exit 75) when the lock is not taken within $1 seconds.
+# Args: $1 - seconds, $2 - lock file, $3... - command. Returns: the command's status, or 75.
+t_lock_hold_to() {
+    _tlt_s="$1"; _tlt_f="$2"; shift 2
+    if [ "$T_LOCK_TOOL" = "lockf" ]; then
+        "$T_LOCK_BIN" -k -s -t "$_tlt_s" "$_tlt_f" "$@"
+    else
+        "$T_LOCK_BIN" -x -w "$_tlt_s" -E 75 "$_tlt_f" "$@"
+    fi
+}
+
+# Put the host lock tool (lockf or flock) into directory $1 under its own name, so a PATH that starts
+# with $1 and then has fixed system directories finds it before /usr/bin/flock: lock.sh then takes the
+# same branch as with the suite's PATH (lockf under tests/emulate_pfsense_path.sh). An existing file of
+# that name (a suite's own mock) is kept. Args: $1 - directory. Returns: 0 on success.
+t_lock_tool_install() {
+    [ -n "$T_LOCK_TOOL" ] && [ -n "$T_LOCK_BIN" ] || return 0
+    mkdir -p "$1" || return 1
+    [ -e "$1/$T_LOCK_TOOL" ] && return 0
+    printf '#!/bin/sh\nexec "%s" "$@"\n' "$T_LOCK_BIN" > "$1/$T_LOCK_TOOL" && chmod 0755 "$1/$T_LOCK_TOOL"
+}
+
+# Copy the script $1 into directory $2 with its "PATH=" line led by $2/lockbin, which holds only the
+# host lock tool (t_lock_tool_install); the production PATH follows unchanged. For scripts run
+# from the source tree that reset PATH to system directories (rc.d/pfcontext.sh). Prints the copy's path.
+# Args: $1 - script, $2 - directory. Returns: 0 on success, 1 if the copy has no such PATH line.
+t_lock_path_copy() {
+    _tlp_dst="$2/$(basename -- "$1")"
+    t_lock_tool_install "$2/lockbin" || return 1
+    sed "s|^PATH=|PATH=$2/lockbin:|" "$1" > "$_tlp_dst" || return 1
+    grep -q "^PATH=$2/lockbin:" "$_tlp_dst" || return 1
+    chmod 0755 "$_tlp_dst"
+    printf '%s\n' "$_tlp_dst"
+}
+
+# Lock the open file description of descriptor $1 of the calling shell (waits without a limit); the lock
+# stays until every copy of that descriptor is closed. Args: $1 - fd number. Returns: 0 when locked.
+t_lock_fd() {
+    # shellcheck disable=SC2086 # An option list.
+    "$T_LOCK_BIN" $T_LOCK_FDX "$1"
+}
+
+# Print "<dev>:<inode>" of the file open on descriptor $2 of the calling process, through php://fd
+# (FreeBSD has /dev/fd/N for N > 2 only with fdescfs, Linux /proc is absent on FreeBSD).
+# Args: $1 - php binary, $2 - fd number. Output: dev:inode. Returns: 0 on success.
+t_fd_devino() {
+    # shellcheck disable=SC2016 # PHP expands its own variables.
+    "$1" -r '$f = @fopen("php://fd/" . $argv[1], "r"); if ($f === false) { exit(1); }
+        $s = fstat($f); if ($s === false) { exit(1); } echo $s["dev"], ":", $s["ino"], "\n";' "$2"
+}
+
+# Print "<dev>:<inode>" of path $2 (the same numbers t_fd_devino prints for an open descriptor).
+# Args: $1 - php binary, $2 - path. Output: dev:inode. Returns: 0 on success.
+t_path_devino() {
+    # shellcheck disable=SC2016 # PHP expands its own variables.
+    "$1" -r '$s = @stat($argv[1]); if ($s === false) { exit(1); } echo $s["dev"], ":", $s["ino"], "\n";' "$2"
+}
+
+# Replace the current process with "sh <script> <args>" after setting signal $2 back to its default
+# action. A background job of a non-interactive sh starts with SIGINT/SIGQUIT ignored and no script can
+# undo that (trap - keeps a signal that was ignored on entry); php pcntl can.
+# Args: $1 - php binary, $2 - INT|QUIT|TERM, $3 - script, $4... - arguments.
+# Returns: does not return on success; 70 when pcntl is missing, 71 when the exec fails.
+t_exec_dfl() {
+    _ted_php="$1"; _ted_sig="$2"; shift 2
+    # shellcheck disable=SC2016 # PHP expands its own variables.
+    exec "$_ted_php" -r 'if (!function_exists("pcntl_exec")) { exit(70); }
+        pcntl_signal(constant("SIG" . $argv[1]), SIG_DFL);
+        $sh = is_executable("/bin/sh") ? "/bin/sh" : "sh";
+        pcntl_exec($sh, array_slice($argv, 2)); exit(71);' "$_ted_sig" "$@"
+}
+
+# True when php $1 has pcntl (t_exec_dfl and the lockf model's command mode need it).
+# Args: $1 - php binary. Returns: 0 if pcntl is available.
+t_php_has_pcntl() {
+    "$1" -r 'exit(function_exists("pcntl_exec") ? 0 : 1);' 2>/dev/null
+}
+
+# Install the FreeBSD lockf(1) model (tests/fixtures/lockf_freebsd_model.php) as "lockf" in directory $2.
+# Needs SCRIPT_DIR (the tests directory). Args: $1 - php binary, $2 - directory. Returns: 0 on success.
+t_lockf_model_install() {
+    _tlm_src="$SCRIPT_DIR/fixtures/lockf_freebsd_model.php"
+    [ -f "$_tlm_src" ] || return 1
+    printf '#!/bin/sh\nexec "%s" "%s" "$@"\n' "$1" "$_tlm_src" > "$2/lockf" && chmod 0755 "$2/lockf"
 }
 
 # Run one test case: `run_case <num> <title> <function>`; needs TMPDIR_ROOT.
