@@ -1205,6 +1205,26 @@ t35() {
     [ "$(grep -o 'pfcontext bridge filter[a-z]*' "$GI" "$_co" | cut -d: -f2- | sort -u)" = "$BRF_DESCR" ] || { echo "other variants"; return 1; }
 }
 
+# 36 (stage 7): a removing line (bridge removal not finished, with or without the bridge still in
+# config.xml) or a transit line (member swap not finished) refuses --all: let pfcontext run once.
+t36() {
+    for _t36_c in removing_gone removing_kept transit; do
+        mk_sandbox "t36_$_t36_c"
+        case "$_t36_c" in
+            removing_gone)
+                printf '%s\n%s\n' "removing|0|0123abcd|bridge0|02:00:00:00:00:0c|02:00:00:00:00:0d" "$BR_OTHER" > "$S/state/bridges" ;;
+            removing_kept)
+                br_add
+                printf '%s\n%s\n' "removing|0|0123abcd|bridge0|02:00:00:00:00:0c|02:00:00:00:00:0d" "$BR_OTHER" > "$S/state/bridges" ;;
+            transit)
+                br_add
+                printf '%s\n%s\n' "$BR_REC" "transit|0|0123abcd|bridge0|02:00:00:00:00:0c|02:00:00:00:00:0e" > "$S/state/bridges" ;;
+        esac
+        chmod 0644 "$S/state/bridges"
+        br_refused 'BRIDGE0 (bridge0).*not finished.*let pfcontext run once' || { echo "case: $_t36_c"; return 1; }
+    done
+}
+
 run_case 1  "Без параметров и -h/--help: справка, код 0, ничего не меняется" t1
 run_case 2  "Неизвестные и конфликтующие параметры, модификаторы без --all: код 2" t2
 run_case 3  "--check на готовом шаблоне: код 0, только чтение, без секретов в выводе" t3
@@ -1240,6 +1260,7 @@ run_case 32 "Мосты: BSD awk отклоняет перенос строки 
 run_case 33 "Фильтрация моста: свои tunables удаляются в той же записи, что и свой мост; чужие остаются; --check и dry-run" t33
 run_case 34 "Фильтрация моста: сироты без своего моста удаляются; только чужие - тишина; отказ по мосту ничего не меняет" t34
 run_case 35 "Фильтрация моста: строка descr одинакова в ContextOnly и pfcontext-golden-image" t35
+run_case 36 "Мосты: строка removing (удаление не закончено) или transit (замена карты не закончена) - отказ, запустить pfcontext один раз" t36
 
 run_cases_wait
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"

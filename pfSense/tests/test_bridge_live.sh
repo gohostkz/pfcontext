@@ -4,7 +4,9 @@
 # Purpose: Isolated regression tests for BRIDGEn bridges part 2 (live creation
 #   of absent own bridges on a running VM via pfctxBridgeCreate, never recreating
 #   existing live bridges, generation/MAC/foreign-bridge/deferred-reload guards,
-#   failure handling without XML rollback, PHP playback unit checks, packaging).
+#   failure handling without XML rollback, PHP playback unit checks, packaging;
+#   stage 7: live removal via pfctxBridgeDestroy, filtering revert, and the in-place
+#   change of an own running bridge (RSTP, one-card swap with transit) via ifconfig).
 # Inputs:
 #   PFCTX_SRC_DIR (optional, defaults to repo root), PHP_BINARY, XMLSTARLET_BINARY,
 #   PFCTX_CASE_JOBS (default 4).
@@ -28,6 +30,7 @@ SRC_DIR="${PFCTX_SRC_DIR:-$REPO_DIR}"
 
 CONTEXT_ONLY="$SRC_DIR/etc/context.d/ContextOnly"
 BRIDGE_PHP="$SRC_DIR/etc/phpshellsessions/pfctxBridgeCreate"
+DESTROY_PHP="$SRC_DIR/etc/phpshellsessions/pfctxBridgeDestroy"
 BUILD_PKG="$SRC_DIR/build-package.sh"
 TEST_PKG="$SRC_DIR/tests/test_packaging.sh"
 
@@ -60,6 +63,30 @@ netmock_install "$MOCK_BIN"
 mv "$MOCK_BIN/ifconfig" "$MOCK_BIN/ifconfig.base"
 cat > "$MOCK_BIN/ifconfig" <<EOF
 #!/bin/sh
+# Invariant after every mutating command (stage 7, review): no bridge has more than two UP members
+# unless every UP member has STP (a DOWN member does not count); a breach goes to MEMBER_STP_LOG.
+_chk() {
+    for _bf in "\$MOCK_NET_DIR"/ifaces/bridge*; do
+        [ -f "\$_bf" ] || continue
+        _up=0; _ns=0
+        for _ml in \$(sed -n 's/^MEMBER=//p' "\$_bf"); do
+            _md="\${_ml%%|*}"
+            grep -q '^FLAGS=UP' "\$MOCK_NET_DIR/ifaces/\$_md" 2>/dev/null || continue
+            _up=\$((_up + 1))
+            case "\$_ml" in *'|'*STP*) ;; *) _ns=\$((_ns + 1)) ;; esac
+        done
+        if [ "\$_up" -gt 2 ] && [ "\$_ns" -gt 0 ]; then
+            echo "VIOLATION \${_bf##*/} after ifconfig \$*: up=\$_up nostp=\$_ns" >> "\${MEMBER_STP_LOG:-/dev/null}"
+        fi
+    done
+}
+# MOCK_IFC_HOOK (a file): the first read of bridge0 once config.xml has no bridge0 any more (after
+# a removal was committed) appends to config.xml once, a change of its generation.
+if [ "\$#" -eq 1 ] && [ "\$1" = "bridge0" ] && [ -n "\${MOCK_IFC_HOOK:-}" ] && [ -f "\$MOCK_IFC_HOOK" ] \\
+    && ! grep -q '<bridgeif>bridge0</bridgeif>' "\${MOCK_XML_FILE:-/dev/null}" 2>/dev/null; then
+    rm -f "\$MOCK_IFC_HOOK"
+    printf '\n<!-- WebGUI edit before destroy -->\n' >> "\$MOCK_XML_FILE"
+fi
 if [ "\$#" -eq 1 ] && [ "\$1" != "-l" ] && [ -n "\${MOCK_NET_DIR:-}" ] && [ -f "\$MOCK_NET_DIR/ifaces/\$1" ]; then
     "$MOCK_BIN/ifconfig.base" "\$1" || exit \$?
     _f="\$MOCK_NET_DIR/ifaces/\$1"
@@ -72,17 +99,68 @@ if [ "\$#" -eq 1 ] && [ "\$1" != "-l" ] && [ -n "\${MOCK_NET_DIR:-}" ] && [ -f "
     done
     exit 0
 fi
+# Bridge member and STP commands on an existing bridge (stage 7, in-place change): logged to
+# IFACE_LOG and CALL_ORDER_LOG; MOCK_IFC_FAIL="addm stp ..." fails the named verbs (also "up");
+# the member count after every addm/deletem goes to MEMBER_COUNT_LOG; MOCK_IFC_GEN_AFTER=<verb>
+# with the file MOCK_IFC_GEN_TRIG changes config.xml once right after that verb succeeded;
+# MOCK_IFC_MAC_AFTER=<verb> changes the MAC of MOCK_IFC_MAC_DEV right after that verb;
+# MOCK_IFC_NOOP="stp ..." makes the named verbs succeed without any effect.
+if [ "\$#" -eq 3 ] && [ -n "\${MOCK_NET_DIR:-}" ] && [ -f "\$MOCK_NET_DIR/ifaces/\$1" ]; then
+    case "\$2" in
+        addm|deletem|stp|-stp|proto)
+            echo "ifconfig \$*" >> "\${IFACE_LOG:-/dev/null}"
+            echo "ifconfig \$*" >> "\${CALL_ORDER_LOG:-/dev/null}"
+            case " \${MOCK_IFC_FAIL:-} " in *" \$2 "*) echo "ifconfig: \$2 \$3: Operation not permitted" >&2; exit 1 ;; esac
+            _f="\$MOCK_NET_DIR/ifaces/\$1"
+            _tmp="\${_f}.tmp.\$\$"
+            _v="\$2"
+            case " \${MOCK_IFC_NOOP:-} " in *" \$2 "*) _v=noop ;; esac
+            case "\$_v" in
+                noop) : ;;
+                addm) printf 'MEMBER=%s|%s\n' "\$3" "143<LEARNING,DISCOVER,AUTOEDGE,AUTOPTP>" >> "\$_f" ;;
+                deletem) awk -v m="\$3" '!(\$0 == "MEMBER=" m || index(\$0, "MEMBER=" m "|") == 1)' "\$_f" > "\$_tmp" && mv "\$_tmp" "\$_f" ;;
+                stp|-stp)
+                    _fl="1c7<LEARNING,DISCOVER,STP,AUTOEDGE,PTP,AUTOPTP>"
+                    [ "\$2" = "stp" ] || _fl="143<LEARNING,DISCOVER,AUTOEDGE,AUTOPTP>"
+                    awk -v m="\$3" -v fl="\$_fl" '{ if (\$0 == "MEMBER=" m || index(\$0, "MEMBER=" m "|") == 1) print "MEMBER=" m "|" fl; else print }' "\$_f" > "\$_tmp" && mv "\$_tmp" "\$_f" ;;
+                proto) : ;;
+            esac
+            case "\$2" in addm|deletem) grep -c '^MEMBER=' "\$_f" >> "\${MEMBER_COUNT_LOG:-/dev/null}" ;; esac
+            if [ "\${MOCK_IFC_GEN_AFTER:-}" = "\$2" ] && [ -n "\${MOCK_IFC_GEN_TRIG:-}" ] && [ -f "\$MOCK_IFC_GEN_TRIG" ]; then
+                rm -f "\$MOCK_IFC_GEN_TRIG"
+                printf '\n<!-- WebGUI edit during live change -->\n' >> "\$MOCK_XML_FILE"
+            fi
+            if [ "\${MOCK_IFC_MAC_AFTER:-}" = "\$2" ] && [ -n "\${MOCK_IFC_MAC_DEV:-}" ]; then
+                _mf="\$MOCK_NET_DIR/ifaces/\$MOCK_IFC_MAC_DEV"
+                sed 's/^MAC=.*/MAC=02:00:00:00:ee:ee/' "\$_mf" > "\$_mf.t" && mv "\$_mf.t" "\$_mf"
+            fi
+            _chk "\$@"
+            exit 0
+            ;;
+    esac
+fi
 if [ "\$#" -eq 2 ] && [ "\$2" = "destroy" ]; then
     echo "FORBIDDEN ifconfig \$1 destroy" >> "\${FORBIDDEN_OPS_LOG:-/dev/null}"
     echo "ifconfig \$1 destroy" >> "\${IFACE_LOG:-/dev/null}"
     exit 1
 fi
-if [ "\$#" -eq 2 ] && [ "\$2" = "up" ] && [ -n "\${MOCK_NET_DIR:-}" ] && [ -f "\$MOCK_NET_DIR/ifaces/\$1" ]; then
-    echo "ifconfig \$1 up" >> "\${IFACE_LOG:-/dev/null}"
-    echo "ifconfig \$1 up" >> "\${CALL_ORDER_LOG:-/dev/null}"
+if [ "\$#" -eq 2 ] && { [ "\$2" = "up" ] || [ "\$2" = "down" ]; } && [ -n "\${MOCK_NET_DIR:-}" ] && [ -f "\$MOCK_NET_DIR/ifaces/\$1" ]; then
+    echo "ifconfig \$1 \$2" >> "\${IFACE_LOG:-/dev/null}"
+    echo "ifconfig \$1 \$2" >> "\${CALL_ORDER_LOG:-/dev/null}"
+    case " \${MOCK_IFC_FAIL:-} " in *" \$2 "*) echo "ifconfig: \$2 \$1: Operation not permitted" >&2; exit 1 ;; esac
+    if [ "\${MOCK_IFC_GEN_AFTER:-}" = "\$2" ] && [ -n "\${MOCK_IFC_GEN_TRIG:-}" ] && [ -f "\$MOCK_IFC_GEN_TRIG" ]; then
+        rm -f "\$MOCK_IFC_GEN_TRIG"
+        printf '\n<!-- WebGUI edit during live change -->\n' >> "\$MOCK_XML_FILE"
+    fi
+    if [ "\${MOCK_IFC_MAC_AFTER:-}" = "\$2" ] && [ -n "\${MOCK_IFC_MAC_DEV:-}" ]; then
+        _mf="\$MOCK_NET_DIR/ifaces/\$MOCK_IFC_MAC_DEV"
+        sed 's/^MAC=.*/MAC=02:00:00:00:ee:ee/' "\$_mf" > "\$_mf.t" && mv "\$_mf.t" "\$_mf"
+    fi
     _f="\$MOCK_NET_DIR/ifaces/\$1"
     _tmp="\${_f}.tmp.\$\$"
-    sed 's/^FLAGS=.*/FLAGS=UP/' "\$_f" > "\$_tmp" && mv "\$_tmp" "\$_f"
+    _st=UP; [ "\$2" = "up" ] || _st=DOWN
+    sed "s/^FLAGS=.*/FLAGS=\$_st/" "\$_f" > "\$_tmp" && mv "\$_tmp" "\$_f"
+    _chk "\$@"
     exit 0
 fi
 exec "$MOCK_BIN/ifconfig.base" "\$@"
@@ -146,6 +224,15 @@ if [ "\${1:-}" = "playback" ] && [ "\${2:-}" = "pfctxBridgeCreate" ]; then
     echo "PFCTX_BRIDGE:ok"
     exit 0
 fi
+# Live bridge destroy (stage 7): logs the request; MOCK_BR_DESTROY_FAIL=1 fails, MOCK_BR_DESTROY_KEEP=1
+# reports ok but leaves the device; otherwise the device disappears and its members stay as they are.
+if [ "\${1:-}" = "playback" ] && [ "\${2:-}" = "pfctxBridgeDestroy" ]; then
+    echo "BRIDGE_DESTROY if=\${PFCTX_BRIDGE_IF:-} n=\${PFCTX_BRIDGE_N:-} id=\${PFCTX_BRIDGE_ID:-} members=\${PFCTX_BRIDGE_MEMBERS:-}" >> "\${BR_DESTROY_LOG:-/dev/null}"
+    [ "\${MOCK_BR_DESTROY_FAIL:-0}" != "1" ] || { echo "PFCTX_BRIDGE:destroy_failed"; exit 1; }
+    [ "\${MOCK_BR_DESTROY_KEEP:-0}" = "1" ] || rm -f "\${MOCK_NET_DIR:?}/ifaces/\${PFCTX_BRIDGE_IF:?}"
+    echo "PFCTX_BRIDGE:ok"
+    exit 0
+fi
 exit 0
 EOF
 
@@ -189,14 +276,20 @@ echo "FORBIDDEN sysctl $*" >> "${FORBIDDEN_OPS_LOG:-/dev/null}"
 exit 0
 EOF
 
-# Hookable netstat mock (can inject post-commit XML edit, NIC MAC change, foreign live bridge,
+# Hookable netstat mock (can inject post-commit XML edit, NIC MAC change, foreign live bridge
+# (bridge7 with MOCK_FOREIGN_DEV, default vtnet1),
 # or leftover apply.pending right after reload-iface.sh when after_reload checkpoint runs).
+# The countdown runs while config.xml has bridge0 (or LANGW); with MOCK_POST_RELOAD_NOBR=1 while it
+# has no bridge0 (after a removal was committed); with MOCK_POST_RELOAD_MATCH=<grep pattern> while
+# config.xml matches it (e.g. the new members after a committed swap).
 cat > "$MOCK_BIN/netstat" <<'EOF'
 #!/bin/sh
 PATH="/usr/bin:/bin"
 if [ -n "${MOCK_POST_RELOAD_HOOK:-}" ] && [ -f "$MOCK_POST_RELOAD_HOOK" ] \
     && [ -n "${MOCK_XML_FILE:-}" ] && [ -f "$MOCK_XML_FILE" ] \
-    && grep -q '<name>LANGW</name>\|<bridgeif>bridge0</bridgeif>' "$MOCK_XML_FILE" 2>/dev/null; then
+    && if [ -n "${MOCK_POST_RELOAD_MATCH:-}" ]; then grep -q "$MOCK_POST_RELOAD_MATCH" "$MOCK_XML_FILE"; \
+       elif [ "${MOCK_POST_RELOAD_NOBR:-0}" = "1" ]; then ! grep -q '<bridgeif>bridge0</bridgeif>' "$MOCK_XML_FILE"; \
+       else grep -q '<name>LANGW</name>\|<bridgeif>bridge0</bridgeif>' "$MOCK_XML_FILE" 2>/dev/null; fi; then
     _rem=$(cat "$MOCK_POST_RELOAD_HOOK" 2>/dev/null || echo 1)
     case "$_rem" in ''|*[!0-9]*) _rem=1 ;; esac
     _rem=$((_rem - 1))
@@ -213,9 +306,12 @@ if [ -n "${MOCK_POST_RELOAD_HOOK:-}" ] && [ -f "$MOCK_POST_RELOAD_HOOK" ] \
             foreign_live_br)
                 {
                     printf 'MAC=58:9c:fc:10:00:09\nFLAGS=UP\nDESCR=\n'
-                    printf 'MEMBER=vtnet1|143<LEARNING,DISCOVER,AUTOEDGE,AUTOPTP>\n'
+                    printf 'MEMBER=%s|143<LEARNING,DISCOVER,AUTOEDGE,AUTOPTP>\n' "${MOCK_FOREIGN_DEV:-vtnet1}"
                 } > "${MOCK_NET_DIR}/ifaces/bridge7"
                 grep -qx 'bridge7' "${MOCK_NET_DIR}/if_order" 2>/dev/null || printf 'bridge7\n' >> "${MOCK_NET_DIR}/if_order"
+                ;;
+            bridge_ip)
+                printf 'IP6=2001:db8::1\n' >> "${MOCK_NET_DIR}/ifaces/bridge0"
                 ;;
             stale_pending)
                 printf 'pending=1\nreload_all=NO\nreload_iface=YES\n' > "${PFCTX_APPLY_PENDING_FILE}"
@@ -279,7 +375,9 @@ sandbox() {
               PFCTX_CLAIMED_EVENTS PFCTX_ERROR_CLASS PFCTX_ERROR_REASON PF_CONTEXT PF_CONTEXT_LOG_LEVEL \
               NETWORK WAN_GATEWAY WAN_IF LAN_IF RC_RELOAD_ALL RC_RELOAD_IFACE \
               MOCK_RELOAD_FAIL MOCK_BR_CREATE_FAIL MOCK_BR_CREATE_PARTIAL \
-              MOCK_POST_RELOAD_HOOK MOCK_POST_RELOAD_ACTION; do
+              MOCK_POST_RELOAD_HOOK MOCK_POST_RELOAD_ACTION MOCK_POST_RELOAD_NOBR \
+              MOCK_BR_DESTROY_FAIL MOCK_BR_DESTROY_KEEP MOCK_IFC_HOOK MOCK_IFC_FAIL MOCK_IFC_GEN_AFTER MOCK_IFC_GEN_TRIG \
+              MOCK_IFC_MAC_AFTER MOCK_IFC_MAC_DEV MOCK_IFC_NOOP MOCK_FOREIGN_DEV MOCK_POST_RELOAD_MATCH; do
         unset "$_v" 2>/dev/null || true
     done
     xml_file="$d/config.xml"
@@ -318,7 +416,8 @@ sandbox() {
         AUTHORIZED_KEYS_FILE="$d/authorized_keys" MOCK_XML_FILE="$xml_file" MOCK_NET_DIR="$d/net" \
         MOCK_HOSTNAME_FILE="$d/net/hostname" MOCK_ROUTES_FILE="$d/net/routes" MOCK_PFCTL_STATE_FILE="$d/pfctl.state" \
         IFACE_LOG="$d/iface.log" ROUTE_LOG="$d/route.log" SYSCTL_LOG="$d/sysctl.log" \
-        CALL_ORDER_LOG="$d/order.log" BR_CREATE_LOG="$d/br_create.log" \
+        CALL_ORDER_LOG="$d/order.log" BR_CREATE_LOG="$d/br_create.log" BR_DESTROY_LOG="$d/br_destroy.log" \
+        MEMBER_COUNT_LOG="$d/members.log" MEMBER_STP_LOG="$d/members_stp.log" \
         HOSTNAME_LOG="$d/hostname.log" PFCTL_LOG="$d/pfctl.log" \
         XML_ED_LOG="$d/xmled.log" PFSSH_LOG="$d/pfssh.log" FORBIDDEN_OPS_LOG="$d/forbidden.log"
     mkdir -p "$d/sysctl"
@@ -418,8 +517,9 @@ BRIDGE0='ETH1,ETH2'"
 }
 
 # ---------------------------------------------------------------- 3
-# Existing live bridgeN differs from config.xml (members, STP, or member DOWN):
-# NEVER destroy or recreate; log WARN "after reboot"; exit 0.
+# Existing live bridgeN differs from config.xml (an incomplete member set, or a member DOWN):
+# NEVER destroy or recreate; log WARN "after reboot"; exit 0. (Stage 7: an STP difference alone is
+# changed in place, case 14.)
 t03() {
     _if='    <lan><descr>LAN</descr><enable/><if>vtnet0</if><spoofmac>02:00:00:00:00:11</spoofmac><ipaddr>192.168.1.10</ipaddr><subnet>24</subnet></lan>
     <opt1><descr>OPT1</descr><enable/><if>vtnet1</if><spoofmac>02:00:00:00:00:22</spoofmac></opt1>
@@ -435,7 +535,7 @@ ETH1_MAC='02:00:00:00:00:22'
 ETH2_MAC='02:00:00:00:00:33'
 BRIDGE0='ETH1,ETH2'"
 
-    for _k in diff_members diff_stp member_down; do
+    for _k in diff_members member_down; do
         sandbox "t03_$_k" "$_if" "$_ex" || return 1
         printf 'confirmed|0|a1b2c3d4|bridge0|02:00:00:00:00:22|02:00:00:00:00:33\n' > "$BRIDGES_FILE"
         sed 's/^FLAGS=.*/FLAGS=UP/' "$d/net/ifaces/vtnet1" > "$d/net/ifaces/vtnet1.t" && mv "$d/net/ifaces/vtnet1.t" "$d/net/ifaces/vtnet1"
@@ -443,10 +543,6 @@ BRIDGE0='ETH1,ETH2'"
         case "$_k" in
             diff_members)
                 add_live_bridge "$d/net" bridge0 UP "vtnet1|1c7<LEARNING,DISCOVER,STP,AUTOEDGE,PTP,AUTOPTP>" ;;
-            diff_stp)
-                add_live_bridge "$d/net" bridge0 UP \
-                    "vtnet1|143<LEARNING,DISCOVER,AUTOEDGE,AUTOPTP>" \
-                    "vtnet2|143<LEARNING,DISCOVER,AUTOEDGE,AUTOPTP>" ;;
             member_down)
                 sed 's/^FLAGS=.*/FLAGS=DOWN/' "$d/net/ifaces/vtnet2" > "$d/net/ifaces/vtnet2.t" && mv "$d/net/ifaces/vtnet2.t" "$d/net/ifaces/vtnet2"
                 add_live_bridge "$d/net" bridge0 UP \
@@ -760,6 +856,11 @@ t10() {
     "$PHP_REAL" -l "$TMPDIR_ROOT/t10.php" >/dev/null 2>&1 || { echo "t10 php -l failed"; return 1; }
     grep -q 'etc/phpshellsessions/pfctxBridgeCreate' "$BUILD_PKG" || { echo "t10 missing in build-package.sh"; return 1; }
     grep -q '/etc/phpshellsessions/pfctxBridgeCreate' "$TEST_PKG" || { echo "t10 missing in test_packaging.sh"; return 1; }
+    [ -f "$DESTROY_PHP" ] || { echo "t10 missing $DESTROY_PHP"; return 1; }
+    { printf '<?php\n'; cat "$DESTROY_PHP"; } > "$TMPDIR_ROOT/t10d.php"
+    "$PHP_REAL" -l "$TMPDIR_ROOT/t10d.php" >/dev/null 2>&1 || { echo "t10 php -l pfctxBridgeDestroy failed"; return 1; }
+    grep -q 'etc/phpshellsessions/pfctxBridgeDestroy' "$BUILD_PKG" || { echo "t10 pfctxBridgeDestroy missing in build-package.sh"; return 1; }
+    grep -q '/etc/phpshellsessions/pfctxBridgeDestroy' "$TEST_PKG" || { echo "t10 pfctxBridgeDestroy missing in test_packaging.sh"; return 1; }
 }
 
 # ---------------------------------------------------------------- bridge filtering (contract v1)
@@ -882,17 +983,692 @@ t11() {
     fi
 }
 
+# ---------------------------------------------------------------- removal (stage 7, contract v5)
+RM_REC='confirmed|0|a1b2c3d4|bridge0|02:00:00:00:00:22|02:00:00:00:00:33'
+RM_REMOVING='removing|0|a1b2c3d4|bridge0|02:00:00:00:00:22|02:00:00:00:00:33'
+RM_MEMBERS="$BRF_LAN
+    <opt1><descr>OPT1</descr><enable/><if>vtnet1</if><spoofmac>02:00:00:00:00:22</spoofmac></opt1>
+    <opt2><descr>OPT2</descr><enable/><if>vtnet2</if><spoofmac>02:00:00:00:00:33</spoofmac></opt2>"
+RM_IF="$RM_MEMBERS
+    <opt3><descr>BRIDGE0</descr><enable/><if>bridge0</if></opt3>"
+RM_BR='  <bridges><bridged><members>opt1,opt2</members><descr>pfcontext BRIDGE0 #a1b2c3d4</descr><bridgeif>bridge0</bridgeif><enablestp/><proto>rstp</proto><stp>opt1,opt2</stp></bridged></bridges>'
+RM_CTX="NETWORK='YES'
+ETH0_MAC='02:00:00:00:00:11'
+ETH0_IP='192.168.1.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='lan'
+ETH1_MAC='02:00:00:00:00:22'
+ETH2_MAC='02:00:00:00:00:33'"
+RM_STP='1c7<LEARNING,DISCOVER,STP,AUTOEDGE,PTP,AUTOPTP>'
+RM_REVERT='sysctl net.link.bridge.pfil_member=1
+sysctl net.link.bridge.pfil_bridge=0'
+# Sandbox with the own bridge BRIDGE0 in config.xml and live (members vtnet1, vtnet2 UP with STP),
+# the own filtering items and live values switched to the bridge interface.
+# Args: $1 - case, $2 - optional extra XML, $3 - optional interfaces XML, $4 - optional bridges XML.
+rm_live_sandbox() {
+    sandbox "$1" "${3:-$RM_IF}" "${4-$RM_BR}
+$(brf_section "net.link.bridge.pfil_bridge|1|$BRF_D" "net.link.bridge.pfil_member|0|$BRF_D")${2:+
+$2}" || return 1
+    printf '%s\n' "$RM_REC" > "$BRIDGES_FILE"
+    for _rl in vtnet1 vtnet2; do
+        sed 's/^FLAGS=.*/FLAGS=UP/' "$d/net/ifaces/$_rl" > "$d/net/ifaces/$_rl.t" && mv "$d/net/ifaces/$_rl.t" "$d/net/ifaces/$_rl"
+    done
+    add_live_bridge "$d/net" bridge0 UP "vtnet1|$RM_STP" "vtnet2|$RM_STP"
+    printf '1\n' > "$d/sysctl/pfil_bridge"; printf '0\n' > "$d/sysctl/pfil_member"
+}
+
+# ---------------------------------------------------------------- 12
+# Live removal (contract v5 sections 1-2): normal run after SAVED destroys the own live bridge via
+# pfctxBridgeDestroy only when it is exactly ours (recorded pair, description BRIDGE0 or empty, no
+# address), then drops the removing line and returns the filtering to the pfSense defaults
+# (pfil_member=1 before pfil_bridge=0); otherwise WARN "stays until reboot" with the line kept;
+# a destroy failure is WARN + TRANSIENT without XML rollback and is retried; a crash after SAVED
+# is finished by the next run; early and a generation change touch nothing live; an admin item
+# blocks the revert, a foreign bridge does not; a revert failure is retried.
+t12() {
+    rm_live_sandbox t12a || return 1
+    write_ctx "$RM_CTX"
+    run_ctx || { echo "t12a rc"; grep -E 'WARN|ERROR' "$LOG"; return 1; }
+    if [ "$(cat "$BR_DESTROY_LOG" 2>/dev/null)" != "BRIDGE_DESTROY if=bridge0 n=0 id=a1b2c3d4 members=vtnet1,vtnet2" ] \
+        || [ -f "$d/net/ifaces/bridge0" ] || [ -e "$BRIDGES_FILE" ] \
+        || [ "$(xsel 'count(//bridges/bridged) + count(//interfaces/opt3)' "$xml_file")" != "0" ] \
+        || [ "$(brf_items "$xml_file")" != "" ] \
+        || [ "$(cat "$SYSCTL_LOG" 2>/dev/null)" != "$RM_REVERT" ] \
+        || [ "$(cat "$d/sysctl/pfil_bridge") $(cat "$d/sysctl/pfil_member")" != "0 1" ] \
+        || ! grep -q '^FLAGS=UP' "$d/net/ifaces/vtnet1" || ! grep -q '^FLAGS=UP' "$d/net/ifaces/vtnet2" \
+        || ! grep -q '\[INFO\].*CHANGED.*Removed live bridge BRIDGE0 (bridge0)' "$LOG" \
+        || ! grep -q '\[INFO\].*CHANGED.*Removed bridge BRIDGE0 (bridge0) from config.xml' "$LOG" \
+        || [ "$(count_lines "$FORBIDDEN_OPS_LOG")" -ne 0 ] \
+        || grep -qE 'restartallwan|rc\.reload_all' "$PFSSH_LOG" 2>/dev/null; then
+        echo "t12a live destroy"; cat "$BR_DESTROY_LOG" 2>/dev/null; cat "$SYSCTL_LOG" 2>/dev/null; cat "$BRIDGES_FILE" 2>/dev/null; return 1
+    fi
+    : > "$BR_DESTROY_LOG"; : > "$SYSCTL_LOG"; : > "$LOG"
+    run_ctx || return 1
+    if [ "$(count_lines "$BR_DESTROY_LOG")" -ne 0 ] || [ "$(count_lines "$SYSCTL_LOG")" -ne 0 ] || grep -q 'Removed' "$LOG"; then
+        echo "t12a repeat"; return 1
+    fi
+    # Description BRIDGE0 is ours too; another description, a foreign member or another pair is not:
+    # WARN, the line stays removing (also on a repeat) until the device is gone (reboot). The
+    # filtering revert follows config.xml (no own bridge left there), not the live device.
+    for _k in descr_own descr_other extra other_pair; do
+        rm_live_sandbox "t12b_$_k" || return 1
+        add_nic "$d/net" vtnet8 "02:00:00:00:00:88" UP
+        case "$_k" in
+            descr_own) sed 's/^DESCR=.*/DESCR=BRIDGE0/' "$d/net/ifaces/bridge0" > "$d/b0" && mv "$d/b0" "$d/net/ifaces/bridge0" ;;
+            descr_other) sed 's/^DESCR=.*/DESCR=MYBRIDGE/' "$d/net/ifaces/bridge0" > "$d/b0" && mv "$d/b0" "$d/net/ifaces/bridge0" ;;
+            extra) printf 'MEMBER=vtnet8|%s\n' "$RM_STP" >> "$d/net/ifaces/bridge0" ;;
+            other_pair) sed 's/^MEMBER=vtnet2|/MEMBER=vtnet8|/' "$d/net/ifaces/bridge0" > "$d/b0" && mv "$d/b0" "$d/net/ifaces/bridge0" ;;
+        esac
+        write_ctx "$RM_CTX"
+        run_ctx || { echo "t12b_$_k rc"; return 1; }
+        if [ "$_k" = descr_own ]; then
+            [ ! -f "$d/net/ifaces/bridge0" ] && [ ! -e "$BRIDGES_FILE" ] || { echo "t12b_$_k not destroyed"; return 1; }
+            continue
+        fi
+        if [ "$(count_lines "$BR_DESTROY_LOG")" -ne 0 ] || [ ! -f "$d/net/ifaces/bridge0" ] \
+            || [ "$(cat "$BRIDGES_FILE")" != "$RM_REMOVING" ] \
+            || [ "$(xsel 'count(//bridges/bridged)' "$xml_file")" != "0" ] \
+            || ! brf_once_per_pass '\[WARN\].*BRIDGE0 \(bridge0\).*removed from config.xml; the live bridge stays until reboot' "$LOG" \
+            || [ "$(cat "$SYSCTL_LOG" 2>/dev/null)" != "$RM_REVERT" ]; then
+            echo "t12b_$_k foreign live state touched"; cat "$BRIDGES_FILE"; grep WARN "$LOG"; return 1
+        fi
+        : > "$LOG"
+        run_ctx || return 1
+        [ "$(count_lines "$BR_DESTROY_LOG")" -eq 0 ] && grep -q 'stays until reboot' "$LOG" && [ "$(cat "$BRIDGES_FILE")" = "$RM_REMOVING" ] || { echo "t12b_$_k repeat"; return 1; }
+        rm -f "$d/net/ifaces/bridge0"
+        : > "$LOG"
+        run_ctx || return 1
+        if [ -e "$BRIDGES_FILE" ] || grep -q 'stays until reboot' "$LOG"; then
+            echo "t12b_$_k after reboot"; return 1
+        fi
+    done
+    # Destroy fails (session error, or ok with the device left): WARN + TRANSIENT (rc 1), config.xml
+    # not rolled back, removing kept; the next run destroys and drops the line.
+    for _k in fail keep; do
+        rm_live_sandbox "t12c_$_k" || return 1
+        write_ctx "$RM_CTX"
+        _rc=0
+        case "$_k" in
+            fail) MOCK_BR_DESTROY_FAIL=1 PFCTX_MAX_RERUNS=0 run_ctx || _rc=$? ;;
+            keep) MOCK_BR_DESTROY_KEEP=1 PFCTX_MAX_RERUNS=0 run_ctx || _rc=$? ;;
+        esac
+        if [ "$_rc" -eq 0 ] || [ ! -f "$d/net/ifaces/bridge0" ] \
+            || [ "$(xsel 'count(//bridges/bridged)' "$xml_file")" != "0" ] \
+            || [ "$(cat "$BRIDGES_FILE")" != "$RM_REMOVING" ] \
+            || ! grep -q '\[WARN\].*BRIDGE0 (bridge0).*destroy' "$LOG" \
+            || ! grep -q 'bridge_destroy_failed' "$LOG"; then
+            echo "t12c_$_k failure (rc=$_rc)"; grep -E 'WARN|ERROR' "$LOG"; return 1
+        fi
+        : > "$BR_DESTROY_LOG"
+        run_ctx || return 1
+        [ "$(count_lines "$BR_DESTROY_LOG")" -eq 1 ] && [ ! -f "$d/net/ifaces/bridge0" ] && [ ! -e "$BRIDGES_FILE" ] || { echo "t12c_$_k retry"; return 1; }
+    done
+    # Crash after SAVED: removing line, no bridge in config.xml, live bridge0 exact -> destroyed.
+    rm_live_sandbox t12d "" "$RM_MEMBERS" "" || return 1
+    printf '%s\n' "$RM_REMOVING" > "$BRIDGES_FILE"
+    write_ctx "$RM_CTX"
+    run_ctx || return 1
+    [ "$(count_lines "$BR_DESTROY_LOG")" -eq 1 ] && [ ! -f "$d/net/ifaces/bridge0" ] && [ ! -e "$BRIDGES_FILE" ] || { echo "t12d crash after SAVED"; return 1; }
+    # Early with a removing line and a live bridge: nothing live, the line stays.
+    rm_live_sandbox t12e "" "$RM_MEMBERS" "" || return 1
+    printf '%s\n' "$RM_REMOVING" > "$BRIDGES_FILE"
+    write_ctx "$RM_CTX"
+    run_ctx --early || return 1
+    [ "$(count_lines "$BR_DESTROY_LOG")" -eq 0 ] && [ -f "$d/net/ifaces/bridge0" ] && [ "$(cat "$BRIDGES_FILE")" = "$RM_REMOVING" ] \
+        && [ "$(count_lines "$SYSCTL_LOG")" -eq 0 ] || { echo "t12e early"; return 1; }
+    # config.xml generation changes after the commit: no destroy, the line stays.
+    rm_live_sandbox t12f || return 1
+    printf '2\n' > "$d/hook.trig"
+    write_ctx "$RM_CTX"
+    PFCTX_MAX_RERUNS=0 MOCK_POST_RELOAD_NOBR=1 MOCK_POST_RELOAD_HOOK="$d/hook.trig" MOCK_POST_RELOAD_ACTION="edit_xml" run_ctx || true
+    if [ "$(count_lines "$BR_DESTROY_LOG")" -ne 0 ] || [ ! -f "$d/net/ifaces/bridge0" ] || [ "$(cat "$BRIDGES_FILE")" != "$RM_REMOVING" ] \
+        || ! grep -q '\[WARN\].*config.xml generation changed after commit; skipping live bridge removal' "$LOG" \
+        || grep -q 'right before removing live bridge' "$LOG"; then
+        echo "t12f generation"; return 1
+    fi
+    # The generation changes between the first check and the destroy (read of bridge0): no destroy.
+    rm_live_sandbox t12n || return 1
+    : > "$d/ifc.trig"
+    write_ctx "$RM_CTX"
+    PFCTX_MAX_RERUNS=0 MOCK_IFC_HOOK="$d/ifc.trig" run_ctx || true
+    if [ "$(count_lines "$BR_DESTROY_LOG")" -ne 0 ] || [ ! -f "$d/net/ifaces/bridge0" ] || [ -e "$d/ifc.trig" ] \
+        || [ "$(cat "$BRIDGES_FILE")" != "$RM_REMOVING" ] \
+        || ! grep -q '\[WARN\].*config.xml generation changed right before removing live bridge BRIDGE0 (bridge0)' "$LOG"; then
+        echo "t12n generation before destroy"; grep WARN "$LOG"; return 1
+    fi
+    # An admin item for pfil_bridge blocks the live revert (own items removed, admin item kept).
+    rm_live_sandbox t12g "" "" "$RM_BR
+$(brf_section "net.link.bridge.pfil_bridge|1|admin")" || return 1
+    "$REAL_XMLSTARLET" ed -L -m '/pfsense/sysctl[2]/item' '/pfsense/sysctl[1]' -d '/pfsense/sysctl[2]' "$xml_file" || return 1
+    write_ctx "$RM_CTX"
+    run_ctx || return 1
+    if [ "$(brf_items "$xml_file")" != "net.link.bridge.pfil_bridge=1|admin" ] || [ "$(count_lines "$SYSCTL_LOG")" -ne 0 ] \
+        || [ -f "$d/net/ifaces/bridge0" ]; then
+        echo "t12g admin item"; brf_items "$xml_file"; cat "$SYSCTL_LOG"; return 1
+    fi
+    # A foreign bridge does not block the revert.
+    rm_live_sandbox t12h "" "$RM_IF
+    <opt8><descr>OPT8</descr><enable/><if>vtnet8</if><spoofmac>02:00:00:00:00:88</spoofmac></opt8>
+    <opt9><descr>OPT9</descr><enable/><if>vtnet9</if><spoofmac>02:00:00:00:00:99</spoofmac></opt9>" \
+        '  <bridges><bridged><members>opt1,opt2</members><descr>pfcontext BRIDGE0 #a1b2c3d4</descr><bridgeif>bridge0</bridgeif><enablestp/><proto>rstp</proto><stp>opt1,opt2</stp></bridged><bridged><members>opt8,opt9</members><descr>Admin Bridge</descr><bridgeif>bridge5</bridgeif></bridged></bridges>' || return 1
+    add_nic "$d/net" vtnet8 "02:00:00:00:00:88" UP
+    add_nic "$d/net" vtnet9 "02:00:00:00:00:99" UP
+    write_ctx "$RM_CTX"
+    run_ctx || return 1
+    [ "$(cat "$SYSCTL_LOG" 2>/dev/null)" = "$RM_REVERT" ] && [ "$(xsel 'count(//bridges/bridged)' "$xml_file")" = "1" ] || { echo "t12h foreign bridge"; cat "$SYSCTL_LOG"; return 1; }
+    # Revert failure (pfil_member): one WARN, pfil_bridge not touched (never both 0); the next run retries.
+    rm_live_sandbox t12i || return 1
+    write_ctx "$RM_CTX"
+    MOCK_SYSCTL_FAIL="pfil_member"; export MOCK_SYSCTL_FAIL
+    run_ctx || true
+    unset MOCK_SYSCTL_FAIL
+    if [ "$(sort -u "$SYSCTL_LOG")" != "sysctl net.link.bridge.pfil_member=1" ] || [ "$(cat "$d/sysctl/pfil_bridge")" != "1" ] \
+        || ! brf_once_per_pass '\[WARN\].*Bridge filtering: failed setting net.link.bridge.pfil_member=1 live' "$LOG"; then
+        echo "t12i revert failure"; cat "$SYSCTL_LOG"; return 1
+    fi
+    : > "$SYSCTL_LOG"
+    run_ctx || return 1
+    [ "$(cat "$SYSCTL_LOG")" = "$RM_REVERT" ] || { echo "t12i retry"; cat "$SYSCTL_LOG"; return 1; }
+    # NETWORK!=YES: no revert; values already default: nothing, no log.
+    sandbox t12j || return 1
+    printf '1\n' > "$d/sysctl/pfil_bridge"; printf '0\n' > "$d/sysctl/pfil_member"
+    write_ctx "$(printf '%s\n' "$RM_CTX" | sed "s/^NETWORK=.*/NETWORK='NO'/")"
+    run_ctx || return 1
+    [ "$(count_lines "$SYSCTL_LOG")" -eq 0 ] || { echo "t12j NETWORK=NO reverted"; return 1; }
+    # Decision 3 narrowed: without own/admin items and pfcontext bridges the live values are touched
+    # only when pfcontext left them: 1/0 (pfil_bridge/pfil_member) is returned fully (checked above),
+    # 1/1 (a revert stopped half-way) gets pfil_bridge=0; the defaults 0/1, values set by hand 0/0
+    # and a value that cannot be read are left alone without a log.
+    for _k in '0|1|' '0|0|' '1||' '1|1|sysctl net.link.bridge.pfil_bridge=0'; do
+        _vb="${_k%%|*}"; _r2="${_k#*|}"; _vm="${_r2%%|*}"; _want="${_r2#*|}"
+        sandbox "t12k_${_vb}_${_vm:-x}" || return 1
+        printf '%s\n' "$_vb" > "$d/sysctl/pfil_bridge"
+        if [ -n "$_vm" ]; then printf '%s\n' "$_vm" > "$d/sysctl/pfil_member"; else : > "$d/sysctl/pfil_member"; fi
+        write_ctx "$RM_CTX"
+        run_ctx || return 1
+        if [ "$(cat "$SYSCTL_LOG" 2>/dev/null)" != "$_want" ]; then
+            echo "t12k $_vb/$_vm: $(cat "$SYSCTL_LOG" 2>/dev/null)"; return 1
+        fi
+        if [ -z "$_want" ] && grep -qi 'bridge filtering' "$LOG"; then
+            echo "t12k $_vb/$_vm logged"; return 1
+        fi
+    done
+    # A pfil_bridge failure after pfil_member=1 leaves 1/1: the next run sets pfil_bridge=0 only.
+    rm_live_sandbox t12l || return 1
+    write_ctx "$RM_CTX"
+    MOCK_SYSCTL_FAIL="pfil_bridge"; export MOCK_SYSCTL_FAIL
+    run_ctx || true
+    unset MOCK_SYSCTL_FAIL
+    if [ "$(cat "$d/sysctl/pfil_bridge") $(cat "$d/sysctl/pfil_member")" != "1 1" ] \
+        || ! brf_once_per_pass '\[WARN\].*Bridge filtering: failed setting net.link.bridge.pfil_bridge=0 live' "$LOG"; then
+        echo "t12l half-way"; cat "$SYSCTL_LOG"; return 1
+    fi
+    : > "$SYSCTL_LOG"
+    run_ctx || return 1
+    [ "$(cat "$SYSCTL_LOG")" = "sysctl net.link.bridge.pfil_bridge=0" ] && [ "$(cat "$d/sysctl/pfil_bridge")" = "0" ] || { echo "t12l finish"; cat "$SYSCTL_LOG"; return 1; }
+    # An own bridge stays in config.xml (created next to a foreign bridge, so without own items):
+    # no revert of the live values.
+    sandbox t12m "$BRF_LAN
+    <opt8><descr>OPT8</descr><enable/><if>vtnet8</if><spoofmac>02:00:00:00:00:88</spoofmac></opt8>
+    <opt9><descr>OPT9</descr><enable/><if>vtnet9</if><spoofmac>02:00:00:00:00:99</spoofmac></opt9>" \
+        '  <bridges><bridged><members>opt8,opt9</members><descr>Admin Bridge</descr><bridgeif>bridge0</bridgeif></bridged></bridges>' || return 1
+    add_nic "$d/net" vtnet8 "02:00:00:00:00:88"
+    add_nic "$d/net" vtnet9 "02:00:00:00:00:99"
+    printf '1\n' > "$d/sysctl/pfil_bridge"; printf '0\n' > "$d/sysctl/pfil_member"
+    write_ctx "$BRF_CTX"
+    run_ctx || return 1
+    if [ "$(xsel "count(//bridges/bridged[starts-with(descr, 'pfcontext BRIDGE0')])" "$xml_file")" != "1" ] \
+        || [ "$(count_lines "$SYSCTL_LOG")" -ne 0 ]; then
+        echo "t12m own bridge kept: live reverted"; return 1
+    fi
+}
+
+# ---------------------------------------------------------------- 13
+# Direct PHP playback unit test of etc/phpshellsessions/pfctxBridgeDestroy with pfSense stubs:
+# ok only after pfSense_interface_destroy() and a check that the device is gone, then
+# filter_configure(); refusals: bad_request, missing_api (no pfSense_interface_destroy or
+# filter_configure), still_configured (bridgeif still in config.xml), not_found (no device),
+# members_mismatch (live members differ from PFCTX_BRIDGE_MEMBERS), destroy_failed (device left).
+t13() {
+    [ -f "$DESTROY_PHP" ] || { echo "t13 missing $DESTROY_PHP"; return 1; }
+    _d="$TMPDIR_ROOT/t13"
+    mkdir -p "$_d/inc"
+    cat > "$_d/ifconfig" <<'EOF'
+#!/bin/sh
+[ "$#" -eq 1 ] || exit 0
+[ ! -f "${STUB_STATE_DIR}/destroyed" ] && [ "${STUB_NO_DEVICE:-0}" != "1" ] || { echo "ifconfig: interface $1 does not exist" >&2; exit 1; }
+printf '%s: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> metric 0 mtu 1500\n' "$1"
+for _m in ${STUB_MEMBERS:-vtnet1 vtnet2}; do
+    printf '\tmember: %s flags=1c7<LEARNING,DISCOVER,STP,AUTOEDGE,PTP,AUTOPTP>\n' "$_m"
+done
+EOF
+    chmod +x "$_d/ifconfig"
+    cat > "$_d/inc/config.inc" <<'EOF'
+<?php
+$GLOBALS['__calls'] = [];
+function config_read_file($force = false) { $GLOBALS['__calls'][] = 'config_read_file'; }
+function config_get_path($path, $default = null) {
+    if ($path === 'bridges/bridged') {
+        $b = [['bridgeif' => 'bridge5', 'members' => 'opt8,opt9', 'descr' => 'Admin Bridge']];
+        if (getenv('STUB_CONFIGURED') === '1') {
+            $b[] = ['bridgeif' => 'bridge0', 'members' => 'opt1,opt2', 'descr' => 'pfcontext BRIDGE0 #a1b2c3d4'];
+        }
+        return $b;
+    }
+    return $default;
+}
+EOF
+    cat > "$_d/inc/functions.inc" <<'EOF'
+<?php
+if (getenv('STUB_NO_API') !== '1') {
+    function pfSense_interface_destroy($if) {
+        $GLOBALS['__calls'][] = "pfSense_interface_destroy:$if";
+        if (getenv('STUB_DESTROY_FAIL') !== '1') {
+            file_put_contents(getenv('STUB_STATE_DIR') . '/destroyed', "1\n");
+        }
+    }
+}
+EOF
+    : > "$_d/inc/interfaces.inc"
+    cat > "$_d/inc/filter.inc" <<'EOF'
+<?php
+if (getenv('STUB_NO_FILTER') !== '1') {
+    function filter_configure() { $GLOBALS['__calls'][] = 'filter_configure'; return 0; }
+}
+EOF
+    # shellcheck disable=SC2016 # Literal PHP variable name inside single-quoted printf.
+    { printf '<?php\nset_include_path(%s . PATH_SEPARATOR . get_include_path());\n' "'$_d/inc'"; cat "$DESTROY_PHP"; printf '\necho "CALLS=" . implode(",", $GLOBALS["__calls"]) . "\\n";\n'; } > "$_d/run.php"
+    # Run the session. Args: $1 - state dir, then VAR=value stub settings. Output: session output.
+    t13_run() {
+        _t13s="$_d/$1"; shift
+        rm -rf "$_t13s"; mkdir -p "$_t13s"
+        env STUB_STATE_DIR="$_t13s" PFCTX_IFCONFIG_BIN="$_d/ifconfig" PFCTX_BRIDGE_IF=bridge0 PFCTX_BRIDGE_N=0 \
+            PFCTX_BRIDGE_ID=a1b2c3d4 PFCTX_BRIDGE_MEMBERS=vtnet1,vtnet2 "$@" "$PHP_REAL" "$_d/run.php" 2>&1
+    }
+    _out=$(t13_run s1)
+    if ! printf '%s\n' "$_out" | grep -qx 'PFCTX_BRIDGE:ok' \
+        || ! printf '%s\n' "$_out" | grep -qx 'CALLS=config_read_file,pfSense_interface_destroy:bridge0,filter_configure'; then
+        echo "t13 ok path: $_out"; return 1
+    fi
+    for _c in 'bad_request|PFCTX_BRIDGE_IF=bad;if' 'bad_request|PFCTX_BRIDGE_MEMBERS=vtnet1' 'missing_api|STUB_NO_API=1' \
+        'missing_api|STUB_NO_FILTER=1' 'still_configured|STUB_CONFIGURED=1' 'not_found|STUB_NO_DEVICE=1' \
+        'members_mismatch|STUB_MEMBERS=vtnet1 vtnet8' 'members_mismatch|STUB_MEMBERS=vtnet1 vtnet2 vtnet8' \
+        'destroy_failed|STUB_DESTROY_FAIL=1'; do
+        _want="${_c%%|*}"
+        _out=$(t13_run s2 "${_c#*|}")
+        if ! printf '%s\n' "$_out" | grep -qx "PFCTX_BRIDGE:${_want}" || printf '%s\n' "$_out" | grep -q 'filter_configure'; then
+            echo "t13 ${_c}: $_out"; return 1
+        fi
+        case "$_want" in
+            destroy_failed) ;;
+            *) ! printf '%s\n' "$_out" | grep -q 'pfSense_interface_destroy' || { echo "t13 ${_c} destroyed: $_out"; return 1; } ;;
+        esac
+    done
+}
+
+# ---------------------------------------------------------------- in-place change (stage 7, contract v5 section 3)
+CH_NOSTP='143<LEARNING,DISCOVER,AUTOEDGE,AUTOPTP>'
+CH_BR_NO='  <bridges><bridged><members>opt1,opt2</members><descr>pfcontext BRIDGE0 #a1b2c3d4</descr><bridgeif>bridge0</bridgeif></bridged></bridges>'
+CH_OLD='02:00:00:00:00:22|02:00:00:00:00:33'
+# Own BRIDGE0 (vtnet1, vtnet2) in config.xml and live, the own filtering items, spare cards vtnet3
+# (02:..:44) and vtnet4 (02:..:55) DOWN. Args: $1 - case, $2 - RSTP of config.xml and live (YES|NO).
+ch_sandbox() {
+    if [ "$2" = "NO" ]; then
+        rm_live_sandbox "$1" "" "$RM_IF" "$CH_BR_NO" || return 1
+        ch_members "vtnet1|$CH_NOSTP" "vtnet2|$CH_NOSTP"
+    else
+        rm_live_sandbox "$1" || return 1
+    fi
+    add_nic "$d/net" vtnet3 "02:00:00:00:00:44" DOWN
+    add_nic "$d/net" vtnet4 "02:00:00:00:00:55" DOWN
+    return 0
+}
+# Replace the live members of bridge0. Args: "dev|flags"...
+ch_members() {
+    grep -v '^MEMBER=' "$d/net/ifaces/bridge0" > "$d/net/ifaces/bridge0.t"
+    for _cm in "$@"; do printf 'MEMBER=%s\n' "$_cm" >> "$d/net/ifaces/bridge0.t"; done
+    mv "$d/net/ifaces/bridge0.t" "$d/net/ifaces/bridge0"
+}
+# Context with ETH1..ETH4 and BRIDGE0. Args: $1 - BRIDGE0, $2 - optional BRIDGE0_RSTP.
+ch_ctx() {
+    write_ctx "$RM_CTX
+ETH3_MAC='02:00:00:00:00:44'
+ETH4_MAC='02:00:00:00:00:55'
+BRIDGE0='$1'"
+    [ -z "${2:-}" ] || printf "BRIDGE0_RSTP='%s'\n" "$2" >> "$d/mnt/context.sh"
+}
+# Live members of bridge0 as "dev|flags" lines.
+ch_live() { sed -n 's/^MEMBER=//p' "$d/net/ifaces/bridge0"; }
+# The records file holds exactly one confirmed BRIDGE0 line with a new id and the pair $1 ("mac|mac").
+ch_one_confirmed() {
+    [ "$(count_lines "$BRIDGES_FILE")" -eq 1 ] && grep -qx "confirmed|0|[0-9a-f]\{8\}|bridge0|$1" "$BRIDGES_FILE" \
+        && ! grep -q '|a1b2c3d4|' "$BRIDGES_FILE"
+}
+# Nothing pfcontext must never do during an in-place change happened.
+ch_clean() {
+    [ "$(count_lines "$BR_CREATE_LOG")" -eq 0 ] && [ "$(count_lines "$BR_DESTROY_LOG")" -eq 0 ] \
+        && [ "$(count_lines "$FORBIDDEN_OPS_LOG")" -eq 0 ] && [ "$(count_lines "$SYSCTL_LOG")" -eq 0 ]
+}
+# After no command did a bridge have more than two UP members without STP on all of them.
+ch_three_stp() { ! grep -q VIOLATION "$d/members_stp.log" 2>/dev/null; }
+# Repeat run: no ifconfig command, no xml ed.
+ch_repeat() {
+    : > "$CALL_ORDER_LOG"; : > "$XML_ED_LOG"
+    run_ctx || return 1
+    [ "$(count_lines "$CALL_ORDER_LOG")" -eq 0 ] && [ "$(count_lines "$XML_ED_LOG")" -eq 0 ]
+}
+
+# ---------------------------------------------------------------- 14
+# The own running bridge is changed in place (D7-4): RSTP both ways (proto rstp, then stp; -stp),
+# one card swapped in the order of the new RSTP (YES: up, addm new, stp new, deletem old - three
+# members only under STP; NO: deletem old, up, addm new - never more than two), RSTP and a swap in
+# one run (the swap order first, then stp/-stp), the old card stays up, the transit record is
+# dropped once the target is reached, a repeat run runs no ifconfig; both cards swapped: config.xml
+# only, the old WARN "after reboot", no transit.
+t14() {
+    _sw_yes='ifconfig bridge0 addm vtnet3
+ifconfig bridge0 stp vtnet3
+ifconfig vtnet3 up
+ifconfig bridge0 deletem vtnet2'
+    _sw_no='ifconfig bridge0 deletem vtnet2
+ifconfig vtnet3 up
+ifconfig bridge0 addm vtnet3'
+    # case|live RSTP|BRIDGE0|BRIDGE0_RSTP|expected commands|member counts|expected pair|live members
+    while IFS='|' read -r _k _lr _b _r _cmd _mc; do
+        [ -n "$_k" ] || continue
+        case "$_cmd" in
+            SW_YES) _want="$_sw_yes" ;;
+            SW_NO) _want="$_sw_no" ;;
+            SW_NO_UNSTP) _want="$_sw_no
+ifconfig bridge0 -stp vtnet1" ;;
+            SW_YES_STP) _want='ifconfig bridge0 proto rstp
+ifconfig bridge0 stp vtnet1
+ifconfig bridge0 stp vtnet2
+ifconfig bridge0 addm vtnet3
+ifconfig bridge0 stp vtnet3
+ifconfig vtnet3 up
+ifconfig bridge0 deletem vtnet2' ;;
+            UNSTP) _want='ifconfig bridge0 -stp vtnet1
+ifconfig bridge0 -stp vtnet2' ;;
+            STP) _want='ifconfig bridge0 proto rstp
+ifconfig bridge0 stp vtnet1
+ifconfig bridge0 stp vtnet2' ;;
+        esac
+        ch_sandbox "t14_$_k" "$_lr" || return 1
+        ch_ctx "$_b" "$_r"
+        run_ctx || { echo "t14_$_k rc"; grep -E 'WARN|ERROR' "$LOG"; return 1; }
+        _rs=YES; [ "$_r" = "NO" ] && _rs=NO
+        _fl="$RM_STP"; [ "$_rs" = "NO" ] && _fl="$CH_NOSTP"
+        _pair="$CH_OLD"; _mems="vtnet1|$_fl
+vtnet2|$_fl"
+        case "$_b" in ETH1,ETH3) _pair='02:00:00:00:00:22|02:00:00:00:00:44'; _mems="vtnet1|$_fl
+vtnet3|$_fl" ;; esac
+        if [ "$(cat "$CALL_ORDER_LOG" 2>/dev/null)" != "$_want" ] \
+            || [ "$(tr '\n' ' ' < "$MEMBER_COUNT_LOG" 2>/dev/null)" != "$_mc" ] \
+            || [ "$(ch_live | sort)" != "$(printf '%s\n' "$_mems" | sort)" ] \
+            || ! ch_one_confirmed "$_pair" || ! ch_clean || ! ch_three_stp \
+            || ! grep -q '^FLAGS=UP' "$d/net/ifaces/vtnet2" \
+            || ! grep -q '\[INFO\].*CHANGED.*Updated live bridge BRIDGE0 (bridge0): ' "$LOG" \
+            || grep -q 'after reboot' "$LOG"; then
+            echo "t14_$_k: $(tr '\n' ';' < "$CALL_ORDER_LOG" 2>/dev/null) counts=$(tr '\n' ' ' < "$MEMBER_COUNT_LOG" 2>/dev/null)"
+            ch_live; cat "$BRIDGES_FILE"; grep -E 'WARN|Updated' "$LOG"; return 1
+        fi
+        ch_repeat || { echo "t14_$_k repeat"; cat "$CALL_ORDER_LOG"; return 1; }
+    done <<EOF_T14
+swap_yes|YES|ETH1,ETH3||SW_YES|3 2 
+swap_no|NO|ETH1,ETH3|NO|SW_NO|1 2 
+rstp_off|YES|ETH1,ETH2|NO|UNSTP|
+rstp_on|NO|ETH1,ETH2||STP|
+swap_rstp_off|YES|ETH1,ETH3|NO|SW_NO_UNSTP|1 2 
+swap_rstp_on|NO|ETH1,ETH3||SW_YES_STP|3 2 
+EOF_T14
+    # The new card is UP before the swap: it is admitted DOWN (down, addm, stp, up), then deletem old.
+    ch_sandbox t14_upnew YES || return 1
+    sed 's/^FLAGS=.*/FLAGS=UP/' "$d/net/ifaces/vtnet3" > "$d/net/ifaces/vtnet3.t" && mv "$d/net/ifaces/vtnet3.t" "$d/net/ifaces/vtnet3"
+    ch_ctx 'ETH1,ETH3'
+    run_ctx || { echo "t14_upnew rc"; return 1; }
+    if [ "$(tr '\n' ';' < "$CALL_ORDER_LOG")" != "ifconfig vtnet3 down;$(printf '%s\n' "$_sw_yes" | tr '\n' ';')" ] \
+        || ! ch_three_stp || ! ch_one_confirmed '02:00:00:00:00:22|02:00:00:00:00:44'; then
+        echo "t14_upnew: $(tr '\n' ';' < "$CALL_ORDER_LOG")"; cat "$d/members_stp.log" 2>/dev/null; return 1
+    fi
+    # The member roles stay (D7-1): opt2 (vtnet2) is still assigned, config.xml has the new pair.
+    sandbox_ok=$(xsel "count(//interfaces/opt2[if='vtnet2'])" "$xml_file")
+    [ "$sandbox_ok" = "1" ] || { echo "t14 old role"; return 1; }
+    # Both cards swapped: config.xml and the record change, the live bridge is not touched.
+    ch_sandbox t14_both YES || return 1
+    ch_ctx 'ETH3,ETH4'
+    run_ctx || { echo "t14_both rc"; return 1; }
+    if [ "$(count_lines "$CALL_ORDER_LOG")" -ne 0 ] || [ "$(count_lines "$IFACE_LOG")" -ne 0 ] \
+        || ! ch_one_confirmed '02:00:00:00:00:44|02:00:00:00:00:55' || ! ch_clean \
+        || [ "$(ch_live)" != "vtnet1|$RM_STP
+vtnet2|$RM_STP" ] \
+        || ! grep -q '\[WARN\].*Live bridge BRIDGE0 (bridge0) already exists and differs from config.xml.*changes will take effect after reboot' "$LOG"; then
+        echo "t14_both"; cat "$CALL_ORDER_LOG" "$BRIDGES_FILE"; return 1
+    fi
+    # After a reboot pfSense builds the bridge from config.xml: no command, nothing to change.
+    ch_members "vtnet3|$RM_STP" "vtnet4|$RM_STP"
+    for _u in vtnet3 vtnet4; do sed 's/^FLAGS=.*/FLAGS=UP/' "$d/net/ifaces/$_u" > "$d/net/ifaces/$_u.t" && mv "$d/net/ifaces/$_u.t" "$d/net/ifaces/$_u"; done
+    : > "$LOG"
+    ch_repeat || { echo "t14_both after reboot"; return 1; }
+    grep -q 'Live bridge BRIDGE0 (bridge0) already matches config.xml' "$LOG" || { echo "t14_both match"; return 1; }
+}
+
+# ---------------------------------------------------------------- 15
+# Refusals and guards (old WARN "after reboot", nothing live): a card outside the documented states
+# (with transit: outside the union of the old and the new pair, or the common card missing; without
+# transit: anything but the exact pair, also the union), a foreign description, an address on the
+# bridge, the new card in another live bridge; config.xml generation (before up/addm/proto/stp/
+# deletem) and the card MACs are checked right before every command; the topology check after the
+# commands fails -> WARN + TRANSIENT. The transit record stays until the target is reached.
+t15() {
+    _ok='02:00:00:00:00:22|02:00:00:00:00:44'
+    for _k in extra common_missing union_no_transit descr ip foreign_member; do
+        ch_sandbox "t15_$_k" YES || return 1
+        _b='ETH1,ETH3'
+        case "$_k" in
+            extra) ch_members "vtnet1|$RM_STP" "vtnet2|$RM_STP" "vtnet4|$RM_STP" ;;
+            common_missing) ch_members "vtnet2|$RM_STP" ;;
+            union_no_transit) ch_members "vtnet1|$RM_STP" "vtnet2|$RM_STP" "vtnet3|$RM_STP"; _b='ETH1,ETH2' ;;
+            descr) sed 's/^DESCR=.*/DESCR=Admin LAN bridge/' "$d/net/ifaces/bridge0" > "$d/net/ifaces/bridge0.t" && mv "$d/net/ifaces/bridge0.t" "$d/net/ifaces/bridge0" ;;
+            ip|foreign_member) printf '1\n' > "$d/hook.trig" ;;
+        esac
+        ch_ctx "$_b"
+        # The planner already refuses an address on the bridge or the new card in a live bridge; these
+        # two appear after the reload, right before the live step.
+        if [ "$_k" = "foreign_member" ]; then
+            MOCK_POST_RELOAD_HOOK="$d/hook.trig" MOCK_POST_RELOAD_MATCH='<members>opt1,opt4</members>' \
+                MOCK_POST_RELOAD_ACTION=foreign_live_br MOCK_FOREIGN_DEV=vtnet3 run_ctx || { echo "t15_$_k rc"; return 1; }
+        elif [ "$_k" = "ip" ]; then
+            MOCK_POST_RELOAD_HOOK="$d/hook.trig" MOCK_POST_RELOAD_MATCH='<members>opt1,opt4</members>' \
+                MOCK_POST_RELOAD_ACTION=bridge_ip run_ctx || { echo "t15_$_k rc"; return 1; }
+        else
+            run_ctx || { echo "t15_$_k rc"; grep -E 'WARN|ERROR' "$LOG"; return 1; }
+        fi
+        _wt=1; [ "$_k" = "union_no_transit" ] && _wt=0
+        if [ "$(count_lines "$CALL_ORDER_LOG")" -ne 0 ] || [ "$(count_lines "$IFACE_LOG")" -ne 0 ] \
+            || [ "$(grep -c '^transit|0|[0-9a-f]\{8\}|bridge0|'"$CH_OLD"'$' "$BRIDGES_FILE")" -ne "$_wt" ] \
+            || [ "$(count_lines "$BR_CREATE_LOG")" -ne 0 ] \
+            || ! grep -q '\[WARN\].*Live bridge BRIDGE0 (bridge0) already exists and differs from config.xml.*changes will take effect after reboot' "$LOG"; then
+            echo "t15_$_k"; cat "$CALL_ORDER_LOG" "$BRIDGES_FILE" 2>/dev/null; grep WARN "$LOG"; return 1
+        fi
+    done
+    # config.xml generation changes right after a command: the next command does not run, WARN,
+    # transit kept; the next run goes on from the state left (an interruption after that step).
+    # case|live RSTP|BRIDGE0|RSTP|verb|commands of the first run
+    while IFS='|' read -r _k _lr _b _r _fv _first; do
+        [ -n "$_k" ] || continue
+        ch_sandbox "t15_gen_$_k" "$_lr" || return 1
+        : > "$d/gen.trig"
+        ch_ctx "$_b" "$_r"
+        MOCK_IFC_GEN_AFTER="$_fv" MOCK_IFC_GEN_TRIG="$d/gen.trig" run_ctx || { echo "t15_gen_$_k rc"; return 1; }
+        _tr=1; [ "$_b" = "ETH1,ETH2" ] && _tr=0
+        if [ "$(tr '\n' ';' < "$CALL_ORDER_LOG")" != "$_first" ] || [ -e "$d/gen.trig" ] \
+            || [ "$(grep -c '^transit|' "$BRIDGES_FILE")" -ne "$_tr" ] \
+            || ! grep -q '\[WARN\].*config.xml generation changed right before ifconfig .* on live bridge BRIDGE0 (bridge0); skipping' "$LOG"; then
+            echo "t15_gen_$_k: $(tr '\n' ';' < "$CALL_ORDER_LOG")"; grep WARN "$LOG"; cat "$BRIDGES_FILE"; return 1
+        fi
+        : > "$CALL_ORDER_LOG"
+        run_ctx || { echo "t15_gen_$_k rerun"; return 1; }
+        _p="$CH_OLD"; [ "$_b" = "ETH1,ETH3" ] && _p="$_ok"
+        if ! ch_one_confirmed "$_p" || [ "$(count_lines "$CALL_ORDER_LOG")" -eq 0 ] \
+            || ! grep -q 'Updated live bridge BRIDGE0 (bridge0)' "$LOG"; then
+            echo "t15_gen_$_k finish: $(tr '\n' ';' < "$CALL_ORDER_LOG")"; cat "$BRIDGES_FILE"; return 1
+        fi
+    done <<EOF_T15
+addm|YES|ETH1,ETH3||addm|ifconfig bridge0 addm vtnet3;
+stp|YES|ETH1,ETH3||stp|ifconfig bridge0 addm vtnet3;ifconfig bridge0 stp vtnet3;
+up|YES|ETH1,ETH3||up|ifconfig bridge0 addm vtnet3;ifconfig bridge0 stp vtnet3;ifconfig vtnet3 up;
+deletem|NO|ETH1,ETH3|NO|deletem|ifconfig bridge0 deletem vtnet2;
+noup|NO|ETH1,ETH3|NO|up|ifconfig bridge0 deletem vtnet2;ifconfig vtnet3 up;
+proto|NO|ETH1,ETH2||proto|ifconfig bridge0 proto rstp;
+EOF_T15
+    # Generation changed before the first command: nothing live.
+    ch_sandbox t15_gen_first YES || return 1
+    printf '1\n' > "$d/hook.trig"
+    ch_ctx 'ETH1,ETH3'
+    MOCK_POST_RELOAD_HOOK="$d/hook.trig" MOCK_POST_RELOAD_MATCH='<members>opt1,opt4</members>' MOCK_POST_RELOAD_ACTION=edit_xml run_ctx || true
+    if [ "$(count_lines "$CALL_ORDER_LOG")" -ne 0 ] || ! grep -q '\[WARN\].*config.xml generation changed' "$LOG"; then
+        echo "t15_gen_first"; cat "$CALL_ORDER_LOG"; return 1
+    fi
+    # A card MAC changes right before a command: WARN "after reboot", nothing more.
+    for _k in up:vtnet3 stp:vtnet1 stp:vtnet2; do
+        ch_sandbox "t15_mac_${_k%%:*}_${_k#*:}" YES || return 1
+        ch_ctx 'ETH1,ETH3'
+        MOCK_IFC_MAC_AFTER="${_k%%:*}" MOCK_IFC_MAC_DEV="${_k#*:}" run_ctx || { echo "t15_mac rc"; return 1; }
+        _last=$(tail -n 1 "$CALL_ORDER_LOG")
+        case "$_k" in up:*|stp:vtnet2) _w='ifconfig vtnet3 up' ;; *) _w='ifconfig bridge0 stp vtnet3' ;; esac
+        if [ "$_last" != "$_w" ] || ! grep -q '\[WARN\].*Live bridge BRIDGE0 (bridge0).*MAC.*changes will take effect after reboot' "$LOG" \
+            || [ "$(grep -c '^transit|' "$BRIDGES_FILE")" -ne 1 ]; then
+            echo "t15_mac_$_k: $(tr '\n' ';' < "$CALL_ORDER_LOG")"; grep WARN "$LOG"; return 1
+        fi
+    done
+    # The topology check after the commands fails (stp had no effect): WARN + TRANSIENT, transit kept.
+    ch_sandbox t15_topo YES || return 1
+    ch_ctx 'ETH1,ETH3'
+    _rc=0
+    MOCK_IFC_NOOP=stp PFCTX_MAX_RERUNS=0 run_ctx || _rc=$?
+    if [ "$_rc" -eq 0 ] || [ "$(grep -c '^transit|' "$BRIDGES_FILE")" -ne 1 ] \
+        || ! grep -q '\[WARN\].*Live bridge BRIDGE0 (bridge0): the topology check failed after the live change; changes will take effect after reboot (TRANSIENT bridge_change_failed)' "$LOG"; then
+        echo "t15_topo rc=$_rc"; grep -E 'WARN|ERROR' "$LOG"; return 1
+    fi
+}
+
+# ---------------------------------------------------------------- 16
+# A failure of every command is WARN "after reboot" + TRANSIENT (exit 1), config.xml and the steps
+# already done are kept, the transit record stays; the next run finishes forward only. An interruption
+# right after the commit (--early: config.xml and the records, nothing live) and between the commit and
+# the records update (old confirmed + intent + transit) is finished by the next run; after a reboot
+# (pfSense built the new pair) the transit record is dropped without any command.
+t16() {
+    _ok='02:00:00:00:00:22|02:00:00:00:00:44'
+    # case|live RSTP|BRIDGE0|RSTP|failing verb
+    while IFS='|' read -r _k _lr _b _r _fv; do
+        [ -n "$_k" ] || continue
+        ch_sandbox "t16_$_k" "$_lr" || return 1
+        case "$_k" in
+            upnew_*) sed 's/^FLAGS=.*/FLAGS=UP/' "$d/net/ifaces/vtnet3" > "$d/net/ifaces/vtnet3.t" && mv "$d/net/ifaces/vtnet3.t" "$d/net/ifaces/vtnet3" ;;
+        esac
+        ch_ctx "$_b" "$_r"
+        _rc=0
+        MOCK_IFC_FAIL="$_fv" PFCTX_MAX_RERUNS=0 run_ctx || _rc=$?
+        _tr=1; [ "$_b" = "ETH1,ETH2" ] && _tr=0
+        # The failed command is the last one: nothing runs after a failure.
+        if [ "$_rc" -eq 0 ] || [ "$(grep -c '^transit|' "$BRIDGES_FILE")" -ne "$_tr" ] \
+            || ! tail -n 1 "$CALL_ORDER_LOG" | grep -q -- " ${_fv}\( \|\$\)" \
+            || ! grep -q "\\[WARN\\].*Live bridge BRIDGE0 (bridge0): ifconfig .*${_fv} .*failed; changes will take effect after reboot (TRANSIENT bridge_change_failed)" "$LOG"; then
+            echo "t16_$_k rc=$_rc"; cat "$CALL_ORDER_LOG"; grep -E 'WARN|ERROR|Updated' "$LOG"; cat "$BRIDGES_FILE"; return 1
+        fi
+        : > "$CALL_ORDER_LOG"
+        run_ctx || { echo "t16_$_k retry rc"; grep -E 'WARN|ERROR' "$LOG"; return 1; }
+        _p="$CH_OLD"; [ "$_b" = "ETH1,ETH3" ] && _p="$_ok"
+        if ! ch_one_confirmed "$_p" || ! grep -q 'Updated live bridge BRIDGE0 (bridge0)' "$LOG" || ! ch_three_stp \
+            || [ "$(sort -u "$MEMBER_COUNT_LOG" | tail -n 1)" -gt "$([ "$_r" = "NO" ] && echo 2 || echo 3)" ]; then
+            echo "t16_$_k retry"; cat "$CALL_ORDER_LOG" "$BRIDGES_FILE"; return 1
+        fi
+    done <<EOF_T16
+up|YES|ETH1,ETH3||up
+addm|YES|ETH1,ETH3||addm
+stp|YES|ETH1,ETH3||stp
+deletem|YES|ETH1,ETH3||deletem
+no_deletem|NO|ETH1,ETH3|NO|deletem
+no_addm|NO|ETH1,ETH3|NO|addm
+unstp|YES|ETH1,ETH2|NO|-stp
+proto|NO|ETH1,ETH2||proto
+upnew_down|YES|ETH1,ETH3||down
+upnew_addm|YES|ETH1,ETH3||addm
+upnew_stp|YES|ETH1,ETH3||stp
+upnew_up|YES|ETH1,ETH3||up
+on_stp|NO|ETH1,ETH3||stp
+on_addm|NO|ETH1,ETH3||addm
+off_addm|YES|ETH1,ETH3|NO|addm
+EOF_T16
+    # Interrupted right after the commit: --early wrote config.xml and the records (confirmed + transit).
+    for _r in YES NO; do
+        ch_sandbox "t16_early_$_r" "$_r" || return 1
+        ch_ctx 'ETH1,ETH3' "$([ "$_r" = NO ] && echo NO)"
+        run_ctx --early || return 1
+        if [ "$(count_lines "$CALL_ORDER_LOG")" -ne 0 ] \
+            || ! grep -q "^transit|0|[0-9a-f]\{8\}|bridge0|$CH_OLD\$" "$BRIDGES_FILE" \
+            || ! grep -q "^confirmed|0|[0-9a-f]\{8\}|bridge0|$_ok\$" "$BRIDGES_FILE"; then
+            echo "t16_early_$_r early"; cat "$BRIDGES_FILE"; return 1
+        fi
+        # Interrupted between the commit and the records update: old confirmed + intent + transit.
+        if [ "$_r" = "NO" ]; then
+            _nid=$(sed -n 's/^confirmed|0|\([0-9a-f]*\)|.*/\1/p' "$BRIDGES_FILE")
+            printf '%s\nintent|0|%s|bridge0|%s\ntransit|0|%s|bridge0|%s\n' "$RM_REC" "$_nid" "$_ok" "$_nid" "$CH_OLD" > "$BRIDGES_FILE"
+        fi
+        run_ctx || { echo "t16_early_$_r normal rc"; grep -E 'WARN|ERROR' "$LOG"; return 1; }
+        if ! ch_one_confirmed "$_ok" || ! grep -q 'Updated live bridge BRIDGE0 (bridge0)' "$LOG"; then
+            echo "t16_early_$_r normal"; cat "$CALL_ORDER_LOG" "$BRIDGES_FILE"; return 1
+        fi
+    done
+    # Retry states of the admission (RSTP=YES, transit open): the new card a member without STP and
+    # UP -> down, stp, up, deletem old; a member with STP but DOWN -> up, deletem old.
+    for _k in nostp_up stp_down; do
+        ch_sandbox "t16_$_k" YES || return 1
+        ch_ctx 'ETH1,ETH3'
+        run_ctx --early || return 1
+        if [ "$_k" = "nostp_up" ]; then
+            ch_members "vtnet1|$RM_STP" "vtnet2|$RM_STP" "vtnet3|$CH_NOSTP"
+            sed 's/^FLAGS=.*/FLAGS=UP/' "$d/net/ifaces/vtnet3" > "$d/net/ifaces/vtnet3.t" && mv "$d/net/ifaces/vtnet3.t" "$d/net/ifaces/vtnet3"
+            _want='ifconfig vtnet3 down;ifconfig bridge0 stp vtnet3;ifconfig vtnet3 up;ifconfig bridge0 deletem vtnet2;'
+        else
+            ch_members "vtnet1|$RM_STP" "vtnet2|$RM_STP" "vtnet3|$RM_STP"
+            _want='ifconfig vtnet3 up;ifconfig bridge0 deletem vtnet2;'
+        fi
+        run_ctx || { echo "t16_$_k rc"; grep -E 'WARN|ERROR' "$LOG"; return 1; }
+        if [ "$(tr '\n' ';' < "$CALL_ORDER_LOG")" != "$_want" ] || ! ch_three_stp || ! ch_one_confirmed "$_ok"; then
+            echo "t16_$_k: $(tr '\n' ';' < "$CALL_ORDER_LOG")"; cat "$d/members_stp.log" 2>/dev/null; return 1
+        fi
+    done
+    # Reboot with transit: pfSense built the new pair from config.xml -> no command, transit dropped.
+    ch_sandbox t16_reboot YES || return 1
+    ch_ctx 'ETH1,ETH3'
+    run_ctx --early || return 1
+    ch_members "vtnet1|$RM_STP" "vtnet3|$RM_STP"
+    sed 's/^FLAGS=.*/FLAGS=UP/' "$d/net/ifaces/vtnet3" > "$d/net/ifaces/vtnet3.t" && mv "$d/net/ifaces/vtnet3.t" "$d/net/ifaces/vtnet3"
+    run_ctx || return 1
+    if [ "$(count_lines "$CALL_ORDER_LOG")" -ne 0 ] || ! ch_one_confirmed "$_ok"; then
+        echo "t16_reboot"; cat "$CALL_ORDER_LOG" "$BRIDGES_FILE"; return 1
+    fi
+}
+
 run_case 1  "Живое создание BRIDGE0 (RSTP=YES и NO): порядок шагов, топология, повтор UNCHANGED, без reload, sysctl только фильтрация моста" t01
 run_case 2  "Живое создание после --early при XML_COMMIT_STATE=UNCHANGED" t02
-run_case 3  "Существующий живой bridgeN отличается (состав, STP, участник DOWN): не пересоздавать, WARN после перезагрузки" t03
+run_case 3  "Существующий живой bridgeN отличается (неполный состав, участник DOWN): не пересоздавать, WARN после перезагрузки" t03
 run_case 4  "Смена поколения config.xml после коммита блокирует живое создание" t04
 run_case 5  "Подмена MAC участника или чужой живой мост перед созданием блокируют живое создание" t05
 run_case 6  "Сбой или отложенный reload (apply.pending) блокируют живое создание" t06
 run_case 7  "Сбой создания: TRANSIENT/ERROR без отката XML; неполный bridgeN -> WARN нужна перезагрузка и без пересоздания" t07
 run_case 8  "Прямой тест PHP-фрагмента pfctxBridgeCreate: порядок вызовов, already_exists, not_found, bad_request" t08
 run_case 9  "LAN, живые маршруты и restartallwan/rc.reload_all не затрагиваются; sysctl только pfil_bridge/pfil_member" t09
-run_case 10 "Контракт упаковки: pfctxBridgeCreate проходит php -l и включён в build-package.sh и test_packaging.sh" t10
+run_case 10 "Контракт упаковки: pfctxBridgeCreate и pfctxBridgeDestroy проходят php -l и включены в build-package.sh и test_packaging.sh" t10
 run_case 11 "Фильтрация на интерфейсе моста вживую: только отличающиеся значения, pfil_bridge раньше pfil_member, сбой sysctl - WARN и повтор, --early/чужой мост/tunable админа/NETWORK!=YES не трогают" t11
+run_case 12 "Живое удаление своего моста: pfctxBridgeDestroy только для точно своего (пара, описание, без адреса), иначе WARN до перезагрузки; сбой - WARN+TRANSIENT и повтор; обрыв после SAVED; early; поколение; возврат фильтрации member=1 затем bridge=0, запись админа блокирует, чужой мост нет, сбой - повтор" t12
+run_case 13 "Прямой тест PHP-фрагмента pfctxBridgeDestroy: порядок вызовов, bad_request, missing_api, still_configured, not_found, members_mismatch, destroy_failed" t13
+run_case 14 "Изменение своего работающего моста на месте: RSTP в обе стороны, замена одной карты (RSTP=YES: addm до deletem, RSTP=NO: deletem до addm, не больше двух), RSTP и замена в одном прогоне, повтор без ifconfig; замена обеих карт - только WARN, без transit" t14
+run_case 15 "Изменение на месте: лишняя карта/нет общей/описание/адрес/новая карта в чужом мосту - WARN; поколение config.xml и MAC карт перед каждой командой; проверка топологии после - WARN+TRANSIENT" t15
+run_case 16 "Изменение на месте: сбой каждой команды - WARN+TRANSIENT и доводка следующим прогоном; обрыв после commit и между commit и записью; перезагрузка с transit" t16
 run_cases_wait
 
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"

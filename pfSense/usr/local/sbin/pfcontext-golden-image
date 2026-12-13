@@ -296,7 +296,8 @@ gi_check_network() {
 # ---- bridges BRIDGEn of pfcontext ----
 # A bridge is own only when its descr is "pfcontext BRIDGE<n> #<id>" (n 0..10, id 8 hex digits)
 # AND the records file has a confirmed line with the same n, id and bridgeif. Anything else is
-# never removed. Records: state|n|id|bridgeif|mac1|mac2 (state intent or confirmed).
+# never removed. Records: state|n|id|bridgeif|mac1|mac2 (state intent or confirmed; removing while
+# ContextOnly removes a bridge, transit while it swaps one member card: both refuse --all).
 
 # Report the bridge state of an XML file and collect the own bridges. Args: $1 - XML file.
 # Sets _gi_br_own ("n|id|bridgeif|role" lines), _gi_br_names (" BRIDGE<n>" list) and
@@ -307,6 +308,27 @@ gi_bridge_scan() {
     _gi_br_names=""
     _gi_br_fail=0
     _gi_br_cnt=""
+    # A removing or transit line: ContextOnly has not finished removing a bridge or swapping one of
+    # its member cards (config.xml, the live bridge and the records may still change); also with
+    # no bridge left in config.xml. Refused until pfcontext has run once; an unreadable file too.
+    if [ -f "$_gi_bridge_state" ] && [ ! -L "$_gi_bridge_state" ]; then
+        if ! _gbs_pend=$(awk -F'|' '$1 == "removing" || $1 == "transit" {print $1 "|" $2 "|" $4}' "$_gi_bridge_state" 2>/dev/null); then
+            gi_res FAIL "cannot read the bridge records $_gi_bridge_state"
+            _gi_br_fail=$((_gi_br_fail + 1))
+            return 0
+        fi
+        while IFS='|' read -r _gbs_ps _gbs_pn _gbs_pif; do
+            [ -n "$_gbs_ps" ] || continue
+            case "$_gbs_ps" in
+                removing) _gbs_pw="its removal" ;;
+                *) _gbs_pw="a member card swap" ;;
+            esac
+            gi_res FAIL "bridge BRIDGE${_gbs_pn} (${_gbs_pif}): ${_gbs_pw} is not finished (${_gbs_ps} record); let pfcontext run once, then run again"
+            _gi_br_fail=$((_gi_br_fail + 1))
+        done <<EOF_GBP
+$_gbs_pend
+EOF_GBP
+    fi
     # xml sel exits 1 when nothing matches: count first, so that an error is not taken for "none".
     if ! _gbs_cnt=$(pfctx_xml_count '/pfsense/bridges/bridged' "$_gbs_x"); then
         gi_res FAIL "cannot list the bridges of $_gbs_x"

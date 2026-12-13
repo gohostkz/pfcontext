@@ -3,7 +3,9 @@
 # Script: test_bridge_plan.sh
 # Purpose: Isolated regression tests for BRIDGEn bridges part 1 (ContextOnly:
 #   parsing, validation, reservation, config.xml generation, ownership file
-#   intent/confirmed lifecycle, no live creation/reload/sysctl, rerun cleanup).
+#   intent/confirmed lifecycle, no live creation/reload/sysctl, rerun cleanup;
+#   stage 7: removal without BRIDGEn (removing records) and the transit record of a
+#   one-card swap (written with intent before the commit, SAVED/NOT_SAVED, reconciliation)).
 # Inputs:
 #   PFCTX_SRC_DIR (optional, defaults to repo root), PHP_BINARY, XMLSTARLET_BINARY,
 #   PFCTX_CASE_JOBS (default 4).
@@ -74,6 +76,26 @@ if [ "\$#" -eq 1 ] && [ "\$1" != "-l" ] && [ -n "\${MOCK_NET_DIR:-}" ] && [ -f "
     done
     exit 0
 fi
+# Member and STP commands on an existing bridge (stage 7, in-place change of an own bridge).
+if [ "\$#" -eq 3 ] && [ -n "\${MOCK_NET_DIR:-}" ] && [ -f "\$MOCK_NET_DIR/ifaces/\$1" ]; then
+    case "\$2" in
+        addm|deletem|stp|-stp|proto)
+            echo "ifconfig \$*" >> "\${IFACE_LOG:-/dev/null}"
+            _f="\$MOCK_NET_DIR/ifaces/\$1"
+            _tmp="\${_f}.tmp.\$\$"
+            case "\$2" in
+                addm) printf 'MEMBER=%s|%s\n' "\$3" "143<LEARNING,DISCOVER,AUTOEDGE,AUTOPTP>" >> "\$_f" ;;
+                deletem) awk -v m="\$3" '!(\$0 == "MEMBER=" m || index(\$0, "MEMBER=" m "|") == 1)' "\$_f" > "\$_tmp" && mv "\$_tmp" "\$_f" ;;
+                stp|-stp)
+                    _fl="1c7<LEARNING,DISCOVER,STP,AUTOEDGE,PTP,AUTOPTP>"
+                    [ "\$2" = "stp" ] || _fl="143<LEARNING,DISCOVER,AUTOEDGE,AUTOPTP>"
+                    awk -v m="\$3" -v fl="\$_fl" '{ if (\$0 == "MEMBER=" m || index(\$0, "MEMBER=" m "|") == 1) print "MEMBER=" m "|" fl; else print }' "\$_f" > "\$_tmp" && mv "\$_tmp" "\$_f" ;;
+                proto) : ;;
+            esac
+            exit 0
+            ;;
+    esac
+fi
 if [ "\$#" -eq 2 ] && [ "\$2" = "up" ] && [ -n "\${MOCK_NET_DIR:-}" ] && [ -f "\$MOCK_NET_DIR/ifaces/\$1" ]; then
     echo "ifconfig \$1 up" >> "\${IFACE_LOG:-/dev/null}"
     _f="\$MOCK_NET_DIR/ifaces/\$1"
@@ -92,6 +114,10 @@ if [ "\${1:-}" = "sel" ] && [ -n "\${MOCK_XML_FAIL_MATCH:-}" ]; then
 fi
 if [ "\${1:-}" = "ed" ]; then
     echo "xml \$*" >> "\${XML_ED_LOG:-/dev/null}"
+    # MOCK_SNAP_BRIDGES: the records file as it is when a bridge node is edited (stage 7 transit).
+    case "\$*" in *bridged*)
+        [ -z "\${MOCK_SNAP_BRIDGES:-}" ] || cat "\${PFCTX_BRIDGES_FILE:-/dev/null}" > "\$MOCK_SNAP_BRIDGES" 2>/dev/null || true ;;
+    esac
     if [ -n "\${MOCK_CONCURRENT_EDIT_XML:-}" ] && [ -f "\$MOCK_CONCURRENT_EDIT_XML" ] && [ -n "\${MOCK_XML_FILE:-}" ] && [ -f "\$MOCK_XML_FILE" ]; then
         rm -f "\$MOCK_CONCURRENT_EDIT_XML"
         printf '\n<!-- concurrent WebGUI edit -->\n' >> "\$MOCK_XML_FILE"
@@ -132,6 +158,13 @@ if [ "\${1:-}" = "playback" ] && [ "\${2:-}" = "pfctxBridgeCreate" ]; then
         IFS=','
     done
     IFS=\$_oifs
+    echo "PFCTX_BRIDGE:ok"
+    exit 0
+fi
+# Live bridge destroy (stage 7): the device disappears; MOCK_BR_DESTROY_FAIL=1 fails it.
+if [ "\${1:-}" = "playback" ] && [ "\${2:-}" = "pfctxBridgeDestroy" ]; then
+    [ "\${MOCK_BR_DESTROY_FAIL:-0}" != "1" ] || { echo "PFCTX_BRIDGE:destroy_failed"; exit 1; }
+    rm -f "\${MOCK_NET_DIR:?}/ifaces/\${PFCTX_BRIDGE_IF:?}"
     echo "PFCTX_BRIDGE:ok"
     exit 0
 fi
@@ -247,7 +280,7 @@ sandbox() {
     for _v in PFCTX_EVENT_TYPE PFCTX_RERUN_COUNT PFCTX_LOCK_INHERITED _pfctx_rl_dir _pfctx_rl_pid \
               PFCTX_CLAIMED_EVENTS PFCTX_ERROR_CLASS PFCTX_ERROR_REASON PF_CONTEXT PF_CONTEXT_LOG_LEVEL \
               NETWORK WAN_GATEWAY WAN_IF LAN_IF RC_RELOAD_ALL RC_RELOAD_IFACE \
-              MOCK_XML_FAIL_MATCH MOCK_CONCURRENT_EDIT_XML; do
+              MOCK_XML_FAIL_MATCH MOCK_CONCURRENT_EDIT_XML MOCK_BR_DESTROY_FAIL MOCK_SNAP_BRIDGES; do
         unset "$_v" 2>/dev/null || true
     done
     xml_file="$d/config.xml"
@@ -513,6 +546,7 @@ BRIDGE0='ETH1,ETH2'"
     # - intent|0 matching XML -> promoted to confirmed|0
     # - intent|1 NOT matching XML -> dropped, existing confirmed|1 kept
     # - confirmed|2 without bridge in XML -> deleted
+    # BRIDGE0/BRIDGE1 are set but empty (stage 7): the own bridges are kept, not removed.
     _rc_if='    <lan><descr>LAN</descr><enable/><if>vtnet0</if><spoofmac>02:00:00:00:00:11</spoofmac><ipaddr>192.168.1.10</ipaddr><subnet>24</subnet></lan>
     <opt1><descr>OPT1</descr><enable/><if>vtnet1</if><spoofmac>02:00:00:00:00:22</spoofmac></opt1>
     <opt2><descr>OPT2</descr><enable/><if>vtnet2</if><spoofmac>02:00:00:00:00:33</spoofmac></opt2>
@@ -535,7 +569,9 @@ EOF
 ETH0_MAC='02:00:00:00:00:11'
 ETH0_IP='192.168.1.10'
 ETH0_MASK='255.255.255.0'
-ETH0_TYPE='lan'"
+ETH0_TYPE='lan'
+BRIDGE0=''
+BRIDGE1=''"
     run_ctx || return 1
     if ! grep -qx 'confirmed|0|11112222|bridge0|02:00:00:00:00:22|02:00:00:00:00:33' "$BRIDGES_FILE" \
         || ! grep -qx 'confirmed|1|33334444|bridge1|02:00:00:00:00:44|02:00:00:00:00:55' "$BRIDGES_FILE" \
@@ -993,8 +1029,9 @@ BRIDGE0='ETH1,ETH2'"
 }
 
 # ---------------------------------------------------------------- 10
-# Section 5: omitting BRIDGEn deletes nothing; owned bridge with missing member NIC
-# logs WARN, leaves XML unchanged, and does NOT delete member roles.
+# Section 5 (v6) with stage 7: an own bridge whose member NIC is missing logs WARN and is not
+# removed even without BRIDGEn (XML and member roles unchanged); with the NIC back, omitting
+# BRIDGE0 removes the bridge (stage 7, contract v5 section 1).
 t10() {
     sandbox t10 || return 1
     write_ctx "NETWORK='YES'
@@ -1009,7 +1046,7 @@ BRIDGE0='ETH1,ETH2'"
     _md5=$(file_md5 "$xml_file")
     _bmd5=$(file_md5 "$BRIDGES_FILE")
 
-    # Run 2: remove BRIDGE0 from context -> nothing deleted!
+    # Run 2: BRIDGE0 omitted and vtnet2 gone from the host -> WARN about the missing NIC, nothing removed.
     write_ctx "NETWORK='YES'
 ETH0_MAC='02:00:00:00:00:11'
 ETH0_IP='192.168.1.10'
@@ -1017,21 +1054,24 @@ ETH0_MASK='255.255.255.0'
 ETH0_TYPE='lan'
 ETH1_MAC='02:00:00:00:00:22'
 ETH2_MAC='02:00:00:00:00:33'"
-    run_ctx || return 1
-    if [ "$(file_md5 "$xml_file")" != "$_md5" ] || [ "$(file_md5 "$BRIDGES_FILE")" != "$_bmd5" ]; then
-        echo "t10 omitting BRIDGE0 modified XML or ownership"; return 1
-    fi
-
-    # Run 3: remove vtnet2 from host inventory -> WARN about missing NIC, XML untouched, opt1/opt2/opt3 kept!
-    rm -f "$d/net/ifaces/vtnet2"
+    mv "$d/net/ifaces/vtnet2" "$d/vtnet2.saved"
     : > "$LOG"
     run_ctx || return 1
-    if [ "$(file_md5 "$xml_file")" != "$_md5" ] \
+    if [ "$(file_md5 "$xml_file")" != "$_md5" ] || [ "$(file_md5 "$BRIDGES_FILE")" != "$_bmd5" ] \
         || [ "$(xsel 'count(//interfaces/opt1)' "$xml_file")" != "1" ] \
         || [ "$(xsel 'count(//interfaces/opt2)' "$xml_file")" != "1" ] \
         || [ "$(xsel 'count(//interfaces/opt3)' "$xml_file")" != "1" ] \
-        || ! grep -q '\[WARN\].*BRIDGE0' "$LOG"; then
+        || ! grep -q '\[WARN\].*BRIDGE0.*missing' "$LOG"; then
         echo "t10 missing member NIC modified XML or missed WARN"; return 1
+    fi
+
+    # Run 3: the NIC is back -> the omitted BRIDGE0 is removed, member roles stay.
+    mv "$d/vtnet2.saved" "$d/net/ifaces/vtnet2"
+    run_ctx || return 1
+    if [ "$(xsel 'count(//bridges/bridged)' "$xml_file")" != "0" ] \
+        || [ "$(xsel 'count(//interfaces/opt3)' "$xml_file")" != "0" ] \
+        || [ "$(xsel 'count(//interfaces/opt1/enable) + count(//interfaces/opt2/enable)' "$xml_file")" != "2" ]; then
+        echo "t10 NIC back: omitted BRIDGE0 not removed"; return 1
     fi
 }
 
@@ -1321,7 +1361,7 @@ t16() {
             || ! brf_once_per_pass '\[WARN\].*Bridge filtering not switched.*admin kept' "$LOG" \
             || ! grep -qF "$_name" "$LOG" || grep -q 'admin kept (net.link.bridge.pfil_bridge' "$LOG" \
             || [ "$(count_lines "$SYSCTL_LOG")" -ne 0 ]; then
-            echo "t16c_$_k admin item"; return 1
+            echo "t16c_$_k admin item"; brf_items "$xml_file"; grep -iE "filtering|WARN" "$LOG"; cat "$SYSCTL_LOG" 2>/dev/null; return 1
         fi
     done
     # Case 4: both own items present (with another admin item) -> unchanged, no duplicate.
@@ -1393,6 +1433,348 @@ $BRF_CTX"
     fi
 }
 
+# ---------------------------------------------------------------- removal (stage 7, contract v5)
+RM_REC='confirmed|0|a1b2c3d4|bridge0|02:00:00:00:00:22|02:00:00:00:00:33'
+RM_IF="$BRF_LAN
+    <opt1><descr>OPT1</descr><enable/><if>vtnet1</if><spoofmac>02:00:00:00:00:22</spoofmac></opt1>
+    <opt2><descr>OPT2</descr><enable/><if>vtnet2</if><spoofmac>02:00:00:00:00:33</spoofmac></opt2>
+    <opt3><descr>BRIDGE0</descr><enable/><if>bridge0</if></opt3>"
+RM_BR='  <bridges><bridged><members>opt1,opt2</members><descr>pfcontext BRIDGE0 #a1b2c3d4</descr><bridgeif>bridge0</bridgeif><enablestp/><proto>rstp</proto><stp>opt1,opt2</stp></bridged></bridges>'
+RM_OTHER='net.inet.ip.forwarding|1|admin forwarding'
+RM_CTX="NETWORK='YES'
+ETH0_MAC='02:00:00:00:00:11'
+ETH0_IP='192.168.1.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='lan'
+ETH1_MAC='02:00:00:00:00:22'
+ETH2_MAC='02:00:00:00:00:33'"
+# Sandbox with the own bridge BRIDGE0 (opt1,opt2 -> bridge0, role opt3), its confirmed record and
+# the own filtering items next to an admin item. Args: $1 - case, $2 - optional extra XML,
+# $3 - optional interfaces XML (default RM_IF).
+rm_sandbox() {
+    sandbox "$1" "${3:-$RM_IF}" "$RM_BR
+$(brf_section "$RM_OTHER" "net.link.bridge.pfil_bridge|1|$BRF_D" "net.link.bridge.pfil_member|0|$BRF_D")${2:+
+$2}" || return 1
+    printf '%s\n' "$RM_REC" > "$BRIDGES_FILE"
+}
+# Expect nothing changed: config.xml and the records byte for byte. Args: $1 - name, $2 - xml md5,
+# $3 - records md5. Returns: 0/1.
+rm_untouched() {
+    if [ "$(file_md5 "$xml_file")" != "$2" ] || [ "$(file_md5 "$BRIDGES_FILE")" != "$3" ] \
+        || grep -q 'pfctxBridgeDestroy' "$PFSSH_LOG" 2>/dev/null; then
+        echo "$1: changed"; return 1
+    fi
+}
+
+# ---------------------------------------------------------------- 17
+# Removal of an own bridge without BRIDGEn in config.xml (contract v5 sections 1-2): bridged,
+# optM, the record line and the own filtering items go in one write, member roles and admin
+# items stay; BRIDGE0='' / NETWORK!=YES / PF_CONTEXT=NO / an unread context remove nothing;
+# foreign, label-only and intent bridges are never removed; references, an optM field of the
+# admin, another MAC pair, an address on the live bridge refuse with one WARN; early writes
+# XML only (removing line kept); NOT_SAVED puts confirmed back; two own bridges keep the
+# filtering; the startup reconciliation of removing lines; a repeat run is unchanged.
+t17() {
+    rm_sandbox t17a || return 1
+    write_ctx "$RM_CTX"
+    run_ctx || return 1
+    if [ "$(xsel 'count(//bridges/bridged)' "$xml_file")" != "0" ] \
+        || [ "$(xsel 'count(//interfaces/opt3)' "$xml_file")" != "0" ] \
+        || [ "$(xsel 'count(//interfaces/opt1/enable) + count(//interfaces/opt2/enable)' "$xml_file")" != "2" ] \
+        || [ "$(xsel '//interfaces/opt1/if' "$xml_file")|$(xsel '//interfaces/opt2/spoofmac' "$xml_file")" != "vtnet1|02:00:00:00:00:33" ] \
+        || [ "$(brf_items "$xml_file")" != "net.inet.ip.forwarding=1|admin forwarding" ] \
+        || [ -e "$BRIDGES_FILE" ] \
+        || ! grep -q '\[INFO\].*CHANGED.*Removed bridge BRIDGE0 (bridge0) from config.xml' "$LOG" \
+        || grep -qE 'restartallwan|rc\.reload_all' "$PFSSH_LOG" 2>/dev/null; then
+        echo "t17a removal"; brf_items "$xml_file"; cat "$BRIDGES_FILE" 2>/dev/null; grep -i 'bridge' "$LOG" | tail -5; return 1
+    fi
+    _md5=$(file_md5 "$xml_file")
+    : > "$XML_ED_LOG"; : > "$LOG"
+    run_ctx || return 1
+    if [ "$(file_md5 "$xml_file")" != "$_md5" ] || [ "$(count_lines "$XML_ED_LOG")" -ne 0 ] || grep -q 'Removed' "$LOG"; then
+        echo "t17a repeat"; return 1
+    fi
+    # BRIDGE0='' is set and invalid: WARN, not removed.
+    rm_sandbox t17b || return 1
+    _x=$(file_md5 "$xml_file"); _r=$(file_md5 "$BRIDGES_FILE")
+    write_ctx "$RM_CTX
+BRIDGE0=''"
+    run_ctx || return 1
+    rm_untouched t17b "$_x" "$_r" || return 1
+    grep -q '\[WARN\].*BRIDGE0' "$LOG" || { echo "t17b no WARN"; return 1; }
+    # NETWORK!=YES and PF_CONTEXT=NO remove nothing.
+    for _k in network pfno; do
+        rm_sandbox "t17c_$_k" || return 1
+        _x=$(file_md5 "$xml_file"); _r=$(file_md5 "$BRIDGES_FILE")
+        case "$_k" in
+            network) write_ctx "$(printf '%s\n' "$RM_CTX" | sed "s/^NETWORK=.*/NETWORK='NO'/")" ;;
+            pfno) write_ctx "PF_CONTEXT='NO'
+$RM_CTX" ;;
+        esac
+        run_ctx || return 1
+        rm_untouched "t17c_$_k" "$_x" "$_r" || return 1
+    done
+    # The context is not read (CD-ROM missing, context.sh missing, PF_CONTEXT invalid): nothing.
+    for _k in nocd noctx badpf; do
+        rm_sandbox "t17d_$_k" || return 1
+        _x=$(file_md5 "$xml_file"); _r=$(file_md5 "$BRIDGES_FILE")
+        write_ctx "$RM_CTX"
+        _mf=0
+        case "$_k" in
+            nocd) _mf=1; rm -f "$d/mnt/context.sh" ;;
+            noctx) rm -f "$d/mnt/context.sh" ;;
+            badpf) write_ctx "PF_CONTEXT='MAYBE'
+$RM_CTX" ;;
+        esac
+        MOCK_MOUNT_FAIL=$_mf PFCTX_MAX_RERUNS=0 run_ctx >/dev/null 2>&1 || true
+        rm_untouched "t17d_$_k" "$_x" "$_r" || return 1
+    done
+    # Foreign bridge, label without a record, intent record (other MAC pair): never removed.
+    for _k in foreign norecord intent; do
+        case "$_k" in
+            foreign) sandbox "t17e_$_k" "$RM_IF" "$(printf '%s\n' "$RM_BR" | sed 's/pfcontext BRIDGE0 #a1b2c3d4/Admin Bridge/')" || return 1
+                printf '%s\n' "$RM_REC" > "$BRIDGES_FILE" ;;
+            norecord) rm_sandbox "t17e_$_k" || return 1; printf 'confirmed|1|89abcdef|bridge1|02:00:00:00:00:44|02:00:00:00:00:55\n' > "$BRIDGES_FILE" ;;
+            intent) rm_sandbox "t17e_$_k" || return 1; printf 'intent|0|a1b2c3d4|bridge0|02:00:00:00:00:22|02:00:00:00:00:44\n' > "$BRIDGES_FILE" ;;
+        esac
+        _x=$(file_md5 "$xml_file")
+        write_ctx "$RM_CTX"
+        run_ctx || return 1
+        if [ "$(xsel 'count(//bridges/bridged)' "$xml_file")" != "1" ] || [ "$(xsel 'count(//interfaces/opt3)' "$xml_file")" != "1" ] \
+            || grep -q 'Removed bridge' "$LOG"; then
+            echo "t17e_$_k removed"; return 1
+        fi
+    done
+    # References to opt3/bridge0 elsewhere: refused, one WARN with the path, byte for byte.
+    for _k in 'filter|<filter><rule><interface>opt3</interface></rule></filter>|filter/rule/interface' \
+        'nat|<nat><outbound><rule><interface>opt3</interface></rule></outbound></nat>|nat/outbound/rule/interface' \
+        'group|<ifgroups><ifgroupentry><members>lan opt3</members><ifname>G</ifname></ifgroupentry></ifgroups>|ifgroups/ifgroupentry/members' \
+        'vlan|<vlans><vlan><if>bridge0</if><tag>5</tag></vlan></vlans>|vlans/vlan/if' \
+        'net|<filter><rule><source><network>opt3ip</network></source></rule></filter>|filter/rule/source/network'; do
+        _n="${_k%%|*}"; _r2="${_k#*|}"; _xmlx="  ${_r2%%|*}"; _path="${_r2#*|}"
+        rm_sandbox "t17f_$_n" "$_xmlx" || return 1
+        _x=$(file_md5 "$xml_file"); _r=$(file_md5 "$BRIDGES_FILE")
+        write_ctx "$RM_CTX"
+        run_ctx || return 1
+        rm_untouched "t17f_$_n" "$_x" "$_r" || return 1
+        brf_once_per_pass "\[WARN\].*BRIDGE0.*referenced.*$_path" "$LOG" || { echo "t17f_$_n WARN"; grep WARN "$LOG"; return 1; }
+    done
+    # optM with a field pfcontext does not write (ipaddr, mtu, empty gateway): refused.
+    for _k in 'ip|<ipaddr>10.0.0.1</ipaddr><subnet>24</subnet>|ipaddr, subnet' 'mtu|<mtu>9000</mtu>|mtu' 'gw|<gateway/>|gateway'; do
+        _n="${_k%%|*}"; _r2="${_k#*|}"; _fld="${_r2%%|*}"; _names="${_r2#*|}"
+        rm_sandbox "t17g_$_n" "" "$(printf '%s\n' "$RM_IF" | sed "s|<if>bridge0</if></opt3>|<if>bridge0</if>${_fld}</opt3>|")" || return 1
+        _x=$(file_md5 "$xml_file"); _r=$(file_md5 "$BRIDGES_FILE")
+        write_ctx "$RM_CTX"
+        run_ctx || return 1
+        rm_untouched "t17g_$_n" "$_x" "$_r" || return 1
+        brf_once_per_pass "\[WARN\].*BRIDGE0.*opt3.*($_names)" "$LOG" || { echo "t17g_$_n WARN"; grep WARN "$LOG"; return 1; }
+    done
+    # The MAC pair of the record differs (a card was swapped): not removed.
+    rm_sandbox t17h || return 1
+    printf 'confirmed|0|a1b2c3d4|bridge0|02:00:00:00:00:22|02:00:00:00:00:44\n' > "$BRIDGES_FILE"
+    _x=$(file_md5 "$xml_file")
+    write_ctx "$RM_CTX"
+    run_ctx || return 1
+    [ "$(file_md5 "$xml_file")" = "$_x" ] || { echo "t17h pair mismatch removed"; return 1; }
+    # An address on the live bridge0: refused.
+    rm_sandbox t17i || return 1
+    add_live_bridge "$d/net" bridge0 vtnet1 vtnet2
+    printf 'IP=10.5.5.5|255.255.255.0\n' >> "$d/net/ifaces/bridge0"
+    _x=$(file_md5 "$xml_file"); _r=$(file_md5 "$BRIDGES_FILE")
+    write_ctx "$RM_CTX"
+    run_ctx || return 1
+    rm_untouched t17i "$_x" "$_r" || return 1
+    brf_once_per_pass '\[WARN\].*BRIDGE0.*bridge0.*address' "$LOG" || { echo "t17i WARN"; return 1; }
+    # --early: XML only, the record becomes removing; the next normal run drops it (no live bridge).
+    rm_sandbox t17j || return 1
+    write_ctx "$RM_CTX"
+    run_ctx --early || return 1
+    if [ "$(xsel 'count(//bridges/bridged)' "$xml_file")" != "0" ] \
+        || [ "$(cat "$BRIDGES_FILE" 2>/dev/null)" != "removing|0|a1b2c3d4|bridge0|02:00:00:00:00:22|02:00:00:00:00:33" ] \
+        || [ "$(count_lines "$SYSCTL_LOG")" -ne 0 ] || grep -q 'pfctxBridgeDestroy' "$PFSSH_LOG" 2>/dev/null; then
+        echo "t17j early"; cat "$BRIDGES_FILE" 2>/dev/null; return 1
+    fi
+    run_ctx || return 1
+    [ ! -e "$BRIDGES_FILE" ] || { echo "t17j removing line not dropped"; return 1; }
+    # NOT_SAVED: removing goes back to confirmed, the bridge stays.
+    rm_sandbox t17k || return 1
+    : > "$d/concurrent.trig"
+    write_ctx "$RM_CTX"
+    _rc=0
+    MOCK_CONCURRENT_EDIT_XML="$d/concurrent.trig" PFCTX_MAX_RERUNS=0 run_ctx || _rc=$?
+    if [ "$_rc" -eq 0 ] || [ "$(cat "$BRIDGES_FILE")" != "$RM_REC" ] \
+        || [ "$(xsel 'count(//bridges/bridged)' "$xml_file")" != "1" ]; then
+        echo "t17k NOT_SAVED (rc=$_rc)"; cat "$BRIDGES_FILE"; return 1
+    fi
+    # Two own bridges: removing BRIDGE1 keeps BRIDGE0 and the filtering items.
+    rm_sandbox t17l "  <bridges><bridged><members>opt4,opt5</members><descr>pfcontext BRIDGE1 #b1b2c3d4</descr><bridgeif>bridge1</bridgeif></bridged></bridges>" \
+        "$RM_IF
+    <opt4><descr>OPT4</descr><enable/><if>vtnet4</if><spoofmac>02:00:00:00:00:44</spoofmac></opt4>
+    <opt5><descr>OPT5</descr><enable/><if>vtnet5</if><spoofmac>02:00:00:00:00:55</spoofmac></opt5>
+    <opt6><descr>BRIDGE1</descr><enable/><if>bridge1</if></opt6>" || return 1
+    "$REAL_XMLSTARLET" ed -L -m '/pfsense/bridges[2]/bridged' '/pfsense/bridges[1]' -d '/pfsense/bridges[2]' "$xml_file" || return 1
+    add_nic "$d/net" vtnet4 "02:00:00:00:00:44"
+    add_nic "$d/net" vtnet5 "02:00:00:00:00:55"
+    printf '%s\nconfirmed|1|b1b2c3d4|bridge1|02:00:00:00:00:44|02:00:00:00:00:55\n' "$RM_REC" > "$BRIDGES_FILE"
+    write_ctx "$RM_CTX
+ETH4_MAC='02:00:00:00:00:44'
+ETH5_MAC='02:00:00:00:00:55'
+BRIDGE0='ETH1,ETH2'"
+    run_ctx || return 1
+    if [ "$(xsel 'count(//bridges/bridged)' "$xml_file")" != "1" ] || [ "$(xsel 'count(//interfaces/opt6)' "$xml_file")" != "0" ] \
+        || [ "$(xsel '//bridges/bridged/bridgeif' "$xml_file")" != "bridge0" ] \
+        || [ "$(brf_items "$xml_file")" != "net.inet.ip.forwarding=1|admin forwarding
+$BRF_OWN_ITEMS" ] || [ "$(cat "$BRIDGES_FILE")" != "$RM_REC" ]; then
+        echo "t17l two bridges"; brf_items "$xml_file"; cat "$BRIDGES_FILE"; return 1
+    fi
+    # Reconciliation: removing + the same full tuple in XML -> confirmed (BRIDGE0 given: kept);
+    # removing + the same id with another pair -> stays removing with a WARN;
+    # removing + no bridge in XML + no live bridge -> dropped.
+    rm_sandbox t17m || return 1
+    printf 'removing|0|a1b2c3d4|bridge0|02:00:00:00:00:22|02:00:00:00:00:33\n' > "$BRIDGES_FILE"
+    write_ctx "$RM_CTX
+BRIDGE0='ETH1,ETH2'"
+    run_ctx || return 1
+    [ "$(cat "$BRIDGES_FILE")" = "$RM_REC" ] && [ "$(xsel 'count(//bridges/bridged)' "$xml_file")" = "1" ] || { echo "t17m back to confirmed"; cat "$BRIDGES_FILE"; return 1; }
+    rm_sandbox t17n || return 1
+    printf 'removing|0|a1b2c3d4|bridge0|02:00:00:00:00:22|02:00:00:00:00:44\n' > "$BRIDGES_FILE"
+    _x=$(file_md5 "$xml_file")
+    write_ctx "$RM_CTX"
+    run_ctx || return 1
+    if [ "$(cat "$BRIDGES_FILE")" != "removing|0|a1b2c3d4|bridge0|02:00:00:00:00:22|02:00:00:00:00:44" ] \
+        || [ "$(file_md5 "$xml_file")" != "$_x" ] || ! grep -q '\[WARN\].*removing.*BRIDGE0' "$LOG"; then
+        echo "t17n same id other pair"; cat "$BRIDGES_FILE"; grep WARN "$LOG"; return 1
+    fi
+    sandbox t17o || return 1
+    printf 'removing|0|a1b2c3d4|bridge0|02:00:00:00:00:22|02:00:00:00:00:33\n' > "$BRIDGES_FILE"
+    write_ctx "$RM_CTX"
+    run_ctx --early || return 1
+    [ ! -e "$BRIDGES_FILE" ] || { echo "t17o removing without bridge not dropped"; return 1; }
+}
+
+# ---------------------------------------------------------------- 18
+# One card of an own bridge swapped (contract v5 section 3): the transit record
+# transit|n|<new id>|bridgeif|<old pair> is written with the intent line of the new pair before
+# config.xml is written; SAVED -> confirmed new pair + transit; NOT_SAVED -> both gone, old confirmed
+# stays. Startup reconciliation: transit + the bridge with the new id and pair + a live bridge ->
+# kept; transit + the old bridge (commit not done) -> dropped; no live bridge -> dropped; an
+# interruption between the commit and the records -> confirmed new + transit. Both cards swapped and
+# an RSTP change write no transit; an RSTP change while a transit is open carries it to the new id;
+# another pair change while a transit is open writes none. The saved <stp> list pfcontext wrote may
+# name the old card's role; other per-member lists may not.
+SW_NEW='02:00:00:00:00:22|02:00:00:00:00:44'
+SW_OLD='02:00:00:00:00:22|02:00:00:00:00:33'
+sw_sandbox() {
+    rm_sandbox "$1" || return 1
+    add_nic "$d/net" vtnet3 "02:00:00:00:00:44"
+    add_nic "$d/net" vtnet4 "02:00:00:00:00:55"
+    add_live_bridge "$d/net" bridge0 vtnet1 vtnet2
+}
+sw_ctx() {
+    write_ctx "$RM_CTX
+ETH3_MAC='02:00:00:00:00:44'
+ETH4_MAC='02:00:00:00:00:55'
+BRIDGE0='$1'"
+    [ -z "${2:-}" ] || printf "BRIDGE0_RSTP='%s'\n" "$2" >> "$d/mnt/context.sh"
+}
+sw_id() { sed -n 's/^confirmed|0|\([0-9a-f]*\)|.*/\1/p' "$BRIDGES_FILE"; }
+t18() {
+    sw_sandbox t18a || return 1
+    sw_ctx 'ETH1,ETH3'
+    MOCK_SNAP_BRIDGES="$d/snap" run_ctx --early || return 1
+    _id=$(sw_id)
+    if [ -z "$_id" ] || [ "$_id" = "a1b2c3d4" ] \
+        || [ "$(cat "$BRIDGES_FILE")" != "confirmed|0|$_id|bridge0|$SW_NEW
+transit|0|$_id|bridge0|$SW_OLD" ] \
+        || [ "$(cat "$d/snap" 2>/dev/null)" != "$RM_REC
+intent|0|$_id|bridge0|$SW_NEW
+transit|0|$_id|bridge0|$SW_OLD" ] \
+        || [ "$(xsel "//bridges/bridged[descr='pfcontext BRIDGE0 #$_id']/members" "$xml_file")" != "opt1,opt4" ] \
+        || [ "$(xsel "//bridges/bridged[descr='pfcontext BRIDGE0 #$_id']/stp" "$xml_file")" != "opt1,opt4" ] \
+        || [ "$(xsel "//interfaces/opt4/if" "$xml_file")" != "vtnet3" ] \
+        || [ "$(xsel "count(//interfaces/opt2[if='vtnet2'])" "$xml_file")" != "1" ]; then
+        echo "t18a swap"; cat "$BRIDGES_FILE"; echo ---; cat "$d/snap" 2>/dev/null; grep -E 'WARN|Staged' "$LOG"; return 1
+    fi
+    # The live bridge is still there: the transit record is kept (nothing else changes).
+    _x=$(file_md5 "$xml_file"); _f=$(file_md5 "$BRIDGES_FILE")
+    run_ctx --early || return 1
+    rm_untouched t18a_keep "$_x" "$_f" || return 1
+    # No live bridge (after a reboot before the early run): dropped.
+    rm -f "$d/net/ifaces/bridge0"
+    run_ctx --early || return 1
+    [ "$(cat "$BRIDGES_FILE")" = "confirmed|0|$_id|bridge0|$SW_NEW" ] || { echo "t18a no live bridge"; cat "$BRIDGES_FILE"; return 1; }
+
+    # NOT_SAVED: intent and transit gone, the old confirmed line stays.
+    sw_sandbox t18b || return 1
+    sw_ctx 'ETH1,ETH3'
+    : > "$d/concurrent.trig"
+    MOCK_CONCURRENT_EDIT_XML="$d/concurrent.trig" PFCTX_MAX_RERUNS=0 run_ctx --early || true
+    [ "$(cat "$BRIDGES_FILE")" = "$RM_REC" ] || { echo "t18b NOT_SAVED"; cat "$BRIDGES_FILE"; return 1; }
+
+    # Both cards swapped / RSTP only: no transit.
+    for _k in both:ETH3,ETH4: rstp:ETH1,ETH2:NO; do
+        _kk="${_k%%:*}"; _r="${_k#*:}"; _b="${_r%%:*}"; _r="${_r#*:}"
+        sw_sandbox "t18c_$_kk" || return 1
+        sw_ctx "$_b" "$_r"
+        run_ctx --early || return 1
+        _p="$SW_OLD"; [ "$_kk" = "both" ] && _p='02:00:00:00:00:44|02:00:00:00:00:55'
+        if [ "$(count_lines "$BRIDGES_FILE")" -ne 1 ] || ! grep -qx "confirmed|0|[0-9a-f]\{8\}|bridge0|$_p" "$BRIDGES_FILE" \
+            || grep -q 'a1b2c3d4' "$BRIDGES_FILE"; then
+            echo "t18c_$_kk"; cat "$BRIDGES_FILE"; return 1
+        fi
+    done
+
+    # Reconciliation: the commit was not done (old bridge in config.xml) -> intent and transit dropped.
+    sw_sandbox t18d || return 1
+    printf '%s\nintent|0|0badc0de|bridge0|%s\ntransit|0|0badc0de|bridge0|%s\n' "$RM_REC" "$SW_NEW" "$SW_OLD" > "$BRIDGES_FILE"
+    sw_ctx 'ETH1,ETH2'
+    run_ctx --early || return 1
+    [ "$(cat "$BRIDGES_FILE")" = "$RM_REC" ] || { echo "t18d not committed"; cat "$BRIDGES_FILE"; return 1; }
+    # Interrupted between the commit and the records update -> confirmed new + transit.
+    sw_sandbox t18e || return 1
+    sw_ctx 'ETH1,ETH3'
+    run_ctx --early || return 1
+    _id=$(sw_id)
+    printf '%s\nintent|0|%s|bridge0|%s\ntransit|0|%s|bridge0|%s\n' "$RM_REC" "$_id" "$SW_NEW" "$_id" "$SW_OLD" > "$BRIDGES_FILE"
+    run_ctx --early || return 1
+    [ "$(cat "$BRIDGES_FILE")" = "confirmed|0|$_id|bridge0|$SW_NEW
+transit|0|$_id|bridge0|$SW_OLD" ] || { echo "t18e after commit"; cat "$BRIDGES_FILE"; return 1; }
+    # A transit whose old pair is not one card away from the saved pair is dropped.
+    printf 'confirmed|0|%s|bridge0|%s\ntransit|0|%s|bridge0|02:00:00:00:00:55|02:00:00:00:00:66\n' "$_id" "$SW_NEW" "$_id" > "$BRIDGES_FILE"
+    run_ctx --early || return 1
+    [ "$(cat "$BRIDGES_FILE")" = "confirmed|0|$_id|bridge0|$SW_NEW" ] || { echo "t18e bad transit"; cat "$BRIDGES_FILE"; return 1; }
+    # A transit line without the record of its bridge (no confirmed or intent line) is dropped.
+    printf 'transit|0|%s|bridge0|%s\n' "$_id" "$SW_OLD" > "$BRIDGES_FILE"
+    run_ctx --early || true
+    ! grep -q '^transit|' "$BRIDGES_FILE" 2>/dev/null || { echo "t18e transit without record"; cat "$BRIDGES_FILE"; return 1; }
+
+    # RSTP change while a transit is open: the transit follows the new id.
+    sw_sandbox t18f || return 1
+    sw_ctx 'ETH1,ETH3'
+    run_ctx --early || return 1
+    sw_ctx 'ETH1,ETH3' NO
+    run_ctx --early || return 1
+    _id=$(sw_id)
+    [ "$(cat "$BRIDGES_FILE")" = "confirmed|0|$_id|bridge0|$SW_NEW
+transit|0|$_id|bridge0|$SW_OLD" ] || { echo "t18f carry"; cat "$BRIDGES_FILE"; return 1; }
+    # Another pair change while a transit is open: no new transit, the old one goes.
+    sw_ctx 'ETH1,ETH4'
+    run_ctx --early || return 1
+    if [ "$(count_lines "$BRIDGES_FILE")" -ne 1 ] || ! grep -qx "confirmed|0|[0-9a-f]\{8\}|bridge0|02:00:00:00:00:22|02:00:00:00:00:55" "$BRIDGES_FILE"; then
+        echo "t18f second swap"; cat "$BRIDGES_FILE"; return 1
+    fi
+
+    # An admin per-member list (edge) naming the old card's role still refuses the swap.
+    sandbox t18g "$RM_IF" "$(printf '%s\n' "$RM_BR" | sed 's|<stp>opt1,opt2</stp>|<stp>opt1,opt2</stp><edge>opt2</edge>|')" || return 1
+    printf '%s\n' "$RM_REC" > "$BRIDGES_FILE"
+    add_nic "$d/net" vtnet3 "02:00:00:00:00:44"
+    sw_ctx 'ETH1,ETH3'
+    _x=$(file_md5 "$xml_file"); _f=$(file_md5 "$BRIDGES_FILE")
+    run_ctx --early || return 1
+    rm_untouched t18g "$_x" "$_f" || return 1
+    grep -q "\[WARN\].*BRIDGE0: bridge bridge0 references external role 'opt2'" "$LOG" || { echo "t18g WARN"; return 1; }
+}
+
 run_case 1  "Создание BRIDGE0 (RSTP=YES по умолчанию), владение 0644, без reload, sysctl только фильтрация моста, повтор UNCHANGED" t01
 run_case 2  "BRIDGEn_RSTP (NO/Yes/неверный->WARN+YES), сохранение optM, правил и прочих полей bridged" t02
 run_case 3  "Режим --early, откат intent при NOT_SAVED, сверка intent/confirmed при старте" t03
@@ -1402,13 +1784,15 @@ run_case 6  "Запреты на участнике: disabled, LAGG, VLAN, QinQ,
 run_case 7  "Запреты: адреса/DHCP/IPv6/track6/GW/VIP/DHCP-сервер/RA/маршрут, чужой descr=BRIDGE0, IP на optM, span/edge" t07
 run_case 8  "Чужие мосты, коллизия bridgeif (XML/live), чужая метка без записи/с другой парой MAC, снятие метки админом" t08
 run_case 9  "Резерв участников сохранённых мостов без BRIDGEn, порядок optN после остальных ролей, повторное использование opt7" t09
-run_case 10 "Нет BRIDGEn (ничего не удаляется) и пропавшая карта своего моста (WARN, XML/роли не трогаются)" t10
+run_case 10 "Пропавшая карта своего моста: WARN, без BRIDGEn мост не удаляется (XML/роли не трогаются); карта вернулась - удаляется" t10
 run_case 11 "Очистка BRIDGE* и NETWORK в _ctx_exec_rerun перед повторным чтением контекста" t11
 run_case 12 "Защита PFCTX_BRIDGES_FILE в _pfctx_ctl_vars и отказ при симлинке без порчи цели" t12
 run_case 13 "Блокер 1: выбор роли участника (ручной VLAN, противоречие if/spoofmac, роль без spoofmac -> отказ без правки)" t13
 run_case 14 "Блокер 2: неуникальный bridgeif и дубль записи владения -> отказ, чужой bridged не трогается" t14
 run_case 16 "Фильтрация на интерфейсе моста в config.xml: чужой мост/tunable админа - WARN, свои есть/одного нет, --early, PF_CONTEXT=NO, NETWORK, обновление без reload, повтор" t16
+run_case 17 "Удаление своего моста без BRIDGEn: bridged+optM+запись+свои tunables, роли остаются; BRIDGE0='', NETWORK, PF_CONTEXT, нечитаемый контекст; чужой/метка/intent; ссылки, поля optM, пара MAC, адрес; early, NOT_SAVED, два моста, сверка removing, повтор" t17
 run_case 15 "Блокер 3: ошибка чтения //bridges/bridged -> fail-closed (rc!=0, WARN, opt1 не получает IP)" t15
+run_case 18 "Замена одной карты своего моста: transit вместе с intent до записи config.xml, SAVED/NOT_SAVED, сверка transit при старте, замена обеих карт и RSTP без transit, перенос transit на новый id; список stp допускает роль старой карты" t18
 run_cases_wait
 
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"

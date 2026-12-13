@@ -1,0 +1,111 @@
+/*
+ * pfctxBridgeDestroy
+ *
+ * pfcontext: destroy the live device of an own bridge that ContextOnly has already removed from
+ * config.xml (stage 7, contract v5 section 1), with pfSense's native pfSense_interface_destroy(),
+ * then reload the firewall rules with filter_configure(). ContextOnly checks ownership (record
+ * line, member MAC pair, description, no address, config.xml generation) right before it runs
+ * this session; the session checks again what it can see itself and refuses otherwise. It never
+ * touches the member NICs (they stay up without an address), config.xml, sysctl or other devices.
+ *
+ * Inputs (environment):
+ *   PFCTX_BRIDGE_IF      - bridge device name (bridge<N>)
+ *   PFCTX_BRIDGE_N       - bridge index (0..10), for the log only
+ *   PFCTX_BRIDGE_ID      - 8-char lowercase hex ownership id, for the log only
+ *   PFCTX_BRIDGE_MEMBERS - the two expected live member devices, "dev1,dev2"
+ *   PFCTX_IFCONFIG_BIN   - optional path to ifconfig (default /sbin/ifconfig)
+ *
+ * Output: one sentinel line.
+ *   PFCTX_BRIDGE:ok               - destroyed, the device is gone, filter_configure() ran
+ *   PFCTX_BRIDGE:bad_request      - invalid input
+ *   PFCTX_BRIDGE:missing_api      - pfSense_interface_destroy() or filter_configure() is missing
+ *   PFCTX_BRIDGE:still_configured - config.xml still has a bridge with this bridgeif
+ *   PFCTX_BRIDGE:not_found        - no such device
+ *   PFCTX_BRIDGE:members_mismatch - the live members are not exactly PFCTX_BRIDGE_MEMBERS
+ *   PFCTX_BRIDGE:destroy_failed   - the device is still there after pfSense_interface_destroy()
+ * pfSense specifics: pfSense_interface_destroy() comes from the pfSense PHP module (the same call
+ * interface_bridge_configure() uses before it recreates a bridge); filter_configure() from filter.inc.
+ */
+
+$bridgeif = getenv('PFCTX_BRIDGE_IF');
+$expect_n = getenv('PFCTX_BRIDGE_N');
+$expect_id = getenv('PFCTX_BRIDGE_ID');
+$members_env = getenv('PFCTX_BRIDGE_MEMBERS');
+if (!is_string($bridgeif) || !preg_match('/^bridge[0-9]+$/', $bridgeif)
+    || !is_string($expect_n) || !preg_match('/^(?:[0-9]|10)$/', $expect_n)
+    || !is_string($expect_id) || !preg_match('/^[0-9a-f]{8}$/', $expect_id)
+    || !is_string($members_env) || !preg_match('/^[a-z][a-z0-9_.]*[0-9],[a-z][a-z0-9_.]*[0-9]$/', $members_env)) {
+	echo "PFCTX_BRIDGE:bad_request\n";
+	return;
+}
+$want_members = explode(',', $members_env);
+if ($want_members[0] === $want_members[1]) {
+	echo "PFCTX_BRIDGE:bad_request\n";
+	return;
+}
+
+$ifconfig_bin = getenv('PFCTX_IFCONFIG_BIN');
+if (!is_string($ifconfig_bin) || $ifconfig_bin === '') {
+	$ifconfig_bin = '/sbin/ifconfig';
+}
+
+require_once("config.inc");
+require_once("functions.inc");
+require_once("interfaces.inc");
+require_once("filter.inc");
+
+if (!function_exists('pfSense_interface_destroy') || !function_exists('filter_configure')) {
+	echo "PFCTX_BRIDGE:missing_api\n";
+	return;
+}
+
+/* The bridge must already be gone from config.xml: never destroy a configured bridge. */
+config_read_file(true);
+$bridges = config_get_path('bridges/bridged', []);
+if (is_array($bridges)) {
+	foreach ($bridges as $b) {
+		if (is_array($b) && isset($b['bridgeif']) && trim((string)$b['bridgeif']) === $bridgeif) {
+			echo "PFCTX_BRIDGE:still_configured\n";
+			return;
+		}
+	}
+}
+
+/* Live member devices of $bridgeif, or null when the device does not exist. */
+$live_members = function () use ($ifconfig_bin, $bridgeif) {
+	$out = [];
+	$rc = 1;
+	exec(escapeshellarg($ifconfig_bin) . " " . escapeshellarg($bridgeif) . " 2>/dev/null", $out, $rc);
+	if ($rc !== 0) {
+		return null;
+	}
+	$found = [];
+	foreach ($out as $line) {
+		if (preg_match('/^\s*member:\s+(\S+)/', $line, $m)) {
+			$found[] = $m[1];
+		}
+	}
+	return $found;
+};
+
+$before = $live_members();
+if ($before === null) {
+	echo "PFCTX_BRIDGE:not_found\n";
+	return;
+}
+sort($before);
+$want_sorted = $want_members;
+sort($want_sorted);
+if ($before !== $want_sorted) {
+	echo "PFCTX_BRIDGE:members_mismatch\n";
+	return;
+}
+
+pfSense_interface_destroy($bridgeif);
+if ($live_members() !== null) {
+	echo "PFCTX_BRIDGE:destroy_failed\n";
+	return;
+}
+
+filter_configure();
+echo "PFCTX_BRIDGE:ok\n";
