@@ -8,8 +8,8 @@ Statuses: **done** (released), **in progress**, **open** (known, not done), **pl
 
 | Item | State |
 | --- | --- |
-| Version | `0.6.1` (release `v0.6.1` from `main`); pre-releases are made from `builds`; update this row at every release |
-| Automated tests | 641 passed, 0 failed, 0 skipped (`FAIL_ON_SKIP=1 REQUIRE_REAL_XMLSTARLET=1 sh tests/run.sh`; Linux, mocked FreeBSD tools) |
+| Version | `0.7.0` (release `v0.7.0` from `main`); pre-releases are made from `builds`; update this row at every release |
+| Automated tests | 649 passed, 0 failed, 0 skipped (`FAIL_ON_SKIP=1 REQUIRE_REAL_XMLSTARLET=1 sh tests/run.sh`; Linux, mocked FreeBSD tools) |
 | Run on pfSense CE 2.9.2 | by version in [section 5](#5-verification-by-version); a bridge (`BRIDGEn`) was created on pfSense only at boot with RSTP `YES` (0.6.0 code); the whole test suite does not run there |
 | Not yet checked on pfSense | the open native checks in [section 3](#3-open-work-by-what-blocks-it) |
 
@@ -82,7 +82,6 @@ A native check is a run on pfSense of code that is implemented and covered by au
 
 ### 3.5 Not implemented
 
-- [ ] **Stage 7 (code done, unreleased; checked on pfSense except a NIC swap):** removing an own bridge by omitting `BRIDGEn` (session `pfctxBridgeDestroy`, record `removing`, filtering tunables reverted when no own bridge is left) and changing a running bridge in place (RSTP on/off, one member NIC swapped with record `transit`; both NICs still after a reboot). Contract v5 and code reviewed (Душнила APPROVE), full suite 649/0/0. Checked on CE 2.9.2 (section 5): removal with live destroy and filtering revert, RSTP off and on in place. Open: a one-NIC swap on pfSense (`ifconfig down/addm/stp/up/deletem`, needs a third NIC); failures and interruptions are covered only by the mocked tests.
 
 ### 3.6 Declined (decisions of the owner, 2026-12-08)
 
@@ -90,8 +89,9 @@ A native check is a run on pfSense of code that is implemented and covered by au
 - [declined] **OPT interfaces on a running VM (read from the code, not reproduced):** hot removal of a NIC deletes `optN` without the description and bridge guards of `iface-remap.sh`, firewall rules that reference it stay; a custom OPT description is reset to `OPTn` when the context has `IP`/`MASK` for that NIC. Would be reproduced in tests first.
 - [declined] **A NIC hot-added to a running VM stays unconfigured (seen once with 0.5.04; the planned fix would wait for the new NIC on the context disc).** The behaviour is listed in section 6.
 
-### 3.7 Closed in stages 1 and 2 (details in CHANGELOG and the git history)
+### 3.7 Closed in stages 1, 2 and 7 (details in CHANGELOG and the git history)
 
+- **Stage 7 is done (0.7.0):** removal of an own bridge by omitting `BRIDGEn` and in-place changes of a running bridge (RSTP, one member NIC), checked on pfSense CE 2.9.2 (section 5). Failures and interruptions of the live commands are covered by the mocked tests only.
 - **Stage 2 is done.** Its three open questions (`restartallwan` for an XML-only change, the `ResizeZfs` native check, the UFS growth hypothesis) are in 3.2.
 - **Stage 2, fewer processes and reads with the same behaviour:** the baseline is measured with `sh tests/measure_baseline.sh` (external calls for a first run / an unchanged run / one changed interface: 569 / 408 / 498 on 0.5.06; 378 / 256 / 324 on 0.5.07 after batched `xml` calls, cheaper logging, one lookup helper and one list of control variables; 384 / 262 / 330 now). Rejected on purpose: one `ifconfig` read per interface in `pfctx_net_apply_iface` (about 6 %, network core, no native check) and merging the `authorizedkeys` reads in `sync-conf.sh`.
 - **Stage 2, test maintenance:** assertions that passed by accident or skipped silently are fixed (one shared `run_case()`/`skip_case()`, a runner contract test, the stateful network mocks in `tests/lib_netmock.sh`, `test_config_concurrency.sh` case 17 without `/proc/locks`); tests for the shared lists added before the change.
@@ -103,7 +103,7 @@ A native check is a run on pfSense of code that is implemented and covered by au
 | --- | --- | --- |
 | 5 | Bridge design and validation (`BRIDGEn`): done in 0.5.13 | 1, 3, 4 |
 | 6 | Bridge creation, persistence, recovery: done in 0.5.13 | 5 |
-| 7 | Bridge removal and live (in-place) changes of members or RSTP: code done (unreleased), checked on pfSense except a NIC swap | 6 |
+| 7 | Bridge removal and live (in-place) changes of members or RSTP: done in 0.7.0 | 6 |
 | 8 | Integration tests on pfSense and OpenNebula (clean install, DNS change, interruption, hard reset, event bursts, missing ISO; the default gateway during boot) | 1–7 |
 | 9 | Alignment of the documentation with the code; check of install, upgrade, rollback and removal (the documentation of stage 10 is written with that stage) | 1–8 |
 | 10 | Aliases of network interfaces: the `ETHx_ALIASy_*` variables of OpenNebula (extra IPv4/IPv6 addresses on a NIC) as pfSense IP Alias virtual IPs. Today the context has no variable for them and `pfcontext-golden-image` refuses a template with virtual IPs. Design first: which `ETHx_ALIASy_*` variables are read, how an alias is matched to its NIC (by `ETHx_ALIASy_MAC` or by the parent index), removal of an alias that left the context, the early step, the golden image | 1–8 |
@@ -114,6 +114,8 @@ Stage 3 (`PF_CONTEXT`) is done in 0.5.09, stage 4 (`PF_CONTEXT_LOG_LEVEL`) in 0.
 
 Newest first. What a release changed is in [CHANGELOG.md](CHANGELOG.md); this section says what was run and where.
 
+- Automated tests on 0.7.0: 649 passed, 0 failed, 0 skipped.
+- pfSense CE 2.9.2, VM 185.120.79.172, the stage 7 build (numbered 0.6.1) with a third NIC `vtnet3` (VLAN 108, as `vtnet1`; `vtnet2` in VLAN 111) (2026-12-13): each context change started a run 3–5 s later, rc 0, no `WARN` or `ERROR`, the bridge never rebuilt and the `transit` record dropped each time. `BRIDGE0='ETH1,ETH2'` (RSTP) created `bridge0`; `ETH1,ETH3`: pfcontext gave `vtnet3` the role `opt4` by MAC and swapped the member in place ("addm vtnet3, stp vtnet3, up vtnet3, deletem vtnet2"; `vtnet3` was down), STP then put `vtnet3` in `alternate`/`discarding` (same VLAN as `vtnet1`); back to `ETH1,ETH2` with the new NIC up: "down vtnet2, addm vtnet2, stp vtnet2, up vtnet2, deletem vtnet3"; `BRIDGE0_RSTP='NO'` in place; `ETH3,ETH2` without STP: "deletem vtnet1, up vtnet3, addm vtnet3" (never more than two members); removing `BRIDGE0` removed the bridge, `opt3` and the tunables, destroyed `bridge0` and set `0/1` live. The old member NICs stayed up with their roles each time. Not run on pfSense: failures and interruptions of the live commands.
 - Automated tests on 0.6.1: 641 passed, 0 failed, 0 skipped.
 - pfSense CE 2.9.2, VM 185.120.79.172 (WAN, two more NICs, `BRIDGE0='ETH1,ETH2'`), a build of the 0.6.1 code (numbered 0.6.0) over 0.6.0 (2026-12-11): after the tunables set there by hand were removed and the defaults restored, a manual run wrote both tunables with the description `pfcontext bridge filtering` into `config.xml` and set the live values to `pfil_bridge=1`, `pfil_member=0`, without an interface reload, exit code 0; after a reboot pfSense had applied them from `config.xml`, the early step and the boot run found them in place, boot state `COMPLETED`, no errors or warnings. `pfcontext-golden-image --check` reported the two own items for removal (it also refused because a user rule references the bridge interface, as designed). Not run: the foreign-bridge and administrator cases, `--all`.
 - pfSense CE 2.9.2, VM 185.120.79.172, released 0.6.1 (2026-12-12): installed over the 0.6.1 code numbered 0.6.0 with `pkg-static add -f`; `config.xml`, SSH host key and web GUI certificate unchanged; a manual run found the bridge filtering tunables in place, exit code 0. Traffic through `BRIDGE0` from the owner's machine to a host behind the bridge (185.120.79.173): with a reject rule for TCP/22 and below it a pass rule for all IPv4 on the bridge interface (source and destination `any`), ping passed and SSH got "Connection refused" (rule counters on `bridge0` grew); with the pass rule removed, the default deny rule blocked the bridged traffic on `bridge0` (`filter.log`) and ping failed. Context `PFCTL` changed `1`→`0`→`1`: pfcontext disabled pf within 4 s and enabled it again on the next change.
