@@ -8,9 +8,9 @@ Statuses: **done** (released), **in progress**, **open** (known, not done), **pl
 
 | Item | State |
 | --- | --- |
-| Version | `0.7.0` (release `v0.7.0` from `main`); pre-releases are made from `builds`; update this row at every release |
-| Automated tests | 649 passed, 0 failed, 0 skipped (`FAIL_ON_SKIP=1 REQUIRE_REAL_XMLSTARLET=1 sh tests/run.sh`; Linux, mocked FreeBSD tools) |
-| Run on pfSense CE 2.9.2 | by version in [section 5](#5-verification-by-version); a bridge (`BRIDGEn`) was created on pfSense only at boot with RSTP `YES` (0.6.0 code); the whole test suite does not run there |
+| Version | `0.7.1` (release `v0.7.1` from `main`); pre-releases are made from `builds`; update this row at every release |
+| Automated tests | 651 passed, 0 failed, 0 skipped (`FAIL_ON_SKIP=1 REQUIRE_REAL_XMLSTARLET=1 sh tests/run.sh`; Linux, mocked FreeBSD tools; the same under `tests/emulate_pfsense_path.sh`); on pfSense CE 2.9.2: 650 passed, 0 failed, 1 skipped (no `fakeroot`) |
+| Run on pfSense CE 2.9.2 | by version in [section 5](#5-verification-by-version); the whole test suite runs there (`tests/README.md`) |
 | Not yet checked on pfSense | the open native checks in [section 3](#3-open-work-by-what-blocks-it) |
 
 ## 2. Done
@@ -114,6 +114,8 @@ Stage 3 (`PF_CONTEXT`) is done in 0.5.09, stage 4 (`PF_CONTEXT_LOG_LEVEL`) in 0.
 
 Newest first. What a release changed is in [CHANGELOG.md](CHANGELOG.md); this section says what was run and where.
 
+- Automated tests on 0.7.1: 651 passed, 0 failed, 0 skipped on Linux, the same under `tests/emulate_pfsense_path.sh`.
+- pfSense CE 2.9.2, VM 185.120.79.172, the 0.7.1 tree (2026-12-14): the whole test suite under `tests/emulate_pfsense_path.sh --guard-only`: 650 passed, 0 failed, 1 skipped (`test_packaging.sh` case 39, no `fakeroot`); the host check of `emulate_pfsense_path.sh` stayed silent (exit code 1 only because `FAIL_ON_SKIP=1` counts that skip); a separate check before and after the run found `config.xml`, `resolv.conf`, `resolvconf.conf`, `dhcpd.sh`, `radvd.conf`, `/root/.ssh/authorized_keys` and the SSH host key with unchanged modification times, and `/tmp/config.cache` (not in the host check) was never missing in a check every 0.5 s. The two 0.7.1 log changes were not run on pfSense outside the suite.
 - Automated tests on 0.7.0: 649 passed, 0 failed, 0 skipped.
 - pfSense CE 2.9.2, VM 185.120.79.172, the stage 7 build (numbered 0.6.1) with a third NIC `vtnet3` (VLAN 108, as `vtnet1`; `vtnet2` in VLAN 111) (2026-12-13): each context change started a run 3–5 s later, rc 0, no `WARN` or `ERROR`, the bridge never rebuilt and the `transit` record dropped each time. `BRIDGE0='ETH1,ETH2'` (RSTP) created `bridge0`; `ETH1,ETH3`: pfcontext gave `vtnet3` the role `opt4` by MAC and swapped the member in place ("addm vtnet3, stp vtnet3, up vtnet3, deletem vtnet2"; `vtnet3` was down), STP then put `vtnet3` in `alternate`/`discarding` (same VLAN as `vtnet1`); back to `ETH1,ETH2` with the new NIC up: "down vtnet2, addm vtnet2, stp vtnet2, up vtnet2, deletem vtnet3"; `BRIDGE0_RSTP='NO'` in place; `ETH3,ETH2` without STP: "deletem vtnet1, up vtnet3, addm vtnet3" (never more than two members); removing `BRIDGE0` removed the bridge, `opt3` and the tunables, destroyed `bridge0` and set `0/1` live. The old member NICs stayed up with their roles each time. Not run on pfSense: failures and interruptions of the live commands.
 - Automated tests on 0.6.1: 641 passed, 0 failed, 0 skipped.

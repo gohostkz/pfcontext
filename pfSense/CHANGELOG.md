@@ -2,9 +2,10 @@
 
 Short history of pfcontext. Versions 0.4.02–0.4.26 were experimental development builds without customer installations; upgrade compatibility is guaranteed only starting from the first published stable release.
 
-## [Unreleased]
+## [0.7.1] - 2026-12-14
 - The early step's log line no longer promises that the boot service applies the context when pfSense may stop at the interface assignment prompt first.
 - Without a `wan` role the skipped WAN `blockpriv`/`blockbogons` settings are logged at DEBUG, not as a warning.
+- The whole automated test suite now also runs on pfSense CE 2.9.2 itself, without touching the host (`tests/README.md`).
 
 ## [0.7.0] - 2026-12-13
 - Own bridges are removed when `BRIDGEn` is left out of the context (normal run and early step, context read in full): the bridge and its bridge interface are removed from `config.xml` in one write, and its record in `/etc/context.d/bridges` becomes `removing`; member roles and firewall rules stay. Nothing is removed, with one warning, for `BRIDGEn=''`, when the bridge interface or `bridgeN` is referenced in `config.xml`, when the bridge interface holds fields pfcontext does not write, when the live bridge has an IP address or when the member MACs do not match the record. A normal run destroys the live bridge through the new package file `etc/phpshellsessions/pfctxBridgeDestroy` (only with exactly the recorded members and its description) and then drops the record; while the record is `removing` each normal run retries this, and if a check or the destroy fails the live bridge and the record stay (one warning). When no own bridge is left, the filtering System Tunables of pfcontext are removed from `config.xml`; the live values go back to the pfSense default only when no tunable of the administrator is set and the live values are the ones pfcontext set (`1/0`, or `1/1` after a partial revert). Details: `CONTEXT.md` 3.6.

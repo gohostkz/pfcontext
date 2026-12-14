@@ -12,7 +12,7 @@ Ready packages are in [`packages/`](../packages/) and in the GitHub release asse
 
 ```sh
 pkg install -y xmlstarlet
-VERSION=0.7.0   # the version to install
+VERSION=0.7.1   # the version to install
 pkg add "https://github.com/gohostkz/pfcontext/releases/download/v${VERSION}/pfcontext-${VERSION}-freebsd16.pkg"
 ```
 
@@ -44,7 +44,7 @@ Start from a freshly installed pfSense without bridges `BRIDGEn` (see the limita
 ```sh
 pkg delete -y pfcontext     # skip if not installed
 pkg install -y xmlstarlet
-VERSION=0.7.0   # the version to install
+VERSION=0.7.1   # the version to install
 pkg add "https://github.com/gohostkz/pfcontext/releases/download/v${VERSION}/pfcontext-${VERSION}-freebsd16.pkg"
 ```
 
