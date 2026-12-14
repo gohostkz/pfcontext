@@ -286,7 +286,7 @@ Do not claim the absence of duplication without actually performing the analysis
 Apply these requirements to all subsequent pfcontext development stages.
 
 ## 21. Roles of the agents and the working cycle
-Work is done in the visible Herdr terminals (`hc ls`); no hidden or duplicate agent instances.
+Work is done in the visible Herdr terminals (`hc ls`); no hidden or duplicate agent instances. The one exception is read-only built-in subagents of the orchestrator (see "Built-in subagents" below).
 
 | Name | Role | Agent (Herdr terminal) | Duties |
 | --- | --- | --- | --- |
@@ -312,3 +312,14 @@ Rules:
 - A permission request of an agent (`blocked`): read the whole command first. A plain, clearly in-scope command can be allowed; a command that cannot be read with certainty (scripts rewriting files, compound `rm`) is declined and the agent is told to use the `Edit` tool and simple commands. A safety prompt is never bypassed and the permission mode of a session is never changed.
 - The orchestrator decides inside the agreed scope (ROADMAP stages, this file) and asks the user only for critical decisions: commits and pushes, version increases, anything outside the agreed scope, dangerous operations on real systems.
 - Reports to the user name the agents and what each did (for example: "Кулибин: tests 11-12; Душнила: review; Костыль: shared `run_case()`").
+
+### Division of work (owner's decision, 2026-12-14)
+- The orchestrator does not write code, tests included: diagnosis and every fix go to the developer who owns the file. The orchestrator keeps decomposition, acceptance, versions, release documents, commits and work on test VMs.
+- A developer runs only the suites of the files they changed; the whole suite runs once per round, by the orchestrator or the reviewer, never by several agents at once (parallel full runs overload the host and produce false failures).
+- While the orchestrator waits for a long run (a test VM, a full suite), the developers get the next independent task from a queue kept by the orchestrator (a plan for an open ROADMAP check, a flaky test, a documentation check); no agent stays idle while independent work exists.
+- The reviewer's "done" message is not the verdict: the orchestrator waits until the reviewer's status is no longer `working` and reads APPROVE or REQUEST_CHANGES on its screen.
+
+### Built-in subagents
+- The orchestrator may start built-in Claude Code subagents only for read-only work: searching code and logs (`Explore`, a light model), reading a long log or a web page and reporting the result (`general-purpose`, `web-fetch`).
+- A subagent changes no file, runs no test suite, never connects to a test VM and never commits; its report goes to the orchestrator, who names it in the report to the user.
+- A subagent never replaces the reviewer and never reviews: the final review stays with Душнила (fallback: Костыль, only for code they did not write).
