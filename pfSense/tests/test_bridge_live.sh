@@ -53,6 +53,30 @@ trap 'rm -rf "$TMPDIR_ROOT"' EXIT
 MOCK_BIN="$TMPDIR_ROOT/bin"
 mkdir -p "$MOCK_BIN"
 
+# Host guard (L2): pfSense files of the host that this suite must never create, remove or modify.
+# The listing, the size/mtime/ctime of every path and the entries newer than the suite start are
+# compared at the end; a difference is reported as a FAIL instead of a silent host leak. A pure read
+# cannot be seen this way, so every PHP run and the DNS reload are pinned to the sandbox below.
+# /tmp/config.cache is deliberately NOT guarded: pfSense itself rewrites it (an open web GUI on a public
+# WAN is enough - scanners), so it would fail every run without a test involved.
+HOST_GUARD_PATHS="/etc/inc /etc/version /etc/resolv.conf /etc/context.d /etc/ssh /cf/conf /var/etc
+/tmp/config.lock /tmp/dhcpd.sh /tmp/rules.debug /usr/local/sbin/pfSsh.php
+/usr/local/etc/rc.d/pfcontext.sh /var/log/context.log"
+# Print the fingerprint of the guarded host paths; $1 - stamp file, entries newer than it are listed.
+host_guard_fp() {
+    for _hgf in $HOST_GUARD_PATHS; do
+        if [ -e "$_hgf" ] || [ -L "$_hgf" ]; then
+            printf '%s %s\n' "$_hgf" "$(stat -c '%s.%Y.%Z' "$_hgf" 2>/dev/null || stat -f '%z.%m.%c' "$_hgf" 2>/dev/null || echo '?')"
+            [ -d "$_hgf" ] || continue
+            find "$_hgf" -newer "$1" -print 2>/dev/null | head -n 20
+        else
+            printf '%s absent\n' "$_hgf"
+        fi
+    done
+}
+: > "$TMPDIR_ROOT/host.guard.start"
+host_guard_fp "$TMPDIR_ROOT/host.guard.start" > "$TMPDIR_ROOT/host.guard.before"
+
 netmock_install "$MOCK_BIN"
 
 # Extend ifconfig mock:
@@ -173,7 +197,10 @@ exec "$REAL_XMLSTARLET" "\$@"
 EOF
 cat > "$MOCK_BIN/php" <<EOF
 #!/bin/sh
-exec "$PHP_REAL" "\$@"
+# -n: no php.ini of the host, so no auto_prepend_file (pfSense's config.inc on /tmp/config.cache), no
+# include_path entry /etc/inc and no pfSense PHP extension. Production php calls (hash, bcrypt) need
+# no extension, and the sandbox sessions get their stubs from their own include path.
+exec "$PHP_REAL" -n -d auto_prepend_file= -d auto_append_file= "\$@"
 EOF
 cat > "$MOCK_BIN/$T_LOCK_TOOL" <<EOF
 #!/bin/sh
@@ -245,6 +272,13 @@ cat > "$MOCK_BIN/dns-reload" <<'EOF'
 #!/bin/sh
 exit 0
 EOF
+# Tripwire for the pfSense DNS reload through /etc/inc: if PFCTX_DNS_RELOAD_CMD is ever missing, the
+# reload must not reach the host's PHP API; it fails loudly and records the call.
+cat > "$MOCK_BIN/dns-php-tripwire" <<'EOF'
+#!/bin/sh
+printf '%s\n' "FORBIDDEN dns php tripwire $*" >> "${FORBIDDEN_OPS_LOG:-/dev/null}"
+exit 1
+EOF
 cat > "$MOCK_BIN/sysctl" <<'EOF'
 #!/bin/sh
 # Bridge filtering tunables are stateful (MOCK_SYSCTL_DIR, defaults pfil_bridge=0, pfil_member=1):
@@ -283,7 +317,7 @@ EOF
 # config.xml matches it (e.g. the new members after a committed swap).
 cat > "$MOCK_BIN/netstat" <<'EOF'
 #!/bin/sh
-PATH="/usr/bin:/bin"
+PATH="${T_SYS_PATH:-/usr/bin:/bin}"
 if [ -n "${MOCK_POST_RELOAD_HOOK:-}" ] && [ -f "$MOCK_POST_RELOAD_HOOK" ] \
     && [ -n "${MOCK_XML_FILE:-}" ] && [ -f "$MOCK_XML_FILE" ] \
     && if [ -n "${MOCK_POST_RELOAD_MATCH:-}" ]; then grep -q "$MOCK_POST_RELOAD_MATCH" "$MOCK_XML_FILE"; \
@@ -412,6 +446,7 @@ sandbox() {
         PFCTX_BOOTING_FILE="$d/booting" PFCTX_VAR_ETC_DIR="$d/var_etc" PFCTX_RESOLV_CONF="$d/resolv.conf" \
         PFCTX_DNS_PENDING_FILE="$d/pfcontext.dns.pending" PFCTX_APPLY_PENDING_FILE="$d/pfcontext.apply.pending" \
         PFCTX_DNS_RELOAD_CMD="$MOCK_BIN/dns-reload" PFCTX_PF_PID_FILE="$d/pfctlcontext.pid" \
+        PFCTX_PFSENSE_INC_DIR="$d/pfsense_inc_absent" PFCTX_DNS_PHP_BIN="$MOCK_BIN/dns-php-tripwire" \
         AUTHORIZED_KEYS_FILE="$d/authorized_keys" MOCK_XML_FILE="$xml_file" MOCK_NET_DIR="$d/net" \
         MOCK_HOSTNAME_FILE="$d/net/hostname" MOCK_ROUTES_FILE="$d/net/routes" MOCK_PFCTL_STATE_FILE="$d/pfctl.state" \
         IFACE_LOG="$d/iface.log" ROUTE_LOG="$d/route.log" SYSCTL_LOG="$d/sysctl.log" \
@@ -422,7 +457,7 @@ sandbox() {
     mkdir -p "$d/sysctl"
     unset MOCK_SYSCTL_FAIL 2>/dev/null || true
     export MOCK_SYSCTL_DIR="$d/sysctl"
-    netmock_patch_tree "$d" "$SRC_DIR" "$CONTEXT_ONLY" "$MOCK_BIN" "$MOCK_BIN:/usr/bin:/bin" || return 1
+    netmock_patch_tree "$d" "$SRC_DIR" "$CONTEXT_ONLY" "$MOCK_BIN" "$MOCK_BIN:$T_SYS_PATH" || return 1
 }
 
 write_ctx() { printf '%s\n' "$1" > "$d/mnt/context.sh"; }
@@ -572,7 +607,9 @@ ETH0_TYPE='lan'
 ETH1_MAC='02:00:00:00:00:22'
 ETH2_MAC='02:00:00:00:00:33'
 BRIDGE0='ETH1,ETH2'"
-    PFCTX_MAX_RERUNS=0 MOCK_POST_RELOAD_HOOK="$d/hook.trig" MOCK_POST_RELOAD_ACTION="edit_xml" run_ctx || return 1
+    export PFCTX_MAX_RERUNS=0 MOCK_POST_RELOAD_HOOK="$d/hook.trig" MOCK_POST_RELOAD_ACTION="edit_xml"
+    run_ctx || { unset PFCTX_MAX_RERUNS MOCK_POST_RELOAD_HOOK MOCK_POST_RELOAD_ACTION; return 1; }
+    unset PFCTX_MAX_RERUNS MOCK_POST_RELOAD_HOOK MOCK_POST_RELOAD_ACTION
     if [ "$(count_lines "$BR_CREATE_LOG")" -ne 0 ] \
         || [ "$(count_lines "$IFACE_LOG")" -ne 0 ] \
         || ! grep -q '\[WARN\].*generation' "$LOG"; then
@@ -594,7 +631,9 @@ ETH0_TYPE='lan'
 ETH1_MAC='02:00:00:00:00:22'
 ETH2_MAC='02:00:00:00:00:33'
 BRIDGE0='ETH1,ETH2'"
-    PFCTX_MAX_RERUNS=0 MOCK_POST_RELOAD_HOOK="$d/hook.trig" MOCK_POST_RELOAD_ACTION="swap_mac" run_ctx || return 1
+    export PFCTX_MAX_RERUNS=0 MOCK_POST_RELOAD_HOOK="$d/hook.trig" MOCK_POST_RELOAD_ACTION="swap_mac"
+    run_ctx || { unset PFCTX_MAX_RERUNS MOCK_POST_RELOAD_HOOK MOCK_POST_RELOAD_ACTION; return 1; }
+    unset PFCTX_MAX_RERUNS MOCK_POST_RELOAD_HOOK MOCK_POST_RELOAD_ACTION
     if [ "$(count_lines "$BR_CREATE_LOG")" -ne 0 ] \
         || [ "$(count_lines "$IFACE_LOG")" -ne 0 ] \
         || ! grep -q '\[WARN\].*BRIDGE0' "$LOG"; then
@@ -612,7 +651,9 @@ ETH0_TYPE='lan'
 ETH1_MAC='02:00:00:00:00:22'
 ETH2_MAC='02:00:00:00:00:33'
 BRIDGE0='ETH1,ETH2'"
-    PFCTX_MAX_RERUNS=0 MOCK_POST_RELOAD_HOOK="$d/hook.trig" MOCK_POST_RELOAD_ACTION="foreign_live_br" run_ctx || return 1
+    export PFCTX_MAX_RERUNS=0 MOCK_POST_RELOAD_HOOK="$d/hook.trig" MOCK_POST_RELOAD_ACTION="foreign_live_br"
+    run_ctx || { unset PFCTX_MAX_RERUNS MOCK_POST_RELOAD_HOOK MOCK_POST_RELOAD_ACTION; return 1; }
+    unset PFCTX_MAX_RERUNS MOCK_POST_RELOAD_HOOK MOCK_POST_RELOAD_ACTION
     if [ "$(count_lines "$BR_CREATE_LOG")" -ne 0 ] \
         || [ "$(count_lines "$IFACE_LOG")" -ne 0 ] \
         || ! grep -q '\[WARN\].*bridge7' "$LOG"; then
@@ -636,7 +677,9 @@ ETH2_MAC='02:00:00:00:00:33'
 BRIDGE0='ETH1,ETH2'
 RC_RELOAD_IFACE='YES'"
     _rc=0
-    MOCK_RELOAD_FAIL=1 run_ctx || _rc=$?
+    export MOCK_RELOAD_FAIL=1
+    run_ctx || _rc=$?
+    unset MOCK_RELOAD_FAIL
     if [ "$_rc" -eq 0 ] || [ "$(count_lines "$BR_CREATE_LOG")" -ne 0 ]; then
         echo "t06a created bridge despite failed reload (rc=$_rc)"; return 1
     fi
@@ -652,7 +695,9 @@ ETH0_TYPE='lan'
 ETH1_MAC='02:00:00:00:00:22'
 ETH2_MAC='02:00:00:00:00:33'
 BRIDGE0='ETH1,ETH2'"
-    PFCTX_MAX_RERUNS=0 MOCK_POST_RELOAD_HOOK="$d/hook.trig" MOCK_POST_RELOAD_ACTION="stale_pending" run_ctx || return 1
+    export PFCTX_MAX_RERUNS=0 MOCK_POST_RELOAD_HOOK="$d/hook.trig" MOCK_POST_RELOAD_ACTION="stale_pending"
+    run_ctx || { unset PFCTX_MAX_RERUNS MOCK_POST_RELOAD_HOOK MOCK_POST_RELOAD_ACTION; return 1; }
+    unset PFCTX_MAX_RERUNS MOCK_POST_RELOAD_HOOK MOCK_POST_RELOAD_ACTION
     if [ "$(count_lines "$BR_CREATE_LOG")" -ne 0 ] \
         || ! grep -q '\[WARN\].*pending' "$LOG"; then
         echo "t06b created bridge despite pending reload marker"; return 1
@@ -674,7 +719,9 @@ ETH1_MAC='02:00:00:00:00:22'
 ETH2_MAC='02:00:00:00:00:33'
 BRIDGE0='ETH1,ETH2'"
     _rc=0
-    MOCK_BR_CREATE_FAIL=1 run_ctx || _rc=$?
+    export MOCK_BR_CREATE_FAIL=1
+    run_ctx || _rc=$?
+    unset MOCK_BR_CREATE_FAIL
     if [ "$_rc" -eq 0 ] \
         || [ "$(xsel '//bridges/bridged[1]/bridgeif' "$xml_file")" != "bridge0" ] \
         || ! grep -q '^confirmed|0|' "$BRIDGES_FILE" \
@@ -694,7 +741,9 @@ ETH1_MAC='02:00:00:00:00:22'
 ETH2_MAC='02:00:00:00:00:33'
 BRIDGE0='ETH1,ETH2'"
     _rc=0
-    MOCK_BR_CREATE_PARTIAL=1 run_ctx || _rc=$?
+    export MOCK_BR_CREATE_PARTIAL=1
+    run_ctx || _rc=$?
+    unset MOCK_BR_CREATE_PARTIAL
     if [ "$_rc" -eq 0 ] \
         || [ "$(xsel '//bridges/bridged[1]/bridgeif' "$xml_file")" != "bridge0" ] \
         || ! grep -q '\[WARN\].*BRIDGE0.*reboot' "$LOG" \
@@ -773,11 +822,11 @@ EOF
 function filter_configure() { $GLOBALS['__calls'][] = 'filter_configure'; return 0; }
 EOF
     # shellcheck disable=SC2016 # Literal PHP variable name inside single-quoted printf.
-    { printf '<?php\nset_include_path(%s . PATH_SEPARATOR . get_include_path());\n' "'$_d/inc'"; cat "$BRIDGE_PHP"; printf '\necho "CALLS=" . implode(",", $GLOBALS["__calls"]) . "\\n";\n'; } > "$_d/run.php"
+    { printf '<?php\nset_include_path(%s . PATH_SEPARATOR . get_include_path());\nif (function_exists("config_read_file") || function_exists("config_get_path") || function_exists("mwexec") || function_exists("does_interface_exist") || function_exists("interface_bridge_configure") || function_exists("filter_configure")) { echo "STUB_CONFLICT\\n"; exit(2); }\n' "'$_d/inc'"; cat "$BRIDGE_PHP"; printf '\necho "CALLS=" . implode(",", $GLOBALS["__calls"]) . "\\n";\n'; } > "$_d/run.php"
 
     # (a) void-return, bridge created with both members -> PFCTX_BRIDGE:ok
     mkdir -p "$_d/s1"
-    _out=$(STUB_STATE_DIR="$_d/s1" PFCTX_IFCONFIG_BIN="$_d/ifconfig" PFCTX_BRIDGE_IF=bridge0 PFCTX_BRIDGE_N=0 PFCTX_BRIDGE_ID=a1b2c3d4 "$PHP_REAL" "$_d/run.php" 2>&1) || return 1
+    _out=$(STUB_STATE_DIR="$_d/s1" PFCTX_IFCONFIG_BIN="$_d/ifconfig" PFCTX_BRIDGE_IF=bridge0 PFCTX_BRIDGE_N=0 PFCTX_BRIDGE_ID=a1b2c3d4 "$PHP_REAL" -n "$_d/run.php" 2>&1) || return 1
     if ! printf '%s\n' "$_out" | grep -qx 'PFCTX_BRIDGE:ok' \
         || ! printf '%s\n' "$_out" | grep -q 'CALLS=config_read_file,interface_bridge_configure:bridge0,mwexec:.*ifconfig.*bridge0.* up,filter_configure'; then
         echo "t08a void-return happy path mismatch: $_out"; return 1
@@ -785,7 +834,7 @@ EOF
 
     # (b) void-return, bridge NOT created -> PFCTX_BRIDGE:configure_failed (no filter_configure)
     mkdir -p "$_d/s2"
-    _out_f=$(STUB_STATE_DIR="$_d/s2" STUB_CREATE_FAIL=1 PFCTX_IFCONFIG_BIN="$_d/ifconfig" PFCTX_BRIDGE_IF=bridge0 PFCTX_BRIDGE_N=0 PFCTX_BRIDGE_ID=a1b2c3d4 "$PHP_REAL" "$_d/run.php" 2>&1) || return 1
+    _out_f=$(STUB_STATE_DIR="$_d/s2" STUB_CREATE_FAIL=1 PFCTX_IFCONFIG_BIN="$_d/ifconfig" PFCTX_BRIDGE_IF=bridge0 PFCTX_BRIDGE_N=0 PFCTX_BRIDGE_ID=a1b2c3d4 "$PHP_REAL" -n "$_d/run.php" 2>&1) || return 1
     if ! printf '%s\n' "$_out_f" | grep -qx 'PFCTX_BRIDGE:configure_failed' \
         || printf '%s\n' "$_out_f" | grep -q 'filter_configure'; then
         echo "t08b void-return missing bridge mismatch: $_out_f"; return 1
@@ -793,26 +842,26 @@ EOF
 
     # (c) void-return, bridge created with only 1 member -> PFCTX_BRIDGE:configure_failed
     mkdir -p "$_d/s3"
-    _out_m=$(STUB_STATE_DIR="$_d/s3" STUB_ONE_MEMBER=1 PFCTX_IFCONFIG_BIN="$_d/ifconfig" PFCTX_BRIDGE_IF=bridge0 PFCTX_BRIDGE_N=0 PFCTX_BRIDGE_ID=a1b2c3d4 "$PHP_REAL" "$_d/run.php" 2>&1) || return 1
+    _out_m=$(STUB_STATE_DIR="$_d/s3" STUB_ONE_MEMBER=1 PFCTX_IFCONFIG_BIN="$_d/ifconfig" PFCTX_BRIDGE_IF=bridge0 PFCTX_BRIDGE_N=0 PFCTX_BRIDGE_ID=a1b2c3d4 "$PHP_REAL" -n "$_d/run.php" 2>&1) || return 1
     if ! printf '%s\n' "$_out_m" | grep -qx 'PFCTX_BRIDGE:configure_failed' \
         || printf '%s\n' "$_out_m" | grep -q 'filter_configure'; then
         echo "t08c void-return incomplete members mismatch: $_out_m"; return 1
     fi
 
     mkdir -p "$_d/s4"
-    _out2=$(STUB_STATE_DIR="$_d/s4" STUB_EXISTS=1 PFCTX_IFCONFIG_BIN="$_d/ifconfig" PFCTX_BRIDGE_IF=bridge0 PFCTX_BRIDGE_N=0 PFCTX_BRIDGE_ID=a1b2c3d4 "$PHP_REAL" "$_d/run.php" 2>&1) || return 1
+    _out2=$(STUB_STATE_DIR="$_d/s4" STUB_EXISTS=1 PFCTX_IFCONFIG_BIN="$_d/ifconfig" PFCTX_BRIDGE_IF=bridge0 PFCTX_BRIDGE_N=0 PFCTX_BRIDGE_ID=a1b2c3d4 "$PHP_REAL" -n "$_d/run.php" 2>&1) || return 1
     if ! printf '%s\n' "$_out2" | grep -qx 'PFCTX_BRIDGE:already_exists' \
         || printf '%s\n' "$_out2" | grep -q 'interface_bridge_configure'; then
         echo "t08 already_exists still called configure: $_out2"; return 1
     fi
 
-    _out3=$(STUB_STATE_DIR="$_d/s4" PFCTX_IFCONFIG_BIN="$_d/ifconfig" PFCTX_BRIDGE_IF=bridge0 PFCTX_BRIDGE_N=0 PFCTX_BRIDGE_ID=deadbeef "$PHP_REAL" "$_d/run.php" 2>&1) || return 1
+    _out3=$(STUB_STATE_DIR="$_d/s4" PFCTX_IFCONFIG_BIN="$_d/ifconfig" PFCTX_BRIDGE_IF=bridge0 PFCTX_BRIDGE_N=0 PFCTX_BRIDGE_ID=deadbeef "$PHP_REAL" -n "$_d/run.php" 2>&1) || return 1
     if ! printf '%s\n' "$_out3" | grep -qx 'PFCTX_BRIDGE:not_found' \
         || printf '%s\n' "$_out3" | grep -q 'interface_bridge_configure'; then
         echo "t08 wrong id still called configure: $_out3"; return 1
     fi
 
-    _out4=$(STUB_STATE_DIR="$_d/s4" PFCTX_IFCONFIG_BIN="$_d/ifconfig" PFCTX_BRIDGE_IF='bad;if' PFCTX_BRIDGE_N=0 PFCTX_BRIDGE_ID=a1b2c3d4 "$PHP_REAL" "$_d/run.php" 2>&1) || return 1
+    _out4=$(STUB_STATE_DIR="$_d/s4" PFCTX_IFCONFIG_BIN="$_d/ifconfig" PFCTX_BRIDGE_IF='bad;if' PFCTX_BRIDGE_N=0 PFCTX_BRIDGE_ID=a1b2c3d4 "$PHP_REAL" -n "$_d/run.php" 2>&1) || return 1
     if ! printf '%s\n' "$_out4" | grep -qx 'PFCTX_BRIDGE:bad_request' \
         || printf '%s\n' "$_out4" | grep -q 'interface_bridge_configure'; then
         echo "t08 bad_request still called configure: $_out4"; return 1
@@ -852,12 +901,12 @@ BRIDGE0='ETH1,ETH2'"
 t10() {
     [ -f "$BRIDGE_PHP" ] || { echo "t10 missing $BRIDGE_PHP"; return 1; }
     { printf '<?php\n'; cat "$BRIDGE_PHP"; } > "$TMPDIR_ROOT/t10.php"
-    "$PHP_REAL" -l "$TMPDIR_ROOT/t10.php" >/dev/null 2>&1 || { echo "t10 php -l failed"; return 1; }
+    "$PHP_REAL" -n -l "$TMPDIR_ROOT/t10.php" >/dev/null 2>&1 || { echo "t10 php -l failed"; return 1; }
     grep -q 'etc/phpshellsessions/pfctxBridgeCreate' "$BUILD_PKG" || { echo "t10 missing in build-package.sh"; return 1; }
     grep -q '/etc/phpshellsessions/pfctxBridgeCreate' "$TEST_PKG" || { echo "t10 missing in test_packaging.sh"; return 1; }
     [ -f "$DESTROY_PHP" ] || { echo "t10 missing $DESTROY_PHP"; return 1; }
     { printf '<?php\n'; cat "$DESTROY_PHP"; } > "$TMPDIR_ROOT/t10d.php"
-    "$PHP_REAL" -l "$TMPDIR_ROOT/t10d.php" >/dev/null 2>&1 || { echo "t10 php -l pfctxBridgeDestroy failed"; return 1; }
+    "$PHP_REAL" -n -l "$TMPDIR_ROOT/t10d.php" >/dev/null 2>&1 || { echo "t10 php -l pfctxBridgeDestroy failed"; return 1; }
     grep -q 'etc/phpshellsessions/pfctxBridgeDestroy' "$BUILD_PKG" || { echo "t10 pfctxBridgeDestroy missing in build-package.sh"; return 1; }
     grep -q '/etc/phpshellsessions/pfctxBridgeDestroy' "$TEST_PKG" || { echo "t10 pfctxBridgeDestroy missing in test_packaging.sh"; return 1; }
 }
@@ -1088,8 +1137,8 @@ t12() {
         write_ctx "$RM_CTX"
         _rc=0
         case "$_k" in
-            fail) MOCK_BR_DESTROY_FAIL=1 PFCTX_MAX_RERUNS=0 run_ctx || _rc=$? ;;
-            keep) MOCK_BR_DESTROY_KEEP=1 PFCTX_MAX_RERUNS=0 run_ctx || _rc=$? ;;
+            fail) export MOCK_BR_DESTROY_FAIL=1 PFCTX_MAX_RERUNS=0; run_ctx || _rc=$?; unset MOCK_BR_DESTROY_FAIL PFCTX_MAX_RERUNS ;;
+            keep) export MOCK_BR_DESTROY_KEEP=1 PFCTX_MAX_RERUNS=0; run_ctx || _rc=$?; unset MOCK_BR_DESTROY_KEEP PFCTX_MAX_RERUNS ;;
         esac
         if [ "$_rc" -eq 0 ] || [ ! -f "$d/net/ifaces/bridge0" ] \
             || [ "$(xsel 'count(//bridges/bridged)' "$xml_file")" != "0" ] \
@@ -1119,7 +1168,9 @@ t12() {
     rm_live_sandbox t12f || return 1
     printf '2\n' > "$d/hook.trig"
     write_ctx "$RM_CTX"
-    PFCTX_MAX_RERUNS=0 MOCK_POST_RELOAD_NOBR=1 MOCK_POST_RELOAD_HOOK="$d/hook.trig" MOCK_POST_RELOAD_ACTION="edit_xml" run_ctx || true
+    export PFCTX_MAX_RERUNS=0 MOCK_POST_RELOAD_NOBR=1 MOCK_POST_RELOAD_HOOK="$d/hook.trig" MOCK_POST_RELOAD_ACTION="edit_xml"
+    run_ctx || true
+    unset PFCTX_MAX_RERUNS MOCK_POST_RELOAD_NOBR MOCK_POST_RELOAD_HOOK MOCK_POST_RELOAD_ACTION
     if [ "$(count_lines "$BR_DESTROY_LOG")" -ne 0 ] || [ ! -f "$d/net/ifaces/bridge0" ] || [ "$(cat "$BRIDGES_FILE")" != "$RM_REMOVING" ] \
         || ! grep -q '\[WARN\].*config.xml generation changed after commit; skipping live bridge removal' "$LOG" \
         || grep -q 'right before removing live bridge' "$LOG"; then
@@ -1129,7 +1180,9 @@ t12() {
     rm_live_sandbox t12n || return 1
     : > "$d/ifc.trig"
     write_ctx "$RM_CTX"
-    PFCTX_MAX_RERUNS=0 MOCK_IFC_HOOK="$d/ifc.trig" run_ctx || true
+    export PFCTX_MAX_RERUNS=0 MOCK_IFC_HOOK="$d/ifc.trig"
+    run_ctx || true
+    unset PFCTX_MAX_RERUNS MOCK_IFC_HOOK
     if [ "$(count_lines "$BR_DESTROY_LOG")" -ne 0 ] || [ ! -f "$d/net/ifaces/bridge0" ] || [ -e "$d/ifc.trig" ] \
         || [ "$(cat "$BRIDGES_FILE")" != "$RM_REMOVING" ] \
         || ! grep -q '\[WARN\].*config.xml generation changed right before removing live bridge BRIDGE0 (bridge0)' "$LOG"; then
@@ -1276,13 +1329,16 @@ if (getenv('STUB_NO_FILTER') !== '1') {
 }
 EOF
     # shellcheck disable=SC2016 # Literal PHP variable name inside single-quoted printf.
-    { printf '<?php\nset_include_path(%s . PATH_SEPARATOR . get_include_path());\n' "'$_d/inc'"; cat "$DESTROY_PHP"; printf '\necho "CALLS=" . implode(",", $GLOBALS["__calls"]) . "\\n";\n'; } > "$_d/run.php"
+    { printf '<?php\nset_include_path(%s . PATH_SEPARATOR . get_include_path());\nif (function_exists("config_read_file") || function_exists("config_get_path") || function_exists("pfSense_interface_destroy") || function_exists("filter_configure")) { echo "STUB_CONFLICT\\n"; exit(2); }\n' "'$_d/inc'"; cat "$DESTROY_PHP"; printf '\necho "CALLS=" . implode(",", $GLOBALS["__calls"]) . "\\n";\n'; } > "$_d/run.php"
     # Run the session. Args: $1 - state dir, then VAR=value stub settings. Output: session output.
+    # php -n skips the pfSense ini/extension, so the stubbed pfSense functions below are the only
+    # definitions (no redeclaration fatal against the real pfSense PHP module); the run.php guard
+    # exits with STUB_CONFLICT instead if a stub name is already taken.
     t13_run() {
         _t13s="$_d/$1"; shift
         rm -rf "$_t13s"; mkdir -p "$_t13s"
         env STUB_STATE_DIR="$_t13s" PFCTX_IFCONFIG_BIN="$_d/ifconfig" PFCTX_BRIDGE_IF=bridge0 PFCTX_BRIDGE_N=0 \
-            PFCTX_BRIDGE_ID=a1b2c3d4 PFCTX_BRIDGE_MEMBERS=vtnet1,vtnet2 "$@" "$PHP_REAL" "$_d/run.php" 2>&1
+            PFCTX_BRIDGE_ID=a1b2c3d4 PFCTX_BRIDGE_MEMBERS=vtnet1,vtnet2 "$@" "$PHP_REAL" -n "$_d/run.php" 2>&1
     }
     _out=$(t13_run s1)
     if ! printf '%s\n' "$_out" | grep -qx 'PFCTX_BRIDGE:ok' \
@@ -1475,11 +1531,15 @@ t15() {
         # The planner already refuses an address on the bridge or the new card in a live bridge; these
         # two appear after the reload, right before the live step.
         if [ "$_k" = "foreign_member" ]; then
-            MOCK_POST_RELOAD_HOOK="$d/hook.trig" MOCK_POST_RELOAD_MATCH='<members>opt1,opt4</members>' \
-                MOCK_POST_RELOAD_ACTION=foreign_live_br MOCK_FOREIGN_DEV=vtnet3 run_ctx || { echo "t15_$_k rc"; return 1; }
+            export MOCK_POST_RELOAD_HOOK="$d/hook.trig" MOCK_POST_RELOAD_MATCH='<members>opt1,opt4</members>' \
+                MOCK_POST_RELOAD_ACTION=foreign_live_br MOCK_FOREIGN_DEV=vtnet3
+            run_ctx || { unset MOCK_POST_RELOAD_HOOK MOCK_POST_RELOAD_MATCH MOCK_POST_RELOAD_ACTION MOCK_FOREIGN_DEV; echo "t15_$_k rc"; return 1; }
+            unset MOCK_POST_RELOAD_HOOK MOCK_POST_RELOAD_MATCH MOCK_POST_RELOAD_ACTION MOCK_FOREIGN_DEV
         elif [ "$_k" = "ip" ]; then
-            MOCK_POST_RELOAD_HOOK="$d/hook.trig" MOCK_POST_RELOAD_MATCH='<members>opt1,opt4</members>' \
-                MOCK_POST_RELOAD_ACTION=bridge_ip run_ctx || { echo "t15_$_k rc"; return 1; }
+            export MOCK_POST_RELOAD_HOOK="$d/hook.trig" MOCK_POST_RELOAD_MATCH='<members>opt1,opt4</members>' \
+                MOCK_POST_RELOAD_ACTION=bridge_ip
+            run_ctx || { unset MOCK_POST_RELOAD_HOOK MOCK_POST_RELOAD_MATCH MOCK_POST_RELOAD_ACTION; echo "t15_$_k rc"; return 1; }
+            unset MOCK_POST_RELOAD_HOOK MOCK_POST_RELOAD_MATCH MOCK_POST_RELOAD_ACTION
         else
             run_ctx || { echo "t15_$_k rc"; grep -E 'WARN|ERROR' "$LOG"; return 1; }
         fi
@@ -1499,7 +1559,9 @@ t15() {
         ch_sandbox "t15_gen_$_k" "$_lr" || return 1
         : > "$d/gen.trig"
         ch_ctx "$_b" "$_r"
-        MOCK_IFC_GEN_AFTER="$_fv" MOCK_IFC_GEN_TRIG="$d/gen.trig" run_ctx || { echo "t15_gen_$_k rc"; return 1; }
+        export MOCK_IFC_GEN_AFTER="$_fv" MOCK_IFC_GEN_TRIG="$d/gen.trig"
+        run_ctx || { unset MOCK_IFC_GEN_AFTER MOCK_IFC_GEN_TRIG; echo "t15_gen_$_k rc"; return 1; }
+        unset MOCK_IFC_GEN_AFTER MOCK_IFC_GEN_TRIG
         _tr=1; [ "$_b" = "ETH1,ETH2" ] && _tr=0
         if [ "$(tr '\n' ';' < "$CALL_ORDER_LOG")" != "$_first" ] || [ -e "$d/gen.trig" ] \
             || [ "$(grep -c '^transit|' "$BRIDGES_FILE")" -ne "$_tr" ] \
@@ -1525,7 +1587,9 @@ EOF_T15
     ch_sandbox t15_gen_first YES || return 1
     printf '1\n' > "$d/hook.trig"
     ch_ctx 'ETH1,ETH3'
-    MOCK_POST_RELOAD_HOOK="$d/hook.trig" MOCK_POST_RELOAD_MATCH='<members>opt1,opt4</members>' MOCK_POST_RELOAD_ACTION=edit_xml run_ctx || true
+    export MOCK_POST_RELOAD_HOOK="$d/hook.trig" MOCK_POST_RELOAD_MATCH='<members>opt1,opt4</members>' MOCK_POST_RELOAD_ACTION=edit_xml
+    run_ctx || true
+    unset MOCK_POST_RELOAD_HOOK MOCK_POST_RELOAD_MATCH MOCK_POST_RELOAD_ACTION
     if [ "$(count_lines "$CALL_ORDER_LOG")" -ne 0 ] || ! grep -q '\[WARN\].*config.xml generation changed' "$LOG"; then
         echo "t15_gen_first"; cat "$CALL_ORDER_LOG"; return 1
     fi
@@ -1533,7 +1597,9 @@ EOF_T15
     for _k in up:vtnet3 stp:vtnet1 stp:vtnet2; do
         ch_sandbox "t15_mac_${_k%%:*}_${_k#*:}" YES || return 1
         ch_ctx 'ETH1,ETH3'
-        MOCK_IFC_MAC_AFTER="${_k%%:*}" MOCK_IFC_MAC_DEV="${_k#*:}" run_ctx || { echo "t15_mac rc"; return 1; }
+        export MOCK_IFC_MAC_AFTER="${_k%%:*}" MOCK_IFC_MAC_DEV="${_k#*:}"
+        run_ctx || { unset MOCK_IFC_MAC_AFTER MOCK_IFC_MAC_DEV; echo "t15_mac rc"; return 1; }
+        unset MOCK_IFC_MAC_AFTER MOCK_IFC_MAC_DEV
         _last=$(tail -n 1 "$CALL_ORDER_LOG")
         case "$_k" in up:*|stp:vtnet2) _w='ifconfig vtnet3 up' ;; *) _w='ifconfig bridge0 stp vtnet3' ;; esac
         if [ "$_last" != "$_w" ] || ! grep -q '\[WARN\].*Live bridge BRIDGE0 (bridge0).*MAC.*changes will take effect after reboot' "$LOG" \
@@ -1545,7 +1611,9 @@ EOF_T15
     ch_sandbox t15_topo YES || return 1
     ch_ctx 'ETH1,ETH3'
     _rc=0
-    MOCK_IFC_NOOP=stp PFCTX_MAX_RERUNS=0 run_ctx || _rc=$?
+    export MOCK_IFC_NOOP=stp PFCTX_MAX_RERUNS=0
+    run_ctx || _rc=$?
+    unset MOCK_IFC_NOOP PFCTX_MAX_RERUNS
     if [ "$_rc" -eq 0 ] || [ "$(grep -c '^transit|' "$BRIDGES_FILE")" -ne 1 ] \
         || ! grep -q '\[WARN\].*Live bridge BRIDGE0 (bridge0): the topology check failed after the live change; changes will take effect after reboot (TRANSIENT bridge_change_failed)' "$LOG"; then
         echo "t15_topo rc=$_rc"; grep -E 'WARN|ERROR' "$LOG"; return 1
@@ -1569,7 +1637,9 @@ t16() {
         esac
         ch_ctx "$_b" "$_r"
         _rc=0
-        MOCK_IFC_FAIL="$_fv" PFCTX_MAX_RERUNS=0 run_ctx || _rc=$?
+        export MOCK_IFC_FAIL="$_fv" PFCTX_MAX_RERUNS=0
+        run_ctx || _rc=$?
+        unset MOCK_IFC_FAIL PFCTX_MAX_RERUNS
         _tr=1; [ "$_b" = "ETH1,ETH2" ] && _tr=0
         # The failed command is the last one: nothing runs after a failure.
         if [ "$_rc" -eq 0 ] || [ "$(grep -c '^transit|' "$BRIDGES_FILE")" -ne "$_tr" ] \
@@ -1669,6 +1739,12 @@ run_case 14 "Изменение своего работающего моста �
 run_case 15 "Изменение на месте: лишняя карта/нет общей/описание/адрес/новая карта в чужом мосту - WARN; поколение config.xml и MAC карт перед каждой командой; проверка топологии после - WARN+TRANSIENT" t15
 run_case 16 "Изменение на месте: сбой каждой команды - WARN+TRANSIENT и доводка следующим прогоном; обрыв после commit и между commit и записью; перезагрузка с transit" t16
 run_cases_wait
+
+host_guard_fp "$TMPDIR_ROOT/host.guard.start" > "$TMPDIR_ROOT/host.guard.after"
+if ! cmp -s "$TMPDIR_ROOT/host.guard.before" "$TMPDIR_ROOT/host.guard.after"; then
+    _hg_chg=$(diff "$TMPDIR_ROOT/host.guard.before" "$TMPDIR_ROOT/host.guard.after" | sed -n 's/^[<>] //p' | tr '\n' ' ')
+    report_case "0" "HOST GUARD: pfSense paths of the host changed" "FAIL" "$_hg_chg"
+fi
 
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]

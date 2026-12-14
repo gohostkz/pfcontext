@@ -29,6 +29,31 @@ trap 'rm -rf "${TMPDIR_ROOT:?}"' EXIT
 BIN="$TMPDIR_ROOT/bin"
 mkdir -p "$BIN"
 
+# Host guard (VM3-b): pfSense files of the host that this suite must never create, remove or modify.
+# The listing, the size/mtime/ctime of every path and the entries newer than the suite start are
+# compared at the end; a difference is reported as a FAIL instead of a silent host leak. The script
+# under test appends /sbin:/usr/sbin:/usr/local/sbin:/usr/local/bin to its PATH (production line 40),
+# so every external tool it may call is mocked in $BIN before it runs.
+# /tmp/config.cache is deliberately NOT guarded: pfSense itself rewrites it (an open web GUI on a
+# public WAN is enough - scanners), so it would fail every run without a test involved.
+HOST_GUARD_PATHS="/etc/inc /etc/version /etc/resolv.conf /etc/context.d /etc/ssh /cf/conf /var/etc
+/tmp/config.lock /tmp/dhcpd.sh /tmp/rules.debug /usr/local/sbin/pfSsh.php
+/usr/local/etc/rc.d/pfcontext.sh /var/log/context.log"
+# Print the fingerprint of the guarded host paths; $1 - stamp file, entries newer than it are listed.
+host_guard_fp() {
+    for _hgf in $HOST_GUARD_PATHS; do
+        if [ -e "$_hgf" ] || [ -L "$_hgf" ]; then
+            printf '%s %s\n' "$_hgf" "$(stat -c '%s.%Y.%Z' "$_hgf" 2>/dev/null || stat -f '%z.%m.%c' "$_hgf" 2>/dev/null || echo '?')"
+            [ -d "$_hgf" ] || continue
+            find "$_hgf" -newer "$1" -print 2>/dev/null | head -n 20
+        else
+            printf '%s absent\n' "$_hgf"
+        fi
+    done
+}
+: > "$TMPDIR_ROOT/host.guard.start"
+host_guard_fp "$TMPDIR_ROOT/host.guard.start" > "$TMPDIR_ROOT/host.guard.before"
+
 # MOCK_GEN_CHANGE=1: another writer changes config.xml just before an edit that removes a bridge.
 cat > "$BIN/xml" <<EOF
 #!/bin/sh
@@ -38,6 +63,21 @@ fi
 exec "$XML_REAL" "\$@"
 EOF
 printf '#!/bin/sh\nexec "%s" "$@"\n' "$PHP_REAL" > "$BIN/php"
+# The script reads the MAC of a bridge member when its role has no spoofmac (golden-image:494) and its
+# own PATH adds /sbin:/usr/sbin:/usr/local/sbin:/usr/local/bin: never the host ifconfig, and a fixed MAC
+# keeps the "MAC pair does not match" refusals deterministic. Calls are recorded for the audit.
+cat > "$BIN/ifconfig" <<'EOF'
+#!/bin/sh
+echo "ifconfig $*" >> "${MOCK_DIR:-/dev/null}/ifconfig.calls"
+case "${1:-}" in
+    ""|-l) exit 0 ;;
+esac
+printf '\tether 02:00:00:00:00:aa\n'
+exit 0
+EOF
+chmod 0755 "$BIN/ifconfig"
+# Hash tools of the host by absolute path (pfSense keeps md5/sha256 in /sbin). Read-only wrappers.
+t_hash_tools_install "$BIN" || exit 1
 cat > "$BIN/pkg" <<'EOF'
 #!/bin/sh
 echo "$*" >> "$MOCK_DIR/pkg.calls"
@@ -203,6 +243,14 @@ mk_sandbox() {
     export PFCTX_APPLY_PENDING_FILE="$S/run/ap" PFCTX_DNS_PENDING_FILE="$S/run/dp" PFCTX_CHANGEPASS="$S/cp"
     export PFCTX_CERT_STATE="$S/state/webgui.cert.installed" PFCTX_SSHKEY_STATE="$S/state/sshkeys.installed"
     export PFCTX_FIRSTBOOT_FLAG="$S/state/firstboot" PFCTX_LOGLEVEL_FILE="$S/state/loglevel"
+    # Paths the audited modules read (iface-remap.sh: PFCTX_CONFIG_XML/PFCTX_BACKUP_DIR;
+    # net-state/reload-iface: PFCTX_RESOLV_CONF). The golden image sources only lock.sh and sync-conf.sh,
+    # so nothing reads them today; they are pinned to the sandbox so a later module cannot reach the host.
+    export PFCTX_CONFIG_XML="$S/conf/config.xml" PFCTX_BACKUP_DIR="$S/conf/backup" PFCTX_RESOLV_CONF="$S/resolv.conf"
+    # sync-conf.sh removes a stale config cache after an atomic replace: keep it in the sandbox.
+    export PFCTX_CONFIG_CACHE="$S/run/config.cache" PFCTX_VAR_ETC_DIR="$S/var_etc"
+    : > "$S/resolv.conf"
+    mkdir -p "$S/var_etc"
 }
 
 # Run the script with arguments. Sets RC; output in $OUT. Args: script arguments.
@@ -1290,5 +1338,12 @@ run_case 35 "Фильтрация моста: строка descr одинако�
 run_case 36 "Мосты: строка removing (удаление не закончено) или transit (замена карты не закончена) - отказ, запустить pfcontext один раз" t36
 
 run_cases_wait
+
+host_guard_fp "$TMPDIR_ROOT/host.guard.start" > "$TMPDIR_ROOT/host.guard.after"
+if ! cmp -s "$TMPDIR_ROOT/host.guard.before" "$TMPDIR_ROOT/host.guard.after"; then
+    _hg_chg=$(diff "$TMPDIR_ROOT/host.guard.before" "$TMPDIR_ROOT/host.guard.after" | sed -n 's/^[<>] //p' | tr '\n' ' ')
+    report_case 0 "HOST GUARD: pfSense paths of the host changed" FAIL "$_hg_chg"
+fi
+
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]

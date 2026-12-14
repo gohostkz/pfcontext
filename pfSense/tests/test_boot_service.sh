@@ -241,6 +241,13 @@ exit 0
 EOF
 
 chmod +x "$MOCK_BIN"/*
+# The hash tools ContextOnly needs, by absolute path: pfSense keeps md5/md5sum/sha256 in /sbin, which the
+# sandbox PATH ($MOCK_BIN:$T_SYS_PATH) never contains.
+if ! t_hash_tools_install "$MOCK_BIN"; then
+    report_case "0" "Подготовка песочницы (md5/sha256 в MOCK_BIN)" "FAIL" "hash_tools_install_failed"
+    echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
+    exit 1
+fi
 export PATH="$MOCK_BIN:$PATH"
 
 xsel() { "$REAL_XMLSTARLET" sel -t -v "$1" "$2"; }
@@ -351,7 +358,7 @@ setup_sandbox() {
             -e "s|/etc/rc.reload_all|$MOCK_BIN/rc.reload_all|g" \
             -e "s|/var/log/context.log|$d/ctx.log|g" \
             -e "s|/etc/resolv.conf|$d/resolv.conf|g" \
-            -e "s|^PATH=.*|PATH=$MOCK_BIN:/usr/bin:/bin|" \
+            -e "s|^PATH=.*|PATH=$MOCK_BIN:$T_SYS_PATH|" \
             "$m" > "$d/modules/$mb"
         chmod +x "$d/modules/$mb"
     done
@@ -366,7 +373,7 @@ setup_sandbox() {
         -e "s|/etc/context.d/modules/|$d/modules/|g" \
         -e "s|/mnt/context|$d/mnt|g" \
         -e "s|/etc/resolv.conf|$d/resolv.conf|g" \
-        -e "s|^PATH=.*|PATH=$MOCK_BIN:/usr/bin:/bin|" \
+        -e "s|^PATH=.*|PATH=$MOCK_BIN:$T_SYS_PATH|" \
         "$CONTEXT_ONLY" > "$d/ContextOnly.real"
 
     cat > "$d/ResizeZfs" <<EOF
@@ -409,7 +416,7 @@ EOF
 
     if [ -f "$RC_SERVICE" ]; then
         "$REAL_SED" \
-            -e "s|^PATH=.*|PATH=$MOCK_BIN:/usr/bin:/bin|" \
+            -e "s|^PATH=.*|PATH=$MOCK_BIN:$T_SYS_PATH|" \
             "$RC_SERVICE" > "$d/pfcontext.sh"
         chmod +x "$d/pfcontext.sh"
     fi
@@ -593,7 +600,8 @@ t07() {
     export MOCK_FAIL_MOUNT=1
     export PFCTX_NOW_EPOCH=2100
     rc2=0; sh "$d/modules/queue-runner.sh" || rc2=$?
-    [ "$rc2" -ne 0 ] \
+    # The second attempt must fail on the mount it is about, not earlier (a snapshot stop would also be promoted).
+    [ "$rc2" -ne 0 ] && grep -q 'reason=cdrom_mount_failed' "$LOG" \
         && [ "$(ev_count -name 'retry.*')" -eq 0 ] \
         && [ "$(ev_count -name 'failed.*')" -eq 1 ] || return 1
     export PFCTX_NOW_EPOCH=2500

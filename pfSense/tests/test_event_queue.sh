@@ -426,6 +426,13 @@ exit 0
 EOF
 
 chmod +x "$MOCK_BIN"/*
+# The hash tools ContextOnly needs, by absolute path: pfSense keeps md5/md5sum/sha256 in /sbin, which the
+# sandbox PATH ($MOCK_BIN:$T_SYS_PATH) never contains.
+if ! t_hash_tools_install "$MOCK_BIN"; then
+    report_case "0" "Подготовка песочницы (md5/sha256 в MOCK_BIN)" "FAIL" "hash_tools_install_failed"
+    echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
+    exit 1
+fi
 export PATH="$MOCK_BIN:$PATH"
 
 file_md5() { "$REAL_MD5SUM" "$1" | awk '{print $1}'; }
@@ -527,7 +534,7 @@ setup_sandbox() {
             -e "s|/etc/rc.reload_all|$MOCK_BIN/rc.reload_all|g" \
             -e "s|/var/log/context.log|$d/ctx.log|g" \
             -e "s|/etc/resolv.conf|$d/resolv.conf|g" \
-            -e "s|^PATH=.*|PATH=$MOCK_BIN:/usr/bin:/bin|" \
+            -e "s|^PATH=.*|PATH=$MOCK_BIN:$T_SYS_PATH|" \
             "$m" > "$d/modules/$mb"
         chmod +x "$d/modules/$mb"
     done
@@ -541,7 +548,7 @@ setup_sandbox() {
         -e "s|/etc/context.d/modules/|$d/modules/|g" \
         -e "s|/mnt/context|$d/mnt|g" \
         -e "s|/etc/resolv.conf|$d/resolv.conf|g" \
-        -e "s|^PATH=.*|PATH=$MOCK_BIN:/usr/bin:/bin|" \
+        -e "s|^PATH=.*|PATH=$MOCK_BIN:$T_SYS_PATH|" \
         "$CONTEXT_ONLY" > "$d/ContextOnly.real"
     cat > "$d/ContextOnly" <<EOF
 #!/bin/sh

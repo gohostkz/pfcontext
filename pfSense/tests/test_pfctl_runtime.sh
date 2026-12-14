@@ -195,6 +195,7 @@ exit 0
 EOF
 
 chmod +x "$MOCK_BIN"/*
+t_hash_tools_install "$MOCK_BIN" || exit 1
 export PATH="$MOCK_BIN:$PATH"
 
 count_lines() { if [ -f "$1" ]; then wc -l < "$1" | awk '{print $1}'; else echo 0; fi; }
@@ -240,6 +241,7 @@ setup_sandbox() {
     export PFCTX_EVENT_DIR="$d/events"
     export PFCTX_LOCK_TIMEOUT=5
     export PFCTX_MODULES_DIR="$d/modules"
+    export PFCTX_CONTEXT_BIN="$d/ContextOnly"
     export PFCTX_PF_PID_FILE="$PFPID"
     export PFCTX_LOG="$LOG"
     export MOCK_HOSTNAME_FILE="$d/hostname"
@@ -252,13 +254,14 @@ setup_sandbox() {
         [ -f "$m" ] || continue
         mb=$(basename "$m")
         sed -e "s|/etc/context.d/modules/|$d/modules/|g" \
+            -e "s|/etc/context.d/ContextOnly|$d/ContextOnly|g" \
             -e "s|/var/run/pfcontext.lock|$d/pfcontext.lock|g" \
             -e "s|/var/run/pfctlcontext.pid|$d/pfctlcontext.pid|g" \
             -e "s|/etc/rc.reload_all|$MOCK_BIN/rc.reload_all|g" \
             -e "s|/var/log/context.log|$d/ctx.log|g" \
             -e "s|/etc/resolv.conf|$d/resolv.conf|g" \
-            -e "s|^PATH=.*|PATH=$MOCK_BIN:/usr/bin:/bin|" \
-            -e "s|^export PATH=.*|export PATH=$MOCK_BIN:/usr/bin:/bin|" \
+            -e "s|^PATH=.*|PATH=$MOCK_BIN:$T_SYS_PATH|" \
+            -e "s|^export PATH=.*|export PATH=$MOCK_BIN:$T_SYS_PATH|" \
             "$m" > "$d/modules/$mb"
         chmod +x "$d/modules/$mb"
     done
@@ -272,7 +275,7 @@ setup_sandbox() {
         -e "s|/etc/context.d/modules/|$d/modules/|g" \
         -e "s|/mnt/context|$d/mnt|g" \
         -e "s|/etc/resolv.conf|$d/resolv.conf|g" \
-        -e "s|^PATH=.*|PATH=$MOCK_BIN:/usr/bin:/bin|" \
+        -e "s|^PATH=.*|PATH=$MOCK_BIN:$T_SYS_PATH|" \
         "$CONTEXT_ONLY" > "$d/ContextOnly"
     chmod +x "$d/ContextOnly"
 }

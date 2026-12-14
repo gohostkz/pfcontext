@@ -79,7 +79,7 @@ To check on Linux that the suites still run with the tool set of pfSense (no `py
 FAIL_ON_SKIP=1 REQUIRE_REAL_XMLSTARLET=1 PHP_BINARY=/path/to/php sh tests/emulate_pfsense_path.sh sh tests/run.sh
 ```
 
-The emulation hides `python3` and `flock` only from the `PATH` it builds: a script that later sets `PATH` to fixed system directories finds them again, and signals and timing stay those of Linux. It does not replace a run on pfSense.
+The emulation hides `python3`, `flock` and the `/sbin` hash tools only from the `PATH` it builds (and from `T_SYS_PATH`): a script that later sets `PATH` to fixed system directories finds them again, and signals, timing, GNU `stat` and dash stay those of Linux. It does not replace a run on pfSense (see "pfSense tool layout in sandboxes" below).
 
 Run a single suite:
 
@@ -95,3 +95,30 @@ PHP_BINARY=/path/to/php sh tests/test_password.sh
 - The tests use pfSense stubs (`pfSsh.php`, `config.inc`, `auth.inc`, `functions.inc`) and do not replace integration testing on a real pfSense/FreeBSD system.
 
 Test case titles and diagnostic messages inside the scripts are in Russian.
+
+## pfSense tool layout in sandboxes
+
+On pfSense the hash tools (`md5`, `md5sum`, `sha256`, `sha256sum`) live in `/sbin`, `/usr/bin/fsync` exists, `stat` has no `-c`, and `sh` does not export `VAR=x func` assignments to the children of a function. Rules for suites (helpers in `lib_common.sh`):
+
+- A sandbox rewrites the `PATH=` line of a production script to `PATH=$MOCK_BIN:$T_SYS_PATH` (default `/usr/bin:/bin`), never with `/sbin` or `/usr/sbin`, and calls `t_hash_tools_install "$MOCK_BIN"` after writing its mocks, so `md5`/`md5sum`/`sha256`/`sha256sum` are reachable by absolute path. A fake hash tool must exist under both names (`md5` and `md5sum`): `lock.sh` prefers `md5`.
+- File modes are read with `t_file_mode` (`640`, not `0640`).
+- A suite that hooks the flush before a rename installs `t_fsync_mock_install "$MOCK_BIN"` next to its `sync` mock.
+- Variables a mock must see are exported before a function call, not set as `VAR=x func`.
+- When sourced, `lib_common.sh` points the host paths of `queue-runner.sh` (certificate and SSH key records, `PFCTX_SSH_DIR`, DHCP cleanup, devd reload, pkg and resize markers) into `${TMPDIR:-/tmp}` unless they are set, so a suite run directly does not reach `/etc/ssh` or `/etc/context.d` of the host.
+
+`tests/emulate_pfsense_path.sh` also sets `T_SYS_PATH` to a directory with the tools of `/usr/bin` and `/bin` minus `md5*`, `sha*`, `python3` and `flock`, plus `lockf` and an `fsync` model, so a sandbox that does not follow these rules fails on Linux too. The emulation still uses GNU `stat` and dash, which export `VAR=x func` assignments: those two differences show only on pfSense.
+
+### Host paths of pfSense (no sandbox may reach them)
+
+On pfSense the host's own pfSense code and state sit at fixed paths, and production code reaches them whenever a sandbox leaves the overriding variable unset. A sandbox:
+
+- never leaves the DNS reload of `reload-iface.sh` on its default: without `PFCTX_DNS_RELOAD_CMD` it loads `/etc/inc` and runs `system_resolvconf_generate()` and the dnsmasq/unbound configuration of the host (it does so on pfSense, while on Linux it skips with a WARN). `lib_common.sh` sets `PFCTX_DNS_RELOAD_CMD` to a command that does nothing; a suite that tests the PHP branch unsets it and points `PFCTX_PFSENSE_INC_DIR` and `PFCTX_DNS_PHP_BIN` at stubs, never at `/etc/inc`;
+- rewrites the absolute paths of production scripts into its own directory: `/etc/rc.reload_all`, `/cf/conf/config.xml` and `/cf/conf/backup/`, `/etc/resolv.conf`, `/var/run/pfcontext.*`, `/var/log/context.log`, `/etc/context.d/`, `/tmp/config.cache` and `/tmp/config.lock` (or the `PFCTX_*` variables for them);
+- finds `pfSsh.php`, `php` and `ifconfig`/`route`/`pfctl`/`sysctl` only as mocks in `$MOCK_BIN` (the host's are in `/usr/local/sbin`, `/usr/local/bin`, `/sbin`, never in a sandbox `PATH`);
+- does not drop the environment of `lib_common.sh` (`env -i`, `unset` of the defaults above) without setting the same variables to sandbox paths. This includes reset helpers that unset a list in a loop (`for v in ...; do unset "$v"; done`): a path variable (`PFCTX_*` paths, `AUTHORIZED_KEYS_FILE`) is never on such a list, the helper sets it to a path in the case directory instead. An unset `PFCTX_CONFIG_CACHE` sends `sync-conf.sh` to delete the host's `/tmp/config.cache`; an unset `AUTHORIZED_KEYS_FILE` sends `addsshkey.sh` to `/root/.ssh/authorized_keys`.
+
+`tests/emulate_pfsense_path.sh` checks this class: its `uname -s` prints `FreeBSD`, so production takes its pfSense branches; a `uname -s` asked by production code (in this tree: only the DNS reload of `reload-iface.sh` without `PFCTX_DNS_RELOAD_CMD`), or a pfSense path of the host created, removed or modified during the run (`/etc/inc`, `/etc/rc.reload_all`, `/etc/resolv.conf`, `/etc/context.d`, `/etc/ssh`, `/cf/conf`, `/var/etc`, `/tmp/dhcpd.sh`, `/var/run/pfcontext.*`, `/var/log/context.log`, ...) fails the run with exit code 3 and the list. `/tmp/config.cache` is not checked: pfSense rewrites it on its own (any WebGUI request). The modification times of directories quiet on pfSense (`/etc`, `/etc/inc`, `/cf/conf`, `/var/etc`, `/etc/context.d`, `/etc/ssh`, `/usr/local/etc/rc.d`) are compared too, so a file created and removed there during the run is caught. Not caught: a file written and removed again during the run in a busy directory (`/tmp`, `/var/run`, `/var/log`); the guard compares two snapshots and does not trace system calls. On pfSense itself the same file check runs without the tool emulation (a quiet host: the check sees modification times):
+
+```sh
+FAIL_ON_SKIP=1 REQUIRE_REAL_XMLSTARLET=1 XMLSTARLET_BINARY=/usr/local/bin/xml PHP_BINARY=/usr/local/bin/php sh tests/emulate_pfsense_path.sh --guard-only sh tests/run.sh
+```

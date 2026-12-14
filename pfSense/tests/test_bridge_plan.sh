@@ -56,6 +56,30 @@ trap 'rm -rf "$TMPDIR_ROOT"' EXIT
 MOCK_BIN="$TMPDIR_ROOT/bin"
 mkdir -p "$MOCK_BIN"
 
+# Host guard (L2): pfSense files of the host that this suite must never create, remove or modify.
+# The listing, the size/mtime/ctime of every path and the entries newer than the suite start are
+# compared at the end; a difference is reported as a FAIL instead of a silent host leak. A pure read
+# cannot be seen this way, so every PHP run and the DNS reload are pinned to the sandbox below.
+# /tmp/config.cache is deliberately NOT guarded: pfSense itself rewrites it (an open web GUI on a public
+# WAN is enough - scanners), so it would fail every run without a test involved.
+HOST_GUARD_PATHS="/etc/inc /etc/version /etc/resolv.conf /etc/context.d /etc/ssh /cf/conf /var/etc
+/tmp/config.lock /tmp/dhcpd.sh /tmp/rules.debug /usr/local/sbin/pfSsh.php
+/usr/local/etc/rc.d/pfcontext.sh /var/log/context.log"
+# Print the fingerprint of the guarded host paths; $1 - stamp file, entries newer than it are listed.
+host_guard_fp() {
+    for _hgf in $HOST_GUARD_PATHS; do
+        if [ -e "$_hgf" ] || [ -L "$_hgf" ]; then
+            printf '%s %s\n' "$_hgf" "$(stat -c '%s.%Y.%Z' "$_hgf" 2>/dev/null || stat -f '%z.%m.%c' "$_hgf" 2>/dev/null || echo '?')"
+            [ -d "$_hgf" ] || continue
+            find "$_hgf" -newer "$1" -print 2>/dev/null | head -n 20
+        else
+            printf '%s absent\n' "$_hgf"
+        fi
+    done
+}
+: > "$TMPDIR_ROOT/host.guard.start"
+host_guard_fp "$TMPDIR_ROOT/host.guard.start" > "$TMPDIR_ROOT/host.guard.before"
+
 netmock_install "$MOCK_BIN"
 
 # Extend ifconfig mock to print IPv6 addresses (IP6=...) and bridge members (MEMBER=...)
@@ -126,7 +150,9 @@ exec "$REAL_XMLSTARLET" "\$@"
 EOF
 cat > "$MOCK_BIN/php" <<EOF
 #!/bin/sh
-exec "$PHP_REAL" "\$@"
+# -n: no php.ini of the host, so no auto_prepend_file (pfSense's config.inc on /tmp/config.cache), no
+# include_path entry /etc/inc and no pfSense PHP extension.
+exec "$PHP_REAL" -n -d auto_prepend_file= -d auto_append_file= "\$@"
 EOF
 cat > "$MOCK_BIN/$T_LOCK_TOOL" <<EOF
 #!/bin/sh
@@ -178,6 +204,13 @@ cat > "$MOCK_BIN/dns-reload" <<'EOF'
 #!/bin/sh
 exit 0
 EOF
+# Tripwire for the pfSense DNS reload through /etc/inc: if PFCTX_DNS_RELOAD_CMD is ever missing, the
+# reload must not reach the host's PHP API; it fails loudly and records the call.
+cat > "$MOCK_BIN/dns-php-tripwire" <<'EOF'
+#!/bin/sh
+printf '%s\n' "FORBIDDEN dns php tripwire $*" >> "${FORBIDDEN_OPS_LOG:-/dev/null}"
+exit 1
+EOF
 cat > "$MOCK_BIN/sysctl" <<'EOF'
 #!/bin/sh
 # Bridge filtering tunables are stateful (MOCK_SYSCTL_DIR, defaults pfil_bridge=0, pfil_member=1):
@@ -209,7 +242,7 @@ exit 0
 EOF
 cat > "$MOCK_BIN/netstat" <<'EOF'
 #!/bin/sh
-PATH="/usr/bin:/bin"
+PATH="${T_SYS_PATH:-/usr/bin:/bin}"
 echo "Routing tables"
 echo "Internet:"
 echo "Destination        Gateway            Netif"
@@ -316,6 +349,7 @@ sandbox() {
         PFCTX_BOOTING_FILE="$d/booting" PFCTX_VAR_ETC_DIR="$d/var_etc" PFCTX_RESOLV_CONF="$d/resolv.conf" \
         PFCTX_DNS_PENDING_FILE="$d/pfcontext.dns.pending" PFCTX_APPLY_PENDING_FILE="$d/pfcontext.apply.pending" \
         PFCTX_DNS_RELOAD_CMD="$MOCK_BIN/dns-reload" PFCTX_PF_PID_FILE="$d/pfctlcontext.pid" \
+        PFCTX_PFSENSE_INC_DIR="$d/pfsense_inc_absent" PFCTX_DNS_PHP_BIN="$MOCK_BIN/dns-php-tripwire" \
         AUTHORIZED_KEYS_FILE="$d/authorized_keys" MOCK_XML_FILE="$xml_file" MOCK_NET_DIR="$d/net" \
         MOCK_HOSTNAME_FILE="$d/net/hostname" MOCK_ROUTES_FILE="$d/net/routes" MOCK_ROUTES6_FILE="$d/net/routes6" \
         MOCK_PFCTL_STATE_FILE="$d/pfctl.state" \
@@ -325,7 +359,7 @@ sandbox() {
     mkdir -p "$d/sysctl"
     unset MOCK_SYSCTL_FAIL 2>/dev/null || true
     export MOCK_SYSCTL_DIR="$d/sysctl"
-    netmock_patch_tree "$d" "$SRC_DIR" "$CONTEXT_ONLY" "$MOCK_BIN" "$MOCK_BIN:/usr/bin:/bin" || return 1
+    netmock_patch_tree "$d" "$SRC_DIR" "$CONTEXT_ONLY" "$MOCK_BIN" "$MOCK_BIN:$T_SYS_PATH" || return 1
 }
 
 write_ctx() {
@@ -534,7 +568,9 @@ ETH1_MAC='02:00:00:00:00:22'
 ETH2_MAC='02:00:00:00:00:33'
 BRIDGE0='ETH1,ETH2'"
     _rc=0
-    MOCK_CONCURRENT_EDIT_XML="$d/concurrent.trig" run_ctx || _rc=$?
+    export MOCK_CONCURRENT_EDIT_XML="$d/concurrent.trig"
+    run_ctx || _rc=$?
+    unset MOCK_CONCURRENT_EDIT_XML
     if [ "$_rc" -eq 0 ] \
         || grep -q '^intent|' "$BRIDGES_FILE" \
         || ! grep -qx 'confirmed|5|aaaa1111|bridge5|02:00:00:00:00:88|02:00:00:00:00:99' "$BRIDGES_FILE"; then
@@ -1274,7 +1310,9 @@ ETH1_MAC='02:00:00:00:00:22'
 ETH1_IP='10.9.0.10'
 ETH1_MASK='255.255.255.0'"
     _rc=0
-    MOCK_XML_FAIL_MATCH="bridges/bridged" run_ctx || _rc=$?
+    export MOCK_XML_FAIL_MATCH="bridges/bridged"
+    run_ctx || _rc=$?
+    unset MOCK_XML_FAIL_MATCH
     if [ "$_rc" -eq 0 ] \
         || [ "$(file_md5 "$xml_file")" != "$_md5" ] \
         || [ "$(xsel 'count(//interfaces/opt1/ipaddr)' "$xml_file")" != "0" ] \
@@ -1525,7 +1563,9 @@ $RM_CTX" ;;
             badpf) write_ctx "PF_CONTEXT='MAYBE'
 $RM_CTX" ;;
         esac
-        MOCK_MOUNT_FAIL=$_mf PFCTX_MAX_RERUNS=0 run_ctx >/dev/null 2>&1 || true
+        export MOCK_MOUNT_FAIL=$_mf PFCTX_MAX_RERUNS=0
+        run_ctx >/dev/null 2>&1 || true
+        unset MOCK_MOUNT_FAIL PFCTX_MAX_RERUNS
         rm_untouched "t17d_$_k" "$_x" "$_r" || return 1
     done
     # Foreign bridge, label without a record, intent record (other MAC pair): never removed.
@@ -1600,7 +1640,9 @@ $RM_CTX" ;;
     : > "$d/concurrent.trig"
     write_ctx "$RM_CTX"
     _rc=0
-    MOCK_CONCURRENT_EDIT_XML="$d/concurrent.trig" PFCTX_MAX_RERUNS=0 run_ctx || _rc=$?
+    export MOCK_CONCURRENT_EDIT_XML="$d/concurrent.trig" PFCTX_MAX_RERUNS=0
+    run_ctx || _rc=$?
+    unset MOCK_CONCURRENT_EDIT_XML PFCTX_MAX_RERUNS
     if [ "$_rc" -eq 0 ] || [ "$(cat "$BRIDGES_FILE")" != "$RM_REC" ] \
         || [ "$(xsel 'count(//bridges/bridged)' "$xml_file")" != "1" ]; then
         echo "t17k NOT_SAVED (rc=$_rc)"; cat "$BRIDGES_FILE"; return 1
@@ -1680,7 +1722,9 @@ sw_id() { sed -n 's/^confirmed|0|\([0-9a-f]*\)|.*/\1/p' "$BRIDGES_FILE"; }
 t18() {
     sw_sandbox t18a || return 1
     sw_ctx 'ETH1,ETH3'
-    MOCK_SNAP_BRIDGES="$d/snap" run_ctx --early || return 1
+    export MOCK_SNAP_BRIDGES="$d/snap"
+    run_ctx --early || { unset MOCK_SNAP_BRIDGES; return 1; }
+    unset MOCK_SNAP_BRIDGES
     _id=$(sw_id)
     if [ -z "$_id" ] || [ "$_id" = "a1b2c3d4" ] \
         || [ "$(cat "$BRIDGES_FILE")" != "confirmed|0|$_id|bridge0|$SW_NEW
@@ -1707,7 +1751,9 @@ transit|0|$_id|bridge0|$SW_OLD" ] \
     sw_sandbox t18b || return 1
     sw_ctx 'ETH1,ETH3'
     : > "$d/concurrent.trig"
-    MOCK_CONCURRENT_EDIT_XML="$d/concurrent.trig" PFCTX_MAX_RERUNS=0 run_ctx --early || true
+    export MOCK_CONCURRENT_EDIT_XML="$d/concurrent.trig" PFCTX_MAX_RERUNS=0
+    run_ctx --early || true
+    unset MOCK_CONCURRENT_EDIT_XML PFCTX_MAX_RERUNS
     [ "$(cat "$BRIDGES_FILE")" = "$RM_REC" ] || { echo "t18b NOT_SAVED"; cat "$BRIDGES_FILE"; return 1; }
 
     # Both cards swapped / RSTP only: no transit.
@@ -1793,6 +1839,12 @@ run_case 17 "Удаление своего моста без BRIDGEn: bridged+op
 run_case 15 "Блокер 3: ошибка чтения //bridges/bridged -> fail-closed (rc!=0, WARN, opt1 не получает IP)" t15
 run_case 18 "Замена одной карты своего моста: transit вместе с intent до записи config.xml, SAVED/NOT_SAVED, сверка transit при старте, замена обеих карт и RSTP без transit, перенос transit на новый id; список stp допускает роль старой карты" t18
 run_cases_wait
+
+host_guard_fp "$TMPDIR_ROOT/host.guard.start" > "$TMPDIR_ROOT/host.guard.after"
+if ! cmp -s "$TMPDIR_ROOT/host.guard.before" "$TMPDIR_ROOT/host.guard.after"; then
+    _hg_chg=$(diff "$TMPDIR_ROOT/host.guard.before" "$TMPDIR_ROOT/host.guard.after" | sed -n 's/^[<>] //p' | tr '\n' ' ')
+    report_case "0" "HOST GUARD: pfSense paths of the host changed" "FAIL" "$_hg_chg"
+fi
 
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]

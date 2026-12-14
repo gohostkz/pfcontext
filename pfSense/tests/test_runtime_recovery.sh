@@ -585,6 +585,13 @@ exit 0
 EOF
 
 chmod +x "$MOCK_BIN"/*
+# The hash tools ContextOnly needs, by absolute path: pfSense keeps md5/md5sum/sha256 in /sbin, which the
+# sandbox PATH ($MOCK_BIN:$T_SYS_PATH) never contains.
+if ! t_hash_tools_install "$MOCK_BIN"; then
+    report_case "0" "Подготовка песочницы (md5/sha256 в MOCK_BIN)" "FAIL" "hash_tools_install_failed"
+    echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
+    exit 1
+fi
 export PATH="$MOCK_BIN:$PATH"
 
 file_md5() { "$REAL_MD5SUM" "$1" | awk '{print $1}'; }
@@ -710,7 +717,7 @@ setup_sandbox() {
         -e "s|/etc/context.d/modules/|$d/modules/|g" \
         -e "s|/mnt/context|$d/mnt|g" \
         -e "s|/etc/resolv.conf|$d/resolv.conf|g" \
-        -e "s|^PATH=.*|PATH=$MOCK_BIN:/usr/bin:/bin|" \
+        -e "s|^PATH=.*|PATH=$MOCK_BIN:$T_SYS_PATH|" \
         "$CONTEXT_ONLY" > "$d/ContextOnly"
     chmod +x "$d/ContextOnly"
 }
@@ -786,7 +793,8 @@ ETH0_TYPE="wan"
 WAN_GATEWAY="999.999.1.1"
 EOF
     rc=0; run_sandbox || rc=$?
-    [ "$rc" -eq 1 ] && [ "$(count_lines "$IFACE_LOG")" -eq 0 ] \
+    [ "$rc" -eq 1 ] && grep -q "Invalid WAN_GATEWAY '999.999.1.1' before network changes" "$LOG" \
+        && [ "$(count_lines "$IFACE_LOG")" -eq 0 ] \
         && [ "$(count_lines "$ROUTE_LOG")" -eq 0 ] \
         && [ "$(count_lines "$HOSTNAME_LOG")" -eq 0 ] \
         && [ "$(iface_primary_ip re0)" = "10.0.0.10" ] \
@@ -805,7 +813,7 @@ ETH0_MASK="255.255.255.0"
 ETH0_TYPE="wan"
 EOF
     rc=0; run_sandbox || rc=$?
-    [ "$rc" -eq 1 ] && [ "$(count_lines "$IFACE_LOG")" -eq 0 ] \
+    [ "$rc" -eq 1 ] && grep -q 'is not a valid pfSense XML' "$LOG" && [ "$(count_lines "$IFACE_LOG")" -eq 0 ] \
         && [ "$(cur_hostname)" = "old-host" ]
 }
 
@@ -824,7 +832,8 @@ ETH0_TYPE="wan"
 EOF
     export MOCK_FAIL_MV=1
     rc=0; run_sandbox || rc=$?
-    [ "$rc" -eq 1 ] && [ "$(iface_primary_ip re0)" = "10.0.0.10" ] \
+    [ "$rc" -eq 1 ] && grep -q '^ifconfig re0 inet 198.51.100.20 netmask' "$IFACE_LOG" \
+        && [ "$(iface_primary_ip re0)" = "10.0.0.10" ] \
         && ! iface_has_ip re0 "198.51.100.20" \
         && [ "$(cat "$RESTART_COUNT_FILE")" -eq 0 ] && [ -f "$PID" ]
 }
@@ -840,7 +849,7 @@ WAN_GATEWAY="10.0.0.254"
 EOF
     export MOCK_FAIL_MV=1
     rc=0; run_sandbox || rc=$?
-    [ "$rc" -eq 1 ] && [ "$(cur_default_gw)" = "10.0.0.1" ] \
+    [ "$rc" -eq 1 ] && grep -qx 'route add default 10.0.0.254' "$ROUTE_LOG" && [ "$(cur_default_gw)" = "10.0.0.1" ] \
         && [ "$(cat "$RESTART_COUNT_FILE")" -eq 0 ]
 }
 
@@ -855,7 +864,7 @@ SET_HOSTNAME="new-host-05"
 EOF
     export MOCK_FAIL_MV=1
     rc=0; run_sandbox || rc=$?
-    [ "$rc" -eq 1 ] && [ "$(uname -n)" = "old-host" ] && [ "$(cur_hostname)" = "old-host" ]
+    [ "$rc" -eq 1 ] && grep -qx 'new-host-05' "$HOSTNAME_LOG" && [ "$(uname -n)" = "old-host" ] && [ "$(cur_hostname)" = "old-host" ]
 }
 
 # ---------------------------------------------------------------- 6
@@ -870,7 +879,7 @@ ETH0_DNS="208.67.220.220 4.2.2.1"
 EOF
     export MOCK_FAIL_MV=1
     rc=0; run_sandbox || rc=$?
-    [ "$rc" -eq 1 ] && [ "$(file_md5 "$d/resolv.conf")" = "$orig_res_md5" ]
+    [ "$rc" -eq 1 ] && grep -q 'Set DNS: 208.67.220.220 4.2.2.1' "$LOG" && [ "$(file_md5 "$d/resolv.conf")" = "$orig_res_md5" ]
 }
 
 # ---------------------------------------------------------------- 7
@@ -894,7 +903,9 @@ ETH0_DNS="9.9.9.9"
 EOF
     export MOCK_FAIL_MV=1
     rc=0; run_sandbox || rc=$?
-    [ "$rc" -eq 1 ] && [ "$(file_md5 "$xml_file")" = "$orig_xml_md5" ] \
+    [ "$rc" -eq 1 ] && grep -q '^ifconfig re0 inet 198.51.100.77 netmask' "$IFACE_LOG" \
+        && grep -qx 'route add default 198.51.100.1' "$ROUTE_LOG" && grep -qx 'full-rollback-07' "$HOSTNAME_LOG" \
+        && [ "$(file_md5 "$xml_file")" = "$orig_xml_md5" ] \
         && [ "$(iface_primary_ip re0)" = "10.0.0.10" ] \
         && [ "$(cur_default_gw)" = "10.0.0.1" ] \
         && [ "$(cur_hostname)" = "old-host" ] \
@@ -979,7 +990,7 @@ WAN_GATEWAY="10.0.0.200"
 EOF
     export MOCK_FAIL_MV=1
     rc=0; run_sandbox || rc=$?
-    [ "$rc" -eq 1 ] && [ "$(cur_default_gw)" = "10.0.0.1" ] || return 1
+    [ "$rc" -eq 1 ] && grep -qx 'route add default 10.0.0.200' "$ROUTE_LOG" && [ "$(cur_default_gw)" = "10.0.0.1" ] || return 1
 
     # (b) No default gateway existed before run -> newly added default gateway must be deleted on NOT_SAVED
     setup_sandbox t10b
@@ -991,7 +1002,7 @@ WAN_GATEWAY="10.0.0.200"
 EOF
     export MOCK_FAIL_MV=1
     rc=0; run_sandbox || rc=$?
-    [ "$rc" -eq 1 ] && [ -z "$(cur_default_gw)" ]
+    [ "$rc" -eq 1 ] && grep -qx 'route add default 10.0.0.200' "$ROUTE_LOG" && [ -z "$(cur_default_gw)" ]
 }
 
 # ---------------------------------------------------------------- 11
@@ -1034,7 +1045,7 @@ WAN_GATEWAY="10.0.0.222"
 EOF
     export MOCK_FAIL_MV=1
     rc=0; run_sandbox || rc=$?
-    [ "$rc" -eq 1 ] && [ "$(cur_default_gw)" = "10.0.0.1" ] \
+    [ "$rc" -eq 1 ] && grep -qx 'route add default 10.0.0.222' "$ROUTE_LOG" && [ "$(cur_default_gw)" = "10.0.0.1" ] \
         && grep -q '172\.16\.0\.0/16.*192\.168\.1\.254' "$MOCK_ROUTES_FILE" \
         && [ "$(count_lines "$FORBIDDEN_OPS_LOG")" -eq 0 ]
 }
@@ -1058,7 +1069,8 @@ ETH1_TYPE="lan"
 EOF
     export MOCK_FAIL_IFACE_IP="198.51.100.13"
     rc=0; run_sandbox || rc=$?
-    [ "$rc" -eq 1 ] && [ "$(iface_primary_ip em1)" = "192.168.10.1" ] \
+    [ "$rc" -eq 1 ] && grep -q '^ifconfig re0 inet 198.51.100.13 netmask' "$IFACE_LOG" \
+        && [ "$(iface_primary_ip em1)" = "192.168.10.1" ] \
         && [ "$(iface_flags em1)" = "UP" ] \
         && [ "$(iface_descr em1)" = "LAN" ] \
         && [ "$(count_lines "$FORBIDDEN_OPS_LOG")" -eq 0 ] \
@@ -1380,7 +1392,7 @@ ETH0_TYPE="wan"
 EOF
     export MOCK_FAIL_MV=1
     rc=0; run_sandbox || rc=$?
-    [ "$rc" -eq 1 ] && ! grep -q -- '-d' "$PFCTL_LOG" && ! grep -q -- '-e' "$PFCTL_LOG"
+    [ "$rc" -eq 1 ] && grep -q '^ifconfig re0 inet 198.51.100.25 netmask' "$IFACE_LOG" && ! grep -q -- '-d' "$PFCTL_LOG" && ! grep -q -- '-e' "$PFCTL_LOG"
 }
 
 # ---------------------------------------------------------------- 26 (Section 2 event queue audit)
@@ -1592,7 +1604,7 @@ EOF
     [ "$marker_ok" -eq 1 ] || return 1
     printf 'state=PERMANENT_FAILED\nrun_id=unrelated-old-run\n' > "$PFCTX_EVENT_DIR/failed.old"
     # A marker alone must wake the minute queue runner after SIGKILL.
-    sed "s|^PATH=.*|PATH=$MOCK_BIN:/usr/bin:/bin|" "$d/modules/queue-runner.sh" > "$d/queue-runner.sh"
+    sed "s|^PATH=.*|PATH=$MOCK_BIN:$T_SYS_PATH|" "$d/modules/queue-runner.sh" > "$d/queue-runner.sh"
     PFCTX_CONTEXT_BIN="$d/ContextOnly" PFCTX_RESIZE_LOCK="$d/resize.lock" \
         PFCTX_PKG_BUSY_FILE="$d/pkg.busy" PFCTX_DEVD_RELOAD_FILE="$d/devd.reload" \
         PFCTX_LOG="$LOG" sh "$d/queue-runner.sh" || return 1
@@ -1766,7 +1778,7 @@ t39() {
     t_lock_wait 5 "$PFCTX_RUN_LOCK" || return 1
     [ "$present" -eq 1 ] || return 1
     printf 'stale-cache\n' > "$PFCTX_CONFIG_CACHE"; touch -t 203001010000 "$PFCTX_CONFIG_CACHE"
-    sed "s|^PATH=.*|PATH=$MOCK_BIN:/usr/bin:/bin|" "$d/modules/queue-runner.sh" > "$d/queue-runner.sh"
+    sed "s|^PATH=.*|PATH=$MOCK_BIN:$T_SYS_PATH|" "$d/modules/queue-runner.sh" > "$d/queue-runner.sh"
     PFCTX_CONTEXT_BIN="$d/ContextOnly" PFCTX_RESIZE_LOCK="$d/resize.lock" \
         PFCTX_PKG_BUSY_FILE="$d/pkg.busy" PFCTX_DEVD_RELOAD_FILE="$d/devd.reload" \
         PFCTX_LOG="$LOG" sh "$d/queue-runner.sh" || return 1
@@ -1793,7 +1805,7 @@ EOF
         export MOCK_FAIL_MV=1
         rc=0; run_sandbox || rc=$?
         unset MOCK_FAIL_MV
-        [ "$rc" -ne 0 ] || return 1
+        [ "$rc" -ne 0 ] && grep -q '^ifconfig vtnet0 inet 10.0.0.40 netmask' "$IFACE_LOG" || return 1
         if [ "$kind" = prior ]; then cmp -s "$PFCTX_APPLY_PENDING_FILE" "$d/prior" || return 1
         else [ ! -e "$PFCTX_APPLY_PENDING_FILE" ] || return 1; fi
     done
@@ -1858,9 +1870,10 @@ EOF
     export MOCK_FAIL_MV=1
     rc=0; run_sandbox || rc=$?
     unset MOCK_FAIL_MV
-    [ "$rc" -ne 0 ] && [ "$(find "$PFCTX_EVENT_DIR" -name 'retry.*' | wc -l)" -ge 1 ] || return 1
+    [ "$rc" -ne 0 ] && grep -q 'reason=config_commit_io_error' "$LOG" \
+        && [ "$(find "$PFCTX_EVENT_DIR" -name 'retry.*' | wc -l)" -ge 1 ] || return 1
     printf '#!/bin/sh\n: > "%s/context.ran"\n' "$d" > "$d/ctx-stub"; chmod +x "$d/ctx-stub"
-    sed "s|^PATH=.*|PATH=$MOCK_BIN:/usr/bin:/bin|" "$d/modules/queue-runner.sh" > "$d/queue-runner.sh"
+    sed "s|^PATH=.*|PATH=$MOCK_BIN:$T_SYS_PATH|" "$d/modules/queue-runner.sh" > "$d/queue-runner.sh"
     PFCTX_NOW_EPOCH=1030 PFCTX_CONTEXT_BIN="$d/ctx-stub" PFCTX_RESIZE_LOCK="$d/resize.lock" \
         PFCTX_PKG_BUSY_FILE="$d/pkg.busy" PFCTX_DEVD_RELOAD_FILE="$d/devd.reload" \
         PFCTX_LOG="$LOG" sh "$d/queue-runner.sh" || return 1
@@ -2089,7 +2102,7 @@ EOF
     t_lock_wait 5 "$PFCTX_RUN_LOCK" || return 1
     [ -f "$d/custom/pfcontext.apply.pending" ] || return 1
     printf '#!/bin/sh\n: > "%s/context.ran"\n' "$d" > "$d/ctx-stub"; chmod +x "$d/ctx-stub"
-    sed "s|^PATH=.*|PATH=$MOCK_BIN:/usr/bin:/bin|" "$d/modules/queue-runner.sh" > "$d/queue-runner.sh"
+    sed "s|^PATH=.*|PATH=$MOCK_BIN:$T_SYS_PATH|" "$d/modules/queue-runner.sh" > "$d/queue-runner.sh"
     PFCTX_CONTEXT_BIN="$d/ctx-stub" PFCTX_RESIZE_LOCK="$d/resize.lock" \
         PFCTX_PKG_BUSY_FILE="$d/pkg.busy" PFCTX_DEVD_RELOAD_FILE="$d/devd.reload" \
         PFCTX_LOG="$LOG" sh "$d/queue-runner.sh" || return 1
@@ -2205,8 +2218,13 @@ t62() {
     pfctx_net_snapshot_cleanup
 
     # (a2) snapshot_init: truncated xml sel output (rc=0, missing RS+END marker) must NOT accept partial XML record
-    MOCK_XML_SEL_TRUNC_MATCH="count(//interfaces/*)" MOCK_XML_SEL_TRUNC_OUT="2{RS}re0{FS}dhcp" \
-        pfctx_net_snapshot_init "$xml_file" "$d/resolv.conf" || return 1
+    # Exported, not "VAR=x func": FreeBSD sh does not pass such assignments to the children of a function,
+    # and the xml mock is a child. The function sets PFCTX_NET_SNAPSHOT_DIR here, so no subshell.
+    MOCK_XML_SEL_TRUNC_MATCH="count(//interfaces/*)"; MOCK_XML_SEL_TRUNC_OUT="2{RS}re0{FS}dhcp"
+    export MOCK_XML_SEL_TRUNC_MATCH MOCK_XML_SEL_TRUNC_OUT
+    _t62_rc=0; pfctx_net_snapshot_init "$xml_file" "$d/resolv.conf" || _t62_rc=$?
+    unset MOCK_XML_SEL_TRUNC_MATCH MOCK_XML_SEL_TRUNC_OUT
+    [ "$_t62_rc" -eq 0 ] || return 1
     grep -Fxq "re0|02:00:00:00:00:11|UP|WAN|192.0.2.50|255.255.255.0|0" "$PFCTX_NET_SNAPSHOT_DIR/ifaces.snap" \
         && grep -Fxq "em0|02:00:00:00:00:22|UP|LAN|192.168.10.254|255.255.255.0|0" "$PFCTX_NET_SNAPSHOT_DIR/ifaces.snap" || return 1
     pfctx_net_snapshot_cleanup
@@ -2249,8 +2267,11 @@ t62() {
     # (b4) reconcile_gateway: truncated xml sel output (rc=0) must skip safely without route mutation
     "$REAL_XMLSTARLET" ed -L -u "//interfaces/wan/ipaddr" -v "10.0.0.10" "$xml_file" || return 1
     : > "$MOCK_ROUTES_FILE"; : > "$ROUTE_LOG"
-    MOCK_XML_SEL_TRUNC_MATCH="count(//interfaces/wan)" MOCK_XML_SEL_TRUNC_OUT="1{FS}0" \
-        pfctx_net_reconcile_gateway "$xml_file" "10.0.0.1" "10.0.0.1" "0" || return 1
+    MOCK_XML_SEL_TRUNC_MATCH="count(//interfaces/wan)"; MOCK_XML_SEL_TRUNC_OUT="1{FS}0"
+    export MOCK_XML_SEL_TRUNC_MATCH MOCK_XML_SEL_TRUNC_OUT
+    _t62_rc=0; pfctx_net_reconcile_gateway "$xml_file" "10.0.0.1" "10.0.0.1" "0" || _t62_rc=$?
+    unset MOCK_XML_SEL_TRUNC_MATCH MOCK_XML_SEL_TRUNC_OUT
+    [ "$_t62_rc" -eq 0 ] || return 1
     [ -z "$(cur_default_gw)" ] && ! grep -q '^route add' "$ROUTE_LOG" || return 1
 
     # (b5) reconcile_gateway: whitespace-padded raw <ipaddr> must stay rejected (no normalize-space)

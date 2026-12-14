@@ -165,8 +165,8 @@ sandbox() {
         MOCK_HOSTNAME_FILE="$d/net/hostname" MOCK_ROUTES_FILE="$d/net/routes" MOCK_PFCTL_STATE_FILE="$d/pfctl.state" \
         IFACE_LOG="$d/iface.log" ROUTE_LOG="$d/route.log" HOSTNAME_LOG="$d/hostname.log" PFCTL_LOG="$d/pfctl.log" \
         XML_ED_LOG="$d/xmled.log" PHP_LOG="$d/php.log" PFSSH_LOG="$d/pfssh.log" FORBIDDEN_OPS_LOG="$d/forbidden.log"
-    netmock_patch_tree "$d" "$SRC_DIR" "$CONTEXT_ONLY" "$MOCK_BIN" "$MOCK_BIN:/usr/bin:/bin" || return 1
-    sed -e "s|^export PATH=.*|export PATH=\"$MOCK_BIN:/usr/bin:/bin\"|" "$PFCTL_OFF" > "$d/modules/pfctl_off"
+    netmock_patch_tree "$d" "$SRC_DIR" "$CONTEXT_ONLY" "$MOCK_BIN" "$MOCK_BIN:$T_SYS_PATH" || return 1
+    sed -e "s|^export PATH=.*|export PATH=\"$MOCK_BIN:$T_SYS_PATH\"|" "$PFCTL_OFF" > "$d/modules/pfctl_off"
     # shellcheck disable=SC2016 # The stub expands $PFCTX_EVENT_TYPE when it runs.
     printf '#!/bin/sh\necho "resize $PFCTX_EVENT_TYPE" >> "%s/resize.log"\nexit 0\n' "$d" > "$d/ResizeZfs"
     chmod +x "$d/modules/pfctl_off" "$d/ResizeZfs"
@@ -243,7 +243,7 @@ SSH_PUBLIC_KEY='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPolicyDisableKey00000000000
         echo 1 > "$d/pfctlcontext.pid"
         printf 'state=PENDING\ntype=cdrom\npid=1\ncreated_at=1\nattempts=0\nnext_retry_at=0\n' > "$d/events/ev.1"
         _md5=$(file_md5 "$xml_file")
-        PFCTX_EVENT_TYPE=cdrom run_ctx || return 1
+        ( export PFCTX_EVENT_TYPE=cdrom; run_ctx ) || return 1
         untouched "$_md5" || return 1
         [ "$(count_lines "$PHP_LOG")" -eq 0 ] && [ ! -e "$d/firstboot" ] \
             && [ "$(cat "$d/net.pid")" = "add" ] && [ -f "$d/pfcontext.apply.pending" ] \
@@ -286,7 +286,7 @@ t03() {
         echo 1 > "$d/pfctlcontext.pid"
         _md5=$(file_md5 "$xml_file")
         _rc=0
-        PFCTX_EVENT_TYPE=cdrom run_ctx || _rc=$?
+        ( export PFCTX_EVENT_TYPE=cdrom; run_ctx ) || _rc=$?
         [ "$_rc" -eq 1 ] && untouched "$_md5" && [ ! -e "$d/firstboot" ] \
             && [ "$(nfiles 'retry.*')" -eq 0 ] && [ "$(nfiles 'failed.*')" -eq 1 ] \
             && grep -q 'error_reason=invalid_pf_context' "$d"/events/failed.* \
@@ -322,10 +322,10 @@ t04() {
 t05() {
     sandbox t05 || return 1
     ctx "PF_CONTEXT='NO'"
-    PFCTX_EVENT_TYPE=cdrom run_ctx || return 1
+    ( export PFCTX_EVENT_TYPE=cdrom; run_ctx ) || return 1
     ! applied || return 1
     ctx "PF_CONTEXT='YES'"
-    PFCTX_EVENT_TYPE=cdrom run_ctx || return 1
+    ( export PFCTX_EVENT_TYPE=cdrom; run_ctx ) || return 1
     applied && [ -f "$d/firstboot" ] || return 1
     sandbox t05m || return 1
     ctx "PF_CONTEXT='NO'"
@@ -343,7 +343,7 @@ t06() {
     rm -f "$d/mnt/context.sh"
     _md5=$(file_md5 "$xml_file")
     _rc=0
-    MOCK_MOUNT_FAIL=1 PFCTX_EVENT_TYPE=cdrom run_ctx || _rc=$?
+    ( export MOCK_MOUNT_FAIL=1 PFCTX_EVENT_TYPE=cdrom; run_ctx ) || _rc=$?
     [ "$_rc" -eq 1 ] && untouched "$_md5" && [ "$(nfiles 'retry.*')" -eq 1 ] \
         && grep -q 'last_error_reason=cdrom_mount_failed' "$d"/events/retry.*
 }
@@ -571,7 +571,7 @@ T12EOF
 t1x_points() {
     _md5=$(file_md5 "$xml_file")
     _rc=0
-    PFCTX_EVENT_TYPE=cdrom run_ctx > "$d/out.ctx" 2>&1 || _rc=$?
+    ( export PFCTX_EVENT_TYPE=cdrom; run_ctx ) > "$d/out.ctx" 2>&1 || _rc=$?
     _ok=1
     case "$1" in
         enabled) [ "$_rc" -eq 0 ] && applied && [ -e "$d/ctx.ran" ] || _ok=0 ;;
@@ -669,24 +669,49 @@ env > '$d/env.dump'"
 # The isolated run gets none of the service descriptors (run lock fd 9 and the others, 4-9) in any
 # entry point, so a command context.sh leaves in the background does not keep the run lock.
 t16() {
-    sandbox t16 || return 1
+    # Part A: direct fd 4-9 check across all three entry points with PF_CONTEXT=NO (strict rc=0).
+    sandbox t16a || return 1
+    ctx "PF_CONTEXT=NO
+if [ -z \"\${PFCTX_LOG:-}\" ]; then
+    for _n in 4 5 6 7 8 9; do ( exec 2>/dev/null; : >&\$_n ) && echo \$_n >> '$d/fds.open'; done
+    echo ran >> '$d/ran.log'
+fi"
+    _ok=1
+    for _t16_p in ctx remap pfoff; do
+        : > "$d/ran.log"
+        case "$_t16_p" in
+            ctx) run_ctx > /dev/null 2>&1 || _ok=0 ;;
+            remap) t08_xml; t08_run > /dev/null 2>&1 || _ok=0 ;;
+            pfoff) echo 1 > "$d/pfctlcontext.pid"; sh "$d/modules/pfctl_off" > /dev/null 2>&1 || true ;;
+        esac
+        [ -s "$d/ran.log" ] || { echo "$_t16_p: context.sh not run"; _ok=0; }
+        if [ -e "$d/fds.open" ]; then echo "$_t16_p: open fds $(tr '\n' ' ' < "$d/fds.open")"; _ok=0; fi
+        t_lock_try "$PFCTX_RUN_LOCK" || { echo "$_t16_p: run lock held"; _ok=0; }
+        t_lock_try "$PFCTX_CONFIG_LOCK" || { echo "$_t16_p: config lock held"; _ok=0; }
+        rm -f "$d/fds.open"
+    done
+    [ "$_ok" -eq 1 ] || return 1
+
+    # Part B: a background child left by context.sh does not hold the run/config lock.
+    # FreeBSD timeout(1) is a subreaper (waits up to PFCTX_CTX_TIMEOUT, stops the child and exits 124,
+    # so ContextOnly sees invalid/rc=1); GNU timeout returns 0 immediately while sleep stays alive.
+    sandbox t16b || return 1
     ctx "PF_CONTEXT=NO
 if [ -z \"\${PFCTX_LOG:-}\" ]; then
     for _n in 4 5 6 7 8 9; do ( exec 2>/dev/null; : >&\$_n ) && echo \$_n >> '$d/fds.open'; done
     sleep 30 >/dev/null 2>&1 &
     echo \$! >> '$d/bg.pid'
 fi"
-    _ok=1
     for _t16_p in ctx remap pfoff; do
         case "$_t16_p" in
-            ctx) run_ctx > /dev/null 2>&1 || _ok=0 ;;
-            remap) t08_xml; t08_run > /dev/null 2>&1 || _ok=0 ;;
-            pfoff) echo 1 > "$d/pfctlcontext.pid"; sh "$d/modules/pfctl_off" > /dev/null 2>&1 || true ;;
+            ctx) ( export PFCTX_CTX_TIMEOUT=1; run_ctx ) > /dev/null 2>&1 || true ;;
+            remap) t08_xml; ( export PFCTX_CTX_TIMEOUT=1; t08_run ) > /dev/null 2>&1 || true ;;
+            pfoff) echo 1 > "$d/pfctlcontext.pid"; PFCTX_CTX_TIMEOUT=1 sh "$d/modules/pfctl_off" > /dev/null 2>&1 || true ;;
         esac
-        [ -s "$d/bg.pid" ] || { echo "$_t16_p: context.sh not run"; _ok=0; }
-        if [ -e "$d/fds.open" ]; then echo "$_t16_p: open fds $(tr '\n' ' ' < "$d/fds.open")"; _ok=0; fi
-        t_lock_try "$PFCTX_RUN_LOCK" || { echo "$_t16_p: run lock held"; _ok=0; }
-        t_lock_try "$PFCTX_CONFIG_LOCK" || { echo "$_t16_p: config lock held"; _ok=0; }
+        [ -s "$d/bg.pid" ] || { echo "$_t16_p(bg): context.sh not run"; _ok=0; }
+        if [ -e "$d/fds.open" ]; then echo "$_t16_p(bg): open fds $(tr '\n' ' ' < "$d/fds.open")"; _ok=0; fi
+        t_lock_try "$PFCTX_RUN_LOCK" || { echo "$_t16_p(bg): run lock held"; _ok=0; }
+        t_lock_try "$PFCTX_CONFIG_LOCK" || { echo "$_t16_p(bg): config lock held"; _ok=0; }
         rm -f "$d/fds.open"
     done
     while read -r _p; do kill "$_p" 2>/dev/null || true; done < "$d/bg.pid"
@@ -714,13 +739,13 @@ PASSWORD_ROOT='r00t-leak'"
     ctx 'PF_CONTEXT=${PFCTX_LOG:+maybe}'
     _md5=$(file_md5 "$xml_file")
     _rc=0
-    PFCTX_EVENT_TYPE=cdrom run_ctx || _rc=$?
+    ( export PFCTX_EVENT_TYPE=cdrom; run_ctx ) || _rc=$?
     [ "$_rc" -eq 1 ] && [ "$(file_md5 "$xml_file")" = "$_md5" ] && [ "$(count_lines "$XML_ED_LOG")" -eq 0 ] \
         && grep -q 'error_reason=invalid_pf_context' "$d"/events/failed.* || return 1
     # PF_CONTEXT exported by the caller is not the context's value: a context without it applies.
     sandbox t17c || return 1
     ctx ""
-    PF_CONTEXT=NO run_ctx > /dev/null 2>&1 && applied
+    ( export PF_CONTEXT=NO; run_ctx ) > /dev/null 2>&1 && applied
 }
 
 # ---------------------------------------------------------------- 18

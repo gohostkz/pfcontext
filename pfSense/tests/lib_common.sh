@@ -12,6 +12,77 @@ if [ -z "${PFCTX_LOGLEVEL_FILE:-}" ]; then
     export PFCTX_LOGLEVEL_FILE
 fi
 
+# Host paths of queue-runner.sh and ContextOnly (S2). tests/run.sh puts them under each suite's own
+# directory; a suite run directly would otherwise leave them on the host (/etc/ssh and the certificate
+# and SSH key records of an installed pfcontext, the devd reload request, the pkg and resize markers).
+# Each one that is not set yet points into ${TMPDIR:-/tmp} with this shell's PID: plain file names
+# whose directory exists (lock files are created there), and a directory name that is never created.
+_t_host_base="${TMPDIR:-/tmp}/pfctx_test_host.$$"
+: "${PFCTX_CERT_STATE:=$_t_host_base.webgui.cert.installed}"
+: "${PFCTX_SSHKEY_STATE:=$_t_host_base.sshkeys.installed}"
+: "${PFCTX_CERT_HOLD:=$_t_host_base.cert.hold}"
+: "${PFCTX_DHCP_PENDING:=$_t_host_base.dhcp.cleanup.pending}"
+: "${PFCTX_DHCP_DONE:=$_t_host_base.dhcp.cleanup.done}"
+: "${PFCTX_DEVD_RELOAD_FILE:=$_t_host_base.devd.reload}"
+: "${PFCTX_PKG_BUSY_FILE:=$_t_host_base.pkg.busy}"
+: "${PFCTX_RESIZE_LOCK:=$_t_host_base.resize.lock}"
+: "${PFCTX_SSH_DIR:=$_t_host_base.ssh.d}"
+export PFCTX_CERT_STATE PFCTX_SSHKEY_STATE PFCTX_CERT_HOLD PFCTX_DHCP_PENDING PFCTX_DHCP_DONE \
+    PFCTX_DEVD_RELOAD_FILE PFCTX_PKG_BUSY_FILE PFCTX_RESIZE_LOCK PFCTX_SSH_DIR
+
+# Every other host default of etc/, usr/, pkg/ that production writes, removes, signals or executes (VM3;
+# list: ${PFCTX_*:-/host/path} in etc/ usr/ pkg/). Same rule as above: a file in /tmp or /var/run gets a
+# plain name next to the ones above (its directory exists, as on pfSense); a path under a directory that
+# Linux does not have (/etc/context.d, /var/etc) or that only root may write (/root, /var/log,
+# /etc/cron.d) lives in "$_t_host_base.host.d", which is never created, so a write fails as it does on
+# Linux today instead of landing on the host. The ones tests/run.sh sets per suite (locks, boot state,
+# DNS pending, events, firstboot, var_etc, config cache/lock) get writable names here as there, so a
+# suite run directly behaves as under run.sh. Daemon pid files and binaries (devd,
+# cron) point there too: production would signal or start the host's daemons. A suite that needs one of
+# them sets it (run.sh sets several per suite; its values win, these only fill what is unset).
+# Not set here, because the suites rewrite the default inside their copy of the production script with sed
+# and an environment value would win over that copy (production reads ${PFCTX_X:-default}): PFCTX_RESOLV_CONF,
+# PFCTX_LOG, PFCTX_CONFIG_XML, PFCTX_XML_FILE, PFCTX_BACKUP_DIR, PFCTX_PF_PID_FILE, PFCTX_CONTEXT_BIN,
+# PFCTX_RESIZE_BIN. For these the sed lines of each suite are the isolation (README checklist; the host guard
+# of tests/emulate_pfsense_path.sh --guard-only checks them on pfSense).
+# Kept on the host default, read only and never reached for a write: PFCTX_BOOTING_FILE (existence of
+# pfSense's boot flag), PFCTX_CHANGEPASS and PFCTX_NEWSYSLOG_SRC (files read and copied from),
+# PFCTX_CONTEXT_DEV/PFCTX_CONTEXT_LABEL (handed to mount, always a mock), PFCTX_MODULES_DIR (code read;
+# empty default), PFCTX_PFSENSE_INC_DIR (only the DNS reload reads it; PFCTX_DNS_RELOAD_CMD below closes
+# that), PFCTX_APPLY_PENDING_FILE (derived from PFCTX_DNS_PENDING_FILE or PFCTX_RUN_LOCK; run.sh unsets it).
+_t_host_nodir="$_t_host_base.host.d"
+: "${PFCTX_CONFIG_CACHE:=$_t_host_base.config.cache}"
+: "${PFCTX_CONFIG_LOCK:=$_t_host_base.config.lock}"
+: "${PFCTX_RUN_LOCK:=$_t_host_base.pfcontext.lock}"
+: "${PFCTX_BOOT_LOCK:=$_t_host_base.boot.lock}"
+: "${PFCTX_BOOT_STATE:=$_t_host_base.boot.state}"
+: "${PFCTX_DNS_PENDING_FILE:=$_t_host_base.dns.pending}"
+: "${PFCTX_EVENT_DIR:=$_t_host_base.events}"
+: "${PFCTX_STATE_DIR:=$_t_host_nodir/etc/context.d}"
+: "${PFCTX_BRIDGES_FILE:=$_t_host_nodir/etc/context.d/bridges}"
+: "${PFCTX_FIRSTBOOT_FLAG:=$_t_host_base.firstboot}"
+: "${PFCTX_VAR_ETC_DIR:=$_t_host_base.var_etc}"
+: "${PFCTX_CRON_DIR:=$_t_host_nodir/etc/cron.d}"
+: "${PFCTX_ROOT_HOME:=$_t_host_nodir/root}"
+: "${AUTHORIZED_KEYS_FILE:=$_t_host_nodir/root/.ssh/authorized_keys}"
+: "${PFCTX_LOG_DIR:=$_t_host_nodir/var/log}"
+: "${PFCTX_CRON_PID:=$_t_host_nodir/var/run/cron.pid}"
+: "${PFCTX_DEVD_PID:=$_t_host_nodir/var/run/devd.pid}"
+: "${PFCTX_SSHD_PID:=$_t_host_nodir/var/run/sshd.pid}"
+: "${PFCTX_CRON_BIN:=$_t_host_nodir/usr/sbin/cron}"
+: "${PFCTX_DEVD_BIN:=$_t_host_nodir/sbin/devd}"
+export PFCTX_CONFIG_CACHE PFCTX_CONFIG_LOCK PFCTX_RUN_LOCK PFCTX_BOOT_LOCK PFCTX_BOOT_STATE PFCTX_DNS_PENDING_FILE \
+    PFCTX_EVENT_DIR PFCTX_STATE_DIR PFCTX_BRIDGES_FILE PFCTX_FIRSTBOOT_FLAG PFCTX_VAR_ETC_DIR PFCTX_CRON_DIR \
+    PFCTX_ROOT_HOME AUTHORIZED_KEYS_FILE PFCTX_LOG_DIR PFCTX_CRON_PID PFCTX_DEVD_PID PFCTX_SSHD_PID \
+    PFCTX_CRON_BIN PFCTX_DEVD_BIN
+
+# T_SYS_PATH - the system directories a sandbox puts after its mock directory when it rewrites the
+# "PATH=" line of a production script: sed "s|^PATH=.*|PATH=$MOCK_BIN:$T_SYS_PATH|". Never /sbin or
+# /usr/sbin (real ifconfig, route, sysctl, mount...). tests/emulate_pfsense_path.sh sets it to a directory
+# laid out like pfSense: no md5/md5sum/sha256/sha256sum (in /sbin there), no python3, no flock, fsync(1).
+: "${T_SYS_PATH:=/usr/bin:/bin}"
+export T_SYS_PATH
+
 # Print a 4-column tab-separated test result row and update PASS/FAIL/SKIP counters.
 # Args: $1 - case number, $2 - title, $3 - status (PASS|FAIL|SKIP), $4 - detail.
 report_case() {
@@ -118,6 +189,30 @@ first_executable_strict() {
     return 1
 }
 
+# DNS reload of reload-iface.sh (L1). Without PFCTX_DNS_RELOAD_CMD it loads the pfSense PHP API from
+# PFCTX_PFSENSE_INC_DIR (default /etc/inc) whenever that is set, /etc/inc or /etc/version exists or uname
+# says FreeBSD, i.e. on pfSense: system_resolvconf_generate(), services_dnsmasq_configure() and
+# services_unbound_configure() of the HOST then rewrite /etc/resolv.conf, /var/etc, /tmp/config.cache. On
+# Linux it skips with a WARN instead; a stub inc dir would need php and stub .inc files. A command that does
+# nothing takes the same branch on both: the reload "succeeds" ("pfSense DNS services synchronized") and
+# the resolv.conf check that follows runs as before. A suite that tests the PHP branch unsets it and points
+# PFCTX_PFSENSE_INC_DIR and PFCTX_DNS_PHP_BIN at stubs (test_dns.sh); never at /etc/inc.
+if [ -z "${PFCTX_DNS_RELOAD_CMD:-}" ]; then
+    PFCTX_DNS_RELOAD_CMD=$(first_executable_strict /usr/bin/true /bin/true) || PFCTX_DNS_RELOAD_CMD=/usr/bin/true
+fi
+export PFCTX_DNS_RELOAD_CMD
+
+# Every variable above that keeps production off a host path. A case that runs production under "env -i"
+# (an empty environment) passes them on itself, before its own assignments (later ones win in env):
+#   set --; for _v in $T_SANDBOX_ENV_VARS; do eval "set -- \"\$@\" \"$_v=\${$_v}\""; done
+#   env -i PATH="$MOCK_BIN:$T_SYS_PATH" "$@" PFCTX_LOG="$d/log" ... sh "$d/ContextOnly"
+T_SANDBOX_ENV_VARS="PFCTX_LOGLEVEL_FILE PFCTX_CERT_STATE PFCTX_SSHKEY_STATE PFCTX_CERT_HOLD PFCTX_DHCP_PENDING
+PFCTX_DHCP_DONE PFCTX_DEVD_RELOAD_FILE PFCTX_PKG_BUSY_FILE PFCTX_RESIZE_LOCK PFCTX_SSH_DIR PFCTX_CONFIG_CACHE
+PFCTX_CONFIG_LOCK PFCTX_RUN_LOCK PFCTX_BOOT_LOCK PFCTX_BOOT_STATE PFCTX_DNS_PENDING_FILE PFCTX_EVENT_DIR
+PFCTX_STATE_DIR PFCTX_BRIDGES_FILE PFCTX_FIRSTBOOT_FLAG PFCTX_VAR_ETC_DIR PFCTX_CRON_DIR PFCTX_ROOT_HOME
+AUTHORIZED_KEYS_FILE PFCTX_LOG_DIR PFCTX_CRON_PID PFCTX_DEVD_PID PFCTX_SSHD_PID PFCTX_CRON_BIN PFCTX_DEVD_BIN
+PFCTX_DNS_RELOAD_CMD"
+
 # Resolve real xmlstarlet binary respecting XMLSTARLET_BINARY override.
 # Output: executable path on stdout. Returns: 0 if found, 1 otherwise.
 resolve_xmlstarlet_binary() {
@@ -160,6 +255,57 @@ fi
 # "sed -i ''" into GNU "sed -i" only then: BSD sed (pfSense) takes "-i ''" itself.
 T_SED_GNU=0
 if sed --version >/dev/null 2>&1; then T_SED_GNU=1; fi
+
+# Put wrappers of the host's hash tools into directory $1: for each of md5 md5sum sha256 sha256sum found
+# in PATH or in /sbin, /usr/bin, /bin (pfSense keeps them in /sbin, which a sandbox PATH never contains),
+# "$1/<name>" runs it by absolute path. A file of that name already in $1 is kept, so a fake stays a fake.
+# Only these read-only tools are reachable this way. Args: $1 - directory. Returns: 0 on success.
+t_hash_tools_install() {
+    [ -d "$1" ] || mkdir -p "$1" || return 1
+    for _thi_n in md5 md5sum sha256 sha256sum; do
+        [ -e "$1/$_thi_n" ] && continue
+        _thi_p=$(first_executable_strict "$_thi_n" /sbin/"$_thi_n" /usr/bin/"$_thi_n" /bin/"$_thi_n") || continue
+        case "$_thi_p" in "$1"/*) continue ;; esac
+        [ ! -L "$1/$_thi_n" ] || continue
+        ( set -C; printf '#!/bin/sh\nexec "%s" "$@"\n' "$_thi_p" > "$1/$_thi_n" ) && chmod 0755 "$1/$_thi_n" || return 1
+    done
+    return 0
+}
+
+# Print the permission bits of file $1 as octal digits without a leading zero (640, 4755), the same
+# on GNU (stat -c %a) and BSD (stat -f %Lp gives the rwx bits, %Mp the setuid/setgid/sticky digit;
+# "%Mp%Lp" would print 0640). Args: $1 - path. Output: the mode. Returns: 0 on success, 1 otherwise.
+t_file_mode() {
+    if _tfm_v=$(stat -c '%a' "$1" 2>/dev/null); then
+        printf '%s\n' "$_tfm_v"
+        return 0
+    fi
+    _tfm_l=$(stat -f '%Lp' "$1" 2>/dev/null) || return 1
+    _tfm_m=$(stat -f '%Mp' "$1" 2>/dev/null) || return 1
+    case "$_tfm_m" in ''|0) printf '%s\n' "$_tfm_l" ;; *) printf '%s%s\n' "$_tfm_m" "$_tfm_l" ;; esac
+}
+
+# Write an fsync(1) mock to "$1/fsync" that first runs the shell command in $MOCK_SYNC_HOOK_CMD (when
+# set), then the host's fsync if there is one (FreeBSD: /usr/bin/fsync; sync-conf.sh prefers it to
+# sync), else sync. Suites that hook the flush before rename install it next to their sync mock, so the
+# hook runs on both branches. Args: $1 - directory. Returns: 0 on success.
+t_fsync_mock_install() {
+    _tfs_real=$(first_executable_strict fsync /usr/bin/fsync /bin/fsync || true)
+    case "$_tfs_real" in "$1"/*) _tfs_real="" ;; esac
+    _tfs_sync=$(first_executable_strict sync /bin/sync /usr/bin/sync) || return 1
+    rm -f "$1/fsync" || return 1
+    ( set -C
+      {
+        printf '#!/bin/sh\n'
+        printf 'if [ -n "${MOCK_SYNC_HOOK_CMD:-}" ]; then sh -c "$MOCK_SYNC_HOOK_CMD"; fi\n'
+        if [ -n "$_tfs_real" ]; then
+            printf 'exec "%s" "$@"\n' "$_tfs_real"
+        else
+            printf 'for _f in "$@"; do [ -e "$_f" ] || { echo "fsync: $_f: No such file or directory" >&2; exit 1; }; done\n'
+            printf 'exec "%s"\n' "$_tfs_sync"
+        fi
+      } > "$1/fsync" ) && chmod 0755 "$1/fsync"
+}
 
 # Try to take the lock on file $1 without waiting and release it at once.
 # Args: $1 - lock file. Returns: 0 if the lock was free, non-zero otherwise.
@@ -269,7 +415,9 @@ t_php_has_pcntl() {
 t_lockf_model_install() {
     _tlm_src="$SCRIPT_DIR/fixtures/lockf_freebsd_model.php"
     [ -f "$_tlm_src" ] || return 1
-    printf '#!/bin/sh\nexec "%s" "%s" "$@"\n' "$1" "$_tlm_src" > "$2/lockf" && chmod 0755 "$2/lockf"
+    # A new file only (noclobber after rm): never written through a link to the host's lockf.
+    rm -f "$2/lockf" || return 1
+    ( set -C; printf '#!/bin/sh\nexec "%s" "%s" "$@"\n' "$1" "$_tlm_src" > "$2/lockf" ) && chmod 0755 "$2/lockf"
 }
 
 # Run one test case: `run_case <num> <title> <function>`; needs TMPDIR_ROOT.

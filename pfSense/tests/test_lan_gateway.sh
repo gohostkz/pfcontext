@@ -115,7 +115,7 @@ EOF
 # and tracking route delete/change separately).
 cat > "$MOCK_BIN/netstat" <<'EOF'
 #!/bin/sh
-PATH="/usr/bin:/bin"
+PATH="${T_SYS_PATH:-/usr/bin:/bin}"
 [ "${MOCK_NETSTAT_FAIL:-0}" != "1" ] || exit 1
 [ "${MOCK_NETSTAT_EMPTY:-0}" != "1" ] || exit 0
 if [ -n "${MOCK_NETSTAT_EDIT_XML:-}" ] && [ -f "$MOCK_NETSTAT_EDIT_XML" ] \
@@ -167,7 +167,7 @@ exit 0
 EOF
 cat > "$MOCK_BIN/route" <<'EOF'
 #!/bin/sh
-PATH="/usr/bin:/bin"
+PATH="${T_SYS_PATH:-/usr/bin:/bin}"
 _rf="${MOCK_ROUTES_FILE:?}"
 echo "route $*" >> "${ROUTE_LOG:-/dev/null}"
 case "${1:-}" in
@@ -285,7 +285,7 @@ sandbox() {
         IFACE_LOG="$d/iface.log" ROUTE_LOG="$d/route.log" ROUTE_MUT_BAD_LOG="$d/route_bad.log" \
         HOSTNAME_LOG="$d/hostname.log" PFCTL_LOG="$d/pfctl.log" \
         XML_ED_LOG="$d/xmled.log" PFSSH_LOG="$d/pfssh.log" FORBIDDEN_OPS_LOG="$d/forbidden.log"
-    netmock_patch_tree "$d" "$SRC_DIR" "$CONTEXT_ONLY" "$MOCK_BIN" "$MOCK_BIN:/usr/bin:/bin" || return 1
+    netmock_patch_tree "$d" "$SRC_DIR" "$CONTEXT_ONLY" "$MOCK_BIN" "$MOCK_BIN:$T_SYS_PATH" || return 1
 }
 
 write_ctx() {
@@ -701,7 +701,7 @@ ETH0_IP='192.168.1.10'
 ETH0_MASK='255.255.255.0'
 ETH0_TYPE='lan'
 ETH0_GATEWAY='192.168.1.1'"
-    MOCK_NETSTAT_FAIL=1 run_ctx || return 1
+    ( export MOCK_NETSTAT_FAIL=1; run_ctx ) || return 1
     if ! assert_langw_xml "192.168.1.1" || [ "$(count_lines "$ROUTE_LOG")" -ne 0 ] \
         || ! grep -q '\[WARN\].*routing table' "$LOG"; then
         echo "t07a netstat fail added route"; return 1
@@ -714,7 +714,7 @@ ETH0_IP='192.168.1.10'
 ETH0_MASK='255.255.255.0'
 ETH0_TYPE='lan'
 ETH0_GATEWAY='192.168.1.1'"
-    MOCK_NETSTAT_EMPTY=1 run_ctx || return 1
+    ( export MOCK_NETSTAT_EMPTY=1; run_ctx ) || return 1
     if ! assert_langw_xml "192.168.1.1" || [ "$(count_lines "$ROUTE_LOG")" -ne 0 ]; then
         echo "t07b empty netstat added route"; return 1
     fi
@@ -740,7 +740,7 @@ ETH0_IP='192.168.1.10'
 ETH0_MASK='255.255.255.0'
 ETH0_TYPE='lan'
 ETH0_GATEWAY='192.168.1.1'"
-    MOCK_ROUTE_ADD_FAIL=1 run_ctx || return 1
+    ( export MOCK_ROUTE_ADD_FAIL=1; run_ctx ) || return 1
     if ! assert_langw_xml "192.168.1.1" \
         || ! grep -q '\[WARN\].*Failed adding default route' "$LOG"; then
         echo "t07d route add fail"; return 1
@@ -755,7 +755,7 @@ ETH0_MASK='255.255.255.0'
 ETH0_TYPE='lan'
 ETH0_GATEWAY='192.168.1.1'"
     _rc=0
-    MOCK_CONCURRENT_EDIT_XML="$d/concurrent.trig" run_ctx || _rc=$?
+    ( export MOCK_CONCURRENT_EDIT_XML="$d/concurrent.trig"; run_ctx ) || _rc=$?
     if [ "$_rc" -eq 0 ] || [ "$(count_lines "$ROUTE_LOG")" -ne 0 ] \
         || ! grep -q 'concurrent WebGUI edit' "$xml_file" \
         || [ "$(xsel "count(//gateways/gateway_item[name='LANGW'])" "$xml_file")" != "0" ]; then
@@ -770,7 +770,7 @@ ETH0_IP='192.168.1.10'
 ETH0_MASK='255.255.255.0'
 ETH0_TYPE='lan'
 ETH0_GATEWAY='192.168.1.1'"
-    MOCK_XML_FAIL_MATCH="LANGW" run_ctx || return 1
+    ( export MOCK_XML_FAIL_MATCH="LANGW"; run_ctx ) || return 1
     if [ "$(file_md5 "$xml_file")" != "$_md5" ] \
         || [ "$(count_lines "$ROUTE_LOG")" -ne 0 ] \
         || ! grep -q '\[WARN\].*LANGW' "$LOG"; then
@@ -786,7 +786,7 @@ ETH0_IP='192.168.1.10'
 ETH0_MASK='255.255.255.0'
 ETH0_TYPE='lan'
 ETH0_GATEWAY='192.168.1.1'"
-    MOCK_NETSTAT_EDIT_XML="$d/postcommit.trig" run_ctx || return 1
+    ( export MOCK_NETSTAT_EDIT_XML="$d/postcommit.trig"; run_ctx ) || return 1
     if [ "$(count_lines "$ROUTE_LOG")" -ne 0 ] \
         || ! grep -q 'post-commit WebGUI edit' "$xml_file" \
         || ! grep -q '\[WARN\].*config\.xml changed before live default route add' "$LOG"; then
@@ -802,7 +802,7 @@ ETH0_MASK='255.255.255.0'
 ETH0_TYPE='lan'
 ETH0_GATEWAY='192.168.1.1'"
     _rc=0
-    PFCTX_LOCK_TIMEOUT=1 MOCK_NETSTAT_HOLD_LOCK="$d/holdlock.trig" run_ctx || _rc=$?
+    ( export PFCTX_LOCK_TIMEOUT=1 MOCK_NETSTAT_HOLD_LOCK="$d/holdlock.trig"; run_ctx ) || _rc=$?
     _hpid=$(cat "$d/holdlock.trig.pid" 2>/dev/null || true)
     _held=1
     [ -n "$_hpid" ] && kill -0 "$_hpid" 2>/dev/null && _held=0
@@ -933,7 +933,8 @@ exit 0
 EOF
     chmod +x "$S/bin"/*
     t_lock_tool_install "$S/bin" || return 1
-    PATH="$S/bin:/usr/bin:/bin" TMPDIR="$S/tmp" \
+    t_hash_tools_install "$S/bin" || return 1
+    PATH="$S/bin:$T_SYS_PATH" TMPDIR="$S/tmp" \
         PFCTX_MODULES_DIR="$SRC_DIR/etc/context.d/modules" \
         PFCTX_STATE_DIR="$S/state" PFCTX_XML_FILE="$S/conf/config.xml" \
         PFCTX_RUN_LOCK="$S/run/pf.lock" PFCTX_RESIZE_LOCK="$S/run/rz.lock" \

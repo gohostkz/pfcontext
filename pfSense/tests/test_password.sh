@@ -1638,9 +1638,10 @@ EOF
 echo "Internet:"
 exit 0
 EOF
-    cat > "$case_dir/bin/uname" <<'EOF'
+    _t56_uname=$(first_executable_strict uname /usr/bin/uname /bin/uname) || exit 1
+    cat > "$case_dir/bin/uname" <<EOF
 #!/bin/sh
-if [ "${1:-}" = "-n" ]; then echo "old-host"; else /bin/uname "$@"; fi
+if [ "\${1:-}" = "-n" ]; then echo "old-host"; else exec "$_t56_uname" "\$@"; fi
 EOF
     cat > "$case_dir/bin/hostname" <<EOF
 #!/bin/sh
@@ -1655,8 +1656,10 @@ EOF
     ln -s "$REAL_XMLSTARLET" "$case_dir/bin/xml"
     ln -s "$PHP_REAL" "$case_dir/bin/php"
     chmod +x "$case_dir/bin/"*
+    # No /sbin or /usr/sbin (real route, sysctl, mount on pfSense): mocks, hash tools, system directories.
+    t_hash_tools_install "$case_dir/bin" || exit 1
     sed \
-        -e "s|^PATH=.*|PATH=$case_dir/bin:/usr/sbin:/usr/bin:/sbin:/bin|" \
+        -e "s|^PATH=.*|PATH=$case_dir/bin:$T_SYS_PATH|" \
         -e "s|^CONTEXT_MOUNT=.*|CONTEXT_MOUNT=\"$case_dir/mnt\"|" \
         -e "s|^PID=.*|PID=\"$case_dir/net.pid\"|" \
         -e "s|^xml_file=.*|xml_file=\"$xml_file\"|" \
@@ -1664,7 +1667,12 @@ EOF
         -e "s|\. /etc/context.d/modules/|. $PFCTX_MODULES_DIR/|g" \
         "$CONTEXT_ONLY" > "$case_dir/ContextOnly"
     chmod +x "$case_dir/ContextOnly"
-    env -i PATH="/usr/sbin:/usr/bin:/sbin:/bin" HOME="$case_dir" TMPDIR="$case_dir" \
+    # An empty environment, as the case requires, except the sandbox paths lib_common.sh sets for every
+    # host default (before the case's own ones, which win): without them ContextOnly would use the
+    # host's /var/run, /var/etc and the /etc/inc DNS reload.
+    set --
+    for _v in $T_SANDBOX_ENV_VARS; do eval "set -- \"\$@\" \"$_v=\${$_v}\""; done
+    env -i PATH="$case_dir/bin:$T_SYS_PATH" "$@" HOME="$case_dir" TMPDIR="$case_dir" \
         PFCTX_LOG="$LOG" PFCTX_RUN_LOCK="$case_dir/run.lock" PFCTX_EVENT_DIR="$case_dir/events" \
         PFCTX_CONFIG_LOCK="$case_dir/cfg.lock" PFCTX_CONFIG_CACHE="$case_dir/cfg.cache" \
         PFCTX_FIRSTBOOT_FLAG="$case_dir/firstboot" PFCTX_LOGLEVEL_FILE="$case_dir/loglevel" PFCTX_PF_PID_FILE="$case_dir/pf.pid" \

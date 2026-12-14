@@ -193,6 +193,9 @@ cat > "$MOCK_BIN/sync" <<EOF
 if [ -n "\${MOCK_SYNC_HOOK_CMD:-}" ]; then sh -c "\$MOCK_SYNC_HOOK_CMD"; fi
 exec "$REAL_SYNC" "\$@"
 EOF
+# sync-conf.sh flushes with fsync(1) where it exists (/usr/bin/fsync on FreeBSD) and with sync otherwise:
+# the same hook on both, so the injected change happens on pfSense too.
+t_fsync_mock_install "$MOCK_BIN" || { echo "cannot install the fsync mock" >&2; exit 1; }
 cat > "$MOCK_BIN/$T_LOCK_TOOL" <<EOF
 #!/bin/sh
 # Marker for t17: the holder subshell of lock.sh that called this lock tool (it lives for the whole wait
@@ -204,15 +207,48 @@ fi
 exec "$T_LOCK_BIN" "\$@"
 EOF
 chmod +x "$MOCK_BIN"/*
+# The hash tools ContextOnly needs, by absolute path: pfSense keeps md5/md5sum/sha256 in /sbin, which the
+# sandbox PATH ($MOCK_BIN:$T_SYS_PATH) never contains.
+if ! t_hash_tools_install "$MOCK_BIN"; then
+    report_case "0" "Подготовка песочницы (md5/sha256 в MOCK_BIN)" "FAIL" "hash_tools_install_failed"
+    echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
+    exit 1
+fi
 
 FAKE_MD5_FAIL="$TMPDIR_ROOT/fake_md5_fail"; FAKE_MD5_EMPTY="$TMPDIR_ROOT/fake_md5_empty"
 mkdir -p "$FAKE_MD5_FAIL" "$FAKE_MD5_EMPTY"
+# lock.sh prefers md5 (FreeBSD) to md5sum: each fake directory holds both, or the real md5 that
+# t_hash_tools_install put into $MOCK_BIN would be used on pfSense and the fault never injected.
 printf '#!/bin/sh\necho "0123456789abcdef0123456789abcdef  -"\nexit 1\n' > "$FAKE_MD5_FAIL/md5sum"
+printf '#!/bin/sh\necho "0123456789abcdef0123456789abcdef"\nexit 1\n' > "$FAKE_MD5_FAIL/md5"
 printf '#!/bin/sh\necho ""\nexit 0\n' > "$FAKE_MD5_EMPTY/md5sum"
-chmod +x "$FAKE_MD5_FAIL/md5sum" "$FAKE_MD5_EMPTY/md5sum"
+printf '#!/bin/sh\necho ""\nexit 0\n' > "$FAKE_MD5_EMPTY/md5"
+chmod +x "$FAKE_MD5_FAIL/md5sum" "$FAKE_MD5_FAIL/md5" "$FAKE_MD5_EMPTY/md5sum" "$FAKE_MD5_EMPTY/md5"
 
 export REAL_XMLSTARLET_BIN="$REAL_XMLSTARLET"
-export PATH="$MOCK_BIN:$PATH"
+# Never the host's PATH (on pfSense as root it holds /sbin and /usr/local/sbin: real ifconfig, route,
+# sysctl, pfSsh.php). Hash tools by absolute path, the rest from the system directories (T_SYS_PATH).
+t_hash_tools_install "$MOCK_BIN" || { echo "cannot install hash tool wrappers" >&2; exit 1; }
+export PATH="$MOCK_BIN:$T_SYS_PATH"
+
+# reload-iface.sh is sourced from a copy whose host paths point into the sandbox: /etc/rc.reload_all (a
+# mock that fails loudly: no case may reach it), the pf pid file and resolv.conf of the host.
+cat > "$MOCK_BIN/rc.reload_all" <<'EOF'
+#!/bin/sh
+echo "rc.reload_all mock: a sandbox reached the service reload" >&2
+exit 97
+EOF
+chmod +x "$MOCK_BIN/rc.reload_all"
+# lock.sh and net-state.sh sit next to it: reload-iface.sh looks there before /etc/context.d/modules.
+mkdir -p "$TMPDIR_ROOT/modules" || exit 1
+for _m in lock.sh net-state.sh; do
+    cp "$(dirname -- "$RELOAD_IFACE")/$_m" "$TMPDIR_ROOT/modules/$_m" || exit 1
+done
+sed -e "s|/etc/rc.reload_all|$MOCK_BIN/rc.reload_all|g" \
+    -e "s|/var/run/pfctlcontext.pid|$TMPDIR_ROOT/pfctlcontext.pid|g" \
+    -e "s|/etc/resolv.conf|$TMPDIR_ROOT/resolv.conf|g" \
+    "$RELOAD_IFACE" > "$TMPDIR_ROOT/modules/reload-iface.sh" || exit 1
+RELOAD_IFACE="$TMPDIR_ROOT/modules/reload-iface.sh"
 
 PASS_BLOCK="$TMPDIR_ROOT/pass_block.sh"
 sed -n '/^# --- Password override logic ---$/,/^# --- Gateway and default route configuration ---$/p' "$CONTEXT_ONLY" | sed '$d' > "$PASS_BLOCK"
@@ -221,7 +257,7 @@ sed -n '/^# Remove the PID file after successful completion of operations/,$p' "
 
 # ---- helpers ----
 file_md5() { "$REAL_MD5SUM" "$1" | awk '{print $1}'; }
-file_mode() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Mp%Lp' "$1"; }
+file_mode() { t_file_mode "$1"; }
 xsel() { "$REAL_XMLSTARLET" sel -t -v "$1" "$2"; }
 count_own_tmp() { find "$1" -maxdepth 1 -name '.config.xml.tmp.*' | wc -l | awk '{print $1}'; }
 count_lines() { if [ -f "$1" ]; then wc -l < "$1" | awk '{print $1}'; else echo 0; fi; }
@@ -238,10 +274,14 @@ build_xml() {
 reset_env() {
     for v in MOCK_FAIL_MKTEMP MOCK_FAIL_CP MOCK_CP_TORN_CMD MOCK_CP_AFTER_CMD MOCK_FAIL_MV MOCK_MV_HOOK_CMD \
              MOCK_SYNC_HOOK_CMD MOCK_FLOCK_MARK MOCK_FAIL_VAL_FILE MOCK_AFTER_CP_CMD MOCK_UPDATE_REVISION \
-             MOCK_CP_LOCK_LOG PFCTX_CONFIG_CACHE AUTHORIZED_KEYS_FILE PFCTX_FORCE_CHOWN NET_LOG \
+             MOCK_CP_LOCK_LOG PFCTX_FORCE_CHOWN NET_LOG \
              XML_BASELINE_HASH XML_BASELINE_TRACKED; do
         unset "$v" 2>/dev/null || true
     done
+    # Sandbox paths are reset to sandbox values, never unset: unset falls back to the host defaults
+    # /tmp/config.cache and /root/.ssh/authorized_keys (VM4: t23 deleted the host config.cache).
+    export PFCTX_CONFIG_CACHE="${d:?reset_env needs the case dir}/config.cache"
+    export AUTHORIZED_KEYS_FILE="$d/no_root_home/.ssh/authorized_keys"
     PASSWORD_SYNC_FAILED="NO"; XML_SYNC_FAILED="NO"; CONTEXT_ERROR="NO"
     RC_RELOAD_ALL="NO"; RC_RELOAD_IFACE="NO"; PFCTL=""; PASSWORD_ROOT=""; PASSWORD=""; SSH_PUBLIC_KEY=""
     export PASSWORD_SYNC_FAILED XML_SYNC_FAILED CONTEXT_ERROR RC_RELOAD_ALL RC_RELOAD_IFACE
@@ -284,7 +324,7 @@ run_head() {
     sed -n '1,/^: "\${WAN_GATEWAY:=}"/p' "$CONTEXT_ONLY" | sed '$d' \
       | sed -e "s|/cf/conf/config.xml|$d/config.xml|g" -e "s|/cf/conf/backup/|$d/backup/|g" \
             -e "s|/var/log/context.log|$d/ctx.log|g" -e "s|/etc/context.d/net.pid|$d/net.pid|g" \
-            -e "s|/mnt/context|$d/mnt|g" -e "s|^PATH=.*|PATH=$path_prefix$MOCK_BIN:/usr/bin:/bin|" > "$d/head.sh"
+            -e "s|/mnt/context|$d/mnt|g" -e "s|^PATH=.*|PATH=$path_prefix$MOCK_BIN:$T_SYS_PATH|" > "$d/head.sh"
     printf '%s\n' "$extra" >> "$d/head.sh"
     printf '%s\n' 'ifconfig -l; route -n get default; echo REACHED_NET' >> "$d/head.sh"
     printf '%s\n' 'echo "BASE=${XML_BASELINE_HASH:-}"; echo "COPY=$('"$REAL_MD5SUM"' "$backup_xml_file" 2>/dev/null | cut -d" " -f1)"' >> "$d/head.sh"
@@ -340,7 +380,7 @@ t06() {
     new_case t06
     export MOCK_FAIL_CP=1
     run_head ""
-    head_blocked && [ "$(count_lines "$d/net.log")" -eq 0 ]
+    head_blocked && [ "$(count_lines "$d/net.log")" -eq 0 ] && grep -q 'failed to copy' "$d/ctx.log"
 }
 # ---------------------------------------------------------------- 7
 t07() {
@@ -680,7 +720,7 @@ EOF
     sed -n '1,/^: "\${WAN_GATEWAY:=}"/p' "$CONTEXT_ONLY" | sed '$d' \
       | sed -e "s|/cf/conf/config.xml|$d/config.xml|g" -e "s|/cf/conf/backup/|$d/backup/|g" \
             -e "s|/var/log/context.log|$d/ctx.log|g" -e "s|/etc/context.d/net.pid|$d/net.pid|g" \
-            -e "s|/mnt/context|$d/mnt|g" -e "s|^PATH=.*|PATH=$MOCK_BIN:/usr/bin:/bin|" > "$d/head.sh"
+            -e "s|/mnt/context|$d/mnt|g" -e "s|^PATH=.*|PATH=$MOCK_BIN:$T_SYS_PATH|" > "$d/head.sh"
     sed -n '/^: "\${WAN_GATEWAY:=}"/,/^# Mount the CD-ROM if it is not mounted yet$/p' "$CONTEXT_ONLY" | sed '$d' >> "$d/head.sh"
     sed -n '/^# Mount the CD-ROM if it is not mounted yet$/,/^# Unmount the disk after all operations are complete$/p' "$CONTEXT_ONLY" | sed '$d' \
       | sed -e "s|/mnt/context|$d/mnt|g" >> "$d/head.sh"
@@ -691,12 +731,13 @@ echo "BASEF=${XML_BASELINE_FILE:-}"
 echo "TRK=${XML_BASELINE_TRACKED:-}"; echo "HASH=${XML_BASELINE_HASH:-}"
 echo "XFAIL=${XML_SYNC_FAILED:-}"; echo "CERR=${CONTEXT_ERROR:-}"
 echo "LOCKV=${PFCTX_CONFIG_LOCK:-}"; echo "TMO=${PFCTX_LOCK_TIMEOUT:-}"; echo "WAN=${WAN_GATEWAY:-}"
-echo "REALHASH=$(md5sum "$xml_file" | cut -d' ' -f1)"
 rm -f "${XML_BASELINE_FILE:-}"
 EOF
+    # The reference hash through the host's md5sum by absolute path (not in the sandbox PATH on pfSense).
+    printf 'echo "REALHASH=$('"'%s'"' "$xml_file" | cut -d" " -f1)"\n' "$REAL_MD5SUM" >> "$d/head.sh"
     PFCTX_CONFIG_LOCK="$d/config.lock"; PFCTX_LOCK_TIMEOUT=5; export PFCTX_CONFIG_LOCK PFCTX_LOCK_TIMEOUT
     sh "$d/head.sh" > "$d/head.out" 2>&1 || return 1
-    grep -qx "PATHV=$MOCK_BIN:/usr/bin:/bin" "$d/head.out" && grep -qx "CTXF=$d/mnt/context.sh" "$d/head.out" \
+    grep -qx "PATHV=$MOCK_BIN:$T_SYS_PATH" "$d/head.out" && grep -qx "CTXF=$d/mnt/context.sh" "$d/head.out" \
         && grep -qx "XML=$d/config.xml" "$d/head.out" && grep -q "^BAK=$d/backup/config.xml\." "$d/head.out" \
         && grep -qx "LOGV=$d/ctx.log" "$d/head.out" && grep -qx "PIDV=$d/net.pid" "$d/head.out" \
         && grep -q "^BASEF=$d/tmp/pfctx_base\." "$d/head.out" \

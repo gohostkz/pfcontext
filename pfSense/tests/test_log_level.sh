@@ -141,11 +141,31 @@ cat > "$MOCK_BIN/env" <<'EOF'
 printf '%s\n' "$*" >> "${ENV_LOG:-/dev/null}"
 exec /usr/bin/env "$@"
 EOF
+REAL_MV=$(first_executable mv)
+REAL_RM=$(first_executable rm)
+cat > "$MOCK_BIN/mv" <<EOF
+#!/bin/sh
+if [ "\${MOCK_FAIL_MV_LOGLEVEL:-0}" = "1" ]; then
+    _mv_last=""
+    for _mv_a in "\$@"; do _mv_last="\$_mv_a"; done
+    case "\$_mv_last" in *loglevel) exit 1 ;; esac
+fi
+exec "$REAL_MV" "\$@"
+EOF
+cat > "$MOCK_BIN/rm" <<EOF
+#!/bin/sh
+if [ "\${MOCK_FAIL_RM_LOGLEVEL:-0}" = "1" ]; then
+    for _rm_a in "\$@"; do
+        case "\$_rm_a" in *loglevel) exit 1 ;; esac
+    done
+fi
+exec "$REAL_RM" "\$@"
+EOF
 chmod +x "$MOCK_BIN"/*
 
 xsel() { "$REAL_XMLSTARLET" sel -t -v "$1" "$2"; }
 count_lines() { if [ -f "$1" ]; then wc -l < "$1" | awk '{print $1}'; else echo 0; fi; }
-file_mode() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Mp%Lp' "$1" 2>/dev/null; }
+file_mode() { t_file_mode "$1"; }
 file_ino() { stat -c '%i' "$1" 2>/dev/null || stat -f '%i' "$1" 2>/dev/null; }
 
 # Isolated per-case sandbox for ContextOnly, iface-remap.sh, pfctl_off, queue-runner.sh, rc.d.
@@ -158,7 +178,7 @@ sandbox() {
               PFCTX_CTX_POLICY PFCTX_CTX_LOG_LEVEL _pfctx_log_level PFCTX_LOG_DEBUG \
               _ctx_defer_on _ctx_defer_lock _ctx_defer_start _ctx_defer_src _ctx_in_signal _ctx_traps_set \
               _PFCTX_PARENT_EXIT_TRAP _PFCTX_PARENT_INT_TRAP _PFCTX_PARENT_TERM_TRAP \
-              DATE_TRACE ENV_DUMP_ON_DATE MOCK_MOUNT_FAIL MOCK_MOUNT_SIGNAL_FILE MOCK_MOUNT_WRITE_OFF MOCK_DATE_SIG_FILE MOCK_SRC_SIG_FILE MOCK_MOUNTED_LINE; do
+              DATE_TRACE ENV_DUMP_ON_DATE MOCK_MOUNT_FAIL MOCK_MOUNT_SIGNAL_FILE MOCK_MOUNT_WRITE_OFF MOCK_DATE_SIG_FILE MOCK_SRC_SIG_FILE MOCK_MOUNTED_LINE MOCK_FAIL_MV_LOGLEVEL MOCK_FAIL_RM_LOGLEVEL; do
         unset "$_v" 2>/dev/null || true
     done
     xml_file="$d/config.xml"
@@ -190,8 +210,8 @@ sandbox() {
         MOCK_HOSTNAME_FILE="$d/net/hostname" MOCK_ROUTES_FILE="$d/net/routes" MOCK_PFCTL_STATE_FILE="$d/pfctl.state" \
         IFACE_LOG="$d/iface.log" ROUTE_LOG="$d/route.log" HOSTNAME_LOG="$d/hostname.log" PFCTL_LOG="$d/pfctl.log" \
         XML_ED_LOG="$d/xmled.log" PFSSH_LOG="$d/pfssh.log" FORBIDDEN_OPS_LOG="$d/forbidden.log"
-    netmock_patch_tree "$d" "$SRC_DIR" "$CONTEXT_ONLY" "$MOCK_BIN" "$MOCK_BIN:/usr/bin:/bin" || return 1
-    sed -e "s|^export PATH=.*|export PATH=\"$MOCK_BIN:/usr/bin:/bin\"|" "$PFCTL_OFF" > "$d/modules/pfctl_off"
+    netmock_patch_tree "$d" "$SRC_DIR" "$CONTEXT_ONLY" "$MOCK_BIN" "$MOCK_BIN:$T_SYS_PATH" || return 1
+    sed -e "s|^export PATH=.*|export PATH=\"$MOCK_BIN:$T_SYS_PATH\"|" "$PFCTL_OFF" > "$d/modules/pfctl_off"
     cat > "$d/ResizeZfs" <<EOF
 #!/bin/sh
 . "$d/modules/lock.sh"
@@ -230,7 +250,7 @@ t01() {
     sandbox t01 || return 1
     _t01_u="$d/unit.log"
     (
-        PATH="$MOCK_BIN:/usr/bin:/bin"
+        PATH="$MOCK_BIN:$T_SYS_PATH"
         export PATH
         # shellcheck source=/dev/null
         . "$d/modules/lock.sh"
@@ -400,7 +420,7 @@ t03() {
         printf 'OFF\n' > "$LL_FILE"
         : > "$LOG"
         ctx "$_val"
-        PFCTX_LOG_DEBUG=1 run_ctx || return 1
+        ( export PFCTX_LOG_DEBUG=1; run_ctx ) || return 1
         if [ -e "$LL_FILE" ] || ! grep -q '\[INFO\]' "$LOG"; then
             echo "t03a unset ($_val)"; return 1
         fi
@@ -410,7 +430,7 @@ t03() {
     printf 'OFF\n' > "$LL_FILE"
     : > "$LOG"
     ctx "PF_CONTEXT_LOG_LEVEL='SecretInvalidToken42'"
-    PFCTX_LOG_DEBUG=1 run_ctx || return 1
+    ( export PFCTX_LOG_DEBUG=1; run_ctx ) || return 1
     if [ -e "$LL_FILE" ] \
         || [ "$(grep -c '\[WARN\].*PF_CONTEXT_LOG_LEVEL' "$LOG")" -ne 1 ] \
         || grep -Fq 'SecretInvalidToken42' "$LOG" \
@@ -446,7 +466,7 @@ PF_CONTEXT_LOG_LEVEL='DEBUG'"
     : > "$LOG"
     rm -f "$d/mnt/context.sh"
     _rc=0
-    MOCK_MOUNT_FAIL=1 run_ctx || _rc=$?
+    ( export MOCK_MOUNT_FAIL=1; run_ctx ) || _rc=$?
     if [ "$_rc" -ne 1 ] || [ "$(cat "$LL_FILE")" != "OFF" ] || [ -s "$LOG" ]; then
         echo "t03a unreadable"; return 1
     fi
@@ -527,13 +547,11 @@ PF_CONTEXT_LOG_LEVEL=OFF'
 # emits ONE unfiltered WARN even when effective level is OFF, target is untouched,
 # run succeeds (rc=0), and in-process level applies to the rest of this run.
 t05() {
-    # (a) Read-only directory when saving OFF -> 1 unfiltered WARN, rc=0, rest suppressed by OFF!
+    # (a) Write failure when saving OFF -> 1 unfiltered WARN, rc=0, rest suppressed by OFF!
     sandbox t05a || return 1
     ctx "PF_CONTEXT_LOG_LEVEL='OFF'"
-    chmod 0555 "$d/state"
     _rc=0
-    run_ctx || _rc=$?
-    chmod 0755 "$d/state"
+    ( export MOCK_FAIL_MV_LOGLEVEL=1; run_ctx ) || _rc=$?
     if [ "$_rc" -ne 0 ] || [ -e "$LL_FILE" ] \
         || [ "$(count_lines "$LOG")" -ne 1 ] \
         || ! grep -q '\[WARN\].*\[ContextOnly\]' "$LOG" \
@@ -563,14 +581,12 @@ t05() {
         echo "t05c dir remove"; return 1
     fi
 
-    # (d) Read-only dir when removing existing OFF file on PF_CONTEXT=NO -> file stays, 1 WARN, rc=0!
+    # (d) Remove failure on existing OFF file with PF_CONTEXT=NO -> file stays, 1 WARN, rc=0!
     sandbox t05d || return 1
     printf 'OFF\n' > "$LL_FILE"
     ctx "PF_CONTEXT='NO'"
-    chmod 0555 "$d/state"
     _rc=0
-    run_ctx || _rc=$?
-    chmod 0755 "$d/state"
+    ( export MOCK_FAIL_RM_LOGLEVEL=1; run_ctx ) || _rc=$?
     if [ "$_rc" -ne 0 ] || [ "$(cat "$LL_FILE")" != "OFF" ] \
         || ! grep -q '\[WARN\].*\[ContextOnly\]' "$LOG" \
         || ! grep -q 'PF_CONTEXT=NO: the context is ignored' "$LOG"; then
@@ -621,10 +637,10 @@ _ctx_defer_start='forged_start'
 _ctx_defer_src='forged_src'
 _ctx_in_signal='1'
 _ctx_traps_set='0'"
-    ENV_DUMP_ON_DATE="$d/date.env" \
+    ( export ENV_DUMP_ON_DATE="$d/date.env" \
         _pfctx_log_level="OFF" PFCTX_CTX_LOG_LEVEL="off" PF_CONTEXT_LOG_LEVEL="OFF" \
-        _ctx_defer_on="0" _ctx_defer_lock="env_forged" _ctx_in_signal="1" _ctx_traps_set="1" \
-        run_ctx || return 1
+        _ctx_defer_on="0" _ctx_defer_lock="env_forged" _ctx_in_signal="1" _ctx_traps_set="1"
+        run_ctx ) || return 1
     if [ -e "$d/evil_ll" ] || [ -e "$LL_FILE" ] \
         || ! grep -q 'Completed run (exit_code=0)' "$LOG" \
         || grep -q 'forged' "$LOG" \
@@ -636,7 +652,7 @@ _ctx_traps_set='0'"
     # (b2) Synthetic invalid/secret PF_CONTEXT_LOG_LEVEL in context.sh (under set -a) must NOT leak to child env or log.
     sandbox t06b2 || return 1
     ctx "PF_CONTEXT_LOG_LEVEL='SecretLogLevel_LeakCheck_99'"
-    ENV_DUMP_ON_DATE="$d/date.env" run_ctx || return 1
+    ( export ENV_DUMP_ON_DATE="$d/date.env"; run_ctx ) || return 1
     if grep -q '^PF_CONTEXT_LOG_LEVEL=' "$d/date.env" \
         || grep -Fq 'SecretLogLevel_LeakCheck_99' "$d/date.env" \
         || grep -Fq 'SecretLogLevel_LeakCheck_99' "$LOG"; then
@@ -678,7 +694,7 @@ if [ -n \"\${MOCK_SRC_SIG_FILE:-}\" ]; then : > \"\$MOCK_SRC_SIG_FILE\"; sleep 1
     ctx "PF_CONTEXT_LOG_LEVEL='SecretSrcExit_77'
 PASSWORD='SecretSrcExitPw_77'
 [ -z \"\${PFCTX_LOG:-}\" ] || exit 0"
-    ENV_DUMP_ON_DATE="$d/date.env" run_ctx || return 1
+    ( export ENV_DUMP_ON_DATE="$d/date.env"; run_ctx ) || return 1
     if [ ! -s "$d/date.env" ] \
         || grep -Eq '^(PF_CONTEXT_LOG_LEVEL|PASSWORD|PASSWORD_ROOT)=' "$d/date.env" \
         || grep -Fq 'SecretSrcExit_77' "$d/date.env" \
@@ -746,7 +762,7 @@ t07() {
     printf 'run_id=99.1\nconfig_hash=x\n' > "$d/pfcontext.apply.pending"
     printf 'state=RETRY_PENDING\ntype=cdrom\npid=1\nattempts=1\nnext_retry_at=9999999999\nrun_id=99.1\n' > "$d/events/retry.1"
     _rc=0
-    PFCTX_EVENT_TYPE=cdrom run_ctx || _rc=$?
+    ( export PFCTX_EVENT_TYPE=cdrom; run_ctx ) || _rc=$?
     if [ "$_rc" -ne 75 ] \
         || [ "$(grep -c 'Acquired run lock ' "$LOG")" -ne 1 ] \
         || [ "$(grep -c '=== START ContextOnly ===' "$LOG")" -ne 0 ] \
@@ -790,7 +806,7 @@ EOF
         printf '#!/bin/sh\n'
         # shellcheck disable=SC2016 # Expanded inside the generated ContextOnly copy.
         printf '[ "${PFCTX_RERUN_COUNT:-0}" -eq 1 ] && cp "%s" "%s/log_at_exec" 2>/dev/null || true\n' "$LOG" "$d"
-        sed -e '1d' -e "s|^PATH=.*|PATH=\"$d/mbin:/usr/bin:/bin\"|" "$d/ContextOnly"
+        sed -e '1d' -e "s|^PATH=.*|PATH=\"$d/mbin:$T_SYS_PATH\"|" "$d/ContextOnly"
     } > "$d/ContextOnly.m" && mv "$d/ContextOnly.m" "$d/ContextOnly"
     chmod +x "$d/ContextOnly"
     run_ctx || return 1
@@ -900,7 +916,7 @@ EOF
     sandbox t07i || return 1
     rm -f "$d/mnt/context.sh"
     _rc=0
-    MOCK_MOUNT_WRITE_OFF="$LL_FILE" MOCK_MOUNT_FAIL=1 run_ctx || _rc=$?
+    ( export MOCK_MOUNT_WRITE_OFF="$LL_FILE" MOCK_MOUNT_FAIL=1; run_ctx ) || _rc=$?
     if [ "$_rc" -ne 1 ] \
         || [ "$(cat "$LL_FILE")" != "OFF" ] \
         || [ "$(grep -c 'Acquired run lock ' "$LOG")" -ne 1 ] \
@@ -981,7 +997,7 @@ EOF
     # 3) Deferred devd event while booting: rc=75, event queued in $d/events/ev.*, 0 bytes to LOG.
     : > "$d/booting"
     _rc=0
-    PFCTX_EVENT_TYPE=ifattach run_ctx || _rc=$?
+    ( export PFCTX_EVENT_TYPE=ifattach; run_ctx ) || _rc=$?
     if [ "$_rc" -ne 75 ] || [ -s "$LOG" ] \
         || [ "$(ev_count -name 'ev.*')" -ne 1 ] \
         || ! grep -q '^type=ifattach$' "$d"/events/ev.*; then
@@ -1021,14 +1037,14 @@ t09() {
 
     : > "$LOG"
     rm -f "$d/mnt/context.sh"
-    MOCK_MOUNT_FAIL=1 run_ctx --early || return 1
+    ( export MOCK_MOUNT_FAIL=1; run_ctx --early ) || return 1
     if ! grep -q '\[WARN\].*\[ContextOnly\].*cannot mount' "$LOG" || ! grep -q 'Acquired run lock ' "$LOG"; then
         echo "t09 early"; return 1
     fi
 
     : > "$LOG"
     _rc=0
-    MOCK_MOUNT_FAIL=1 run_ctx || _rc=$?
+    ( export MOCK_MOUNT_FAIL=1; run_ctx ) || _rc=$?
     if [ "$_rc" -ne 1 ] || ! grep -q '\[ERROR\].*\[ContextOnly\].*Failed to mount' "$LOG" || ! grep -q 'Acquired run lock ' "$LOG"; then
         echo "t09 normal"; return 1
     fi
@@ -1038,7 +1054,7 @@ t09() {
     : > "$LOG"
     PFCTX_CONFIG_XML="$xml_file" PFCTX_BACKUP_DIR="$d/backup" sh "$d/modules/iface-remap.sh" || return 1
     _rc=0
-    MOCK_MOUNT_FAIL=1 run_ctx || _rc=$?
+    ( export MOCK_MOUNT_FAIL=1; run_ctx ) || _rc=$?
     if [ "$_rc" -ne 1 ] || [ -s "$LOG" ] || [ "$(cat "$LL_FILE")" != "OFF" ]; then
         echo "t09 with OFF"; return 1
     fi
@@ -1105,7 +1121,8 @@ EOF
 
 t10_run_gi() {
     t_lock_tool_install "$S/bin" || return 1
-    PATH="$S/bin:/usr/bin:/bin" TMPDIR="$S/tmp" \
+    t_hash_tools_install "$S/bin" || return 1
+    PATH="$S/bin:$T_SYS_PATH" TMPDIR="$S/tmp" \
         PFCTX_MODULES_DIR="$SRC_DIR/etc/context.d/modules" \
         PFCTX_STATE_DIR="$S/state" PFCTX_XML_FILE="$S/conf/config.xml" \
         PFCTX_RUN_LOCK="$S/run/pf.lock" PFCTX_RESIZE_LOCK="$S/run/rz.lock" \
@@ -1153,13 +1170,19 @@ t10() {
         echo "t10c dir rc=$_rc"; return 1
     fi
 
-    # (d) Read-only state dir where regular loglevel cannot be removed -> --all fails, NO shutdown!
+    # (d) Remove failure on regular loglevel -> --all fails, file stays, NO shutdown!
     t10_setup_gi t10d
     printf 'OFF\n' > "$S/state/loglevel"
-    chmod 0555 "$S/state"
+    cat > "$S/bin/rm" <<EOF
+#!/bin/sh
+for _rm_a in "\$@"; do
+    case "\$_rm_a" in *loglevel) exit 1 ;; esac
+done
+exec "$REAL_RM" "\$@"
+EOF
+    chmod +x "$S/bin/rm"
     _rc=0
     t10_run_gi --all --keep-admin-password --yes || _rc=$?
-    chmod 0755 "$S/state"
     if [ "$_rc" -ne 1 ] || [ ! -f "$S/state/loglevel" ] || [ -e "$S/shutdown.calls" ]; then
         echo "t10d ro-dir rc=$_rc"; return 1
     fi
@@ -1197,14 +1220,20 @@ t11() {
         echo "t11c symlink"; return 1
     fi
 
-    # (d) Read-only dir on full removal -> warns on stderr, exits 0.
+    # (d) Remove failure on full removal -> warns on stderr, file stays, exits 0.
     _r="$TMPDIR_ROOT/t11d"
-    mkdir -p "$_r/var/run" "$_r/etc/context.d"
+    mkdir -p "$_r/var/run" "$_r/etc/context.d" "$_r/bin"
     printf 'OFF\n' > "$_r/etc/context.d/loglevel"
-    chmod 0555 "$_r/etc/context.d"
+    cat > "$_r/bin/rm" <<EOF
+#!/bin/sh
+for _rm_a in "\$@"; do
+    case "\$_rm_a" in *loglevel) exit 1 ;; esac
+done
+exec "$REAL_RM" "\$@"
+EOF
+    chmod +x "$_r/bin/rm"
     _rc=0
-    PKG_ROOTDIR="$_r" PKG_UPGRADE="" sh "$PRE_DEINSTALL" 2>"$_r/err" || _rc=$?
-    chmod 0755 "$_r/etc/context.d"
+    PATH="$_r/bin:$PATH" PKG_ROOTDIR="$_r" PKG_UPGRADE="" sh "$PRE_DEINSTALL" 2>"$_r/err" || _rc=$?
     if [ "$_rc" -ne 0 ] || [ ! -f "$_r/etc/context.d/loglevel" ] || ! grep -q 'WARNING' "$_r/err"; then
         echo "t11d ro-dir rc=$_rc"; return 1
     fi
@@ -1303,7 +1332,7 @@ if [ -n \"\${MOCK_SRC_SIG_FILE:-}\" ]; then : > \"\$MOCK_SRC_SIG_FILE\"; sleep 1
     sandbox t12f || return 1
     ctx "readonly PASSWORD='RoNormalPw'"
     _rc=0
-    ENV_DUMP_ON_DATE="$d/date.env" run_ctx >/dev/null 2>&1 || _rc=$?
+    ( export ENV_DUMP_ON_DATE="$d/date.env"; run_ctx ) >/dev/null 2>&1 || _rc=$?
     if [ "$_rc" -eq 0 ] || [ -n "$(find "$d/tmp" -maxdepth 1 -name 'pfctx_base.*')" ] \
         || ! t_lock_try "$PFCTX_RUN_LOCK"; then
         echo "t12f readonly PASSWORD control rc=$_rc"; return 1

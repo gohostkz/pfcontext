@@ -39,6 +39,30 @@ PFCTX_CASE_JOBS="${PFCTX_CASE_JOBS:-4}"
 TMPDIR_ROOT=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/pfctx_rz72.XXXXXX")
 trap 'rm -rf "$TMPDIR_ROOT"' EXIT
 
+# Host guard (L2): pfSense files of the host that this suite must never create, remove or modify.
+# The listing, the size/mtime/ctime of every path and the entries newer than the suite start are
+# compared at the end; a difference is reported as a FAIL instead of a silent host leak. A pure read
+# cannot be seen this way, so every PHP run and the DNS reload are pinned to the sandbox below.
+# /tmp/config.cache is deliberately NOT guarded: pfSense itself rewrites it (an open web GUI on a public
+# WAN is enough - scanners), so it would fail every run without a test involved.
+HOST_GUARD_PATHS="/etc/inc /etc/version /etc/resolv.conf /etc/context.d /etc/ssh /cf/conf /var/etc
+/tmp/config.lock /tmp/dhcpd.sh /tmp/rules.debug /usr/local/sbin/pfSsh.php
+/usr/local/etc/rc.d/pfcontext.sh /var/log/context.log"
+# Print the fingerprint of the guarded host paths; $1 - stamp file, entries newer than it are listed.
+host_guard_fp() {
+    for _hgf in $HOST_GUARD_PATHS; do
+        if [ -e "$_hgf" ] || [ -L "$_hgf" ]; then
+            printf '%s %s\n' "$_hgf" "$(stat -c '%s.%Y.%Z' "$_hgf" 2>/dev/null || stat -f '%z.%m.%c' "$_hgf" 2>/dev/null || echo '?')"
+            [ -d "$_hgf" ] || continue
+            find "$_hgf" -newer "$1" -print 2>/dev/null | head -n 20
+        else
+            printf '%s absent\n' "$_hgf"
+        fi
+    done
+}
+: > "$TMPDIR_ROOT/host.guard.start"
+host_guard_fp "$TMPDIR_ROOT/host.guard.start" > "$TMPDIR_ROOT/host.guard.before"
+
 LOG_LINE_RE='^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} \[(INFO|WARN|ERROR|DEBUG)\] \[pfcontext:[^]]+\] \[PID:[0-9]+\] \[RUN:[^]]+\] \[SRC:[^]]+\] \[[^]]+\] \[RES:(OK|CHANGED|UNCHANGED|SKIPPED|ERROR|PARTIAL|RECOVERED|DEFERRED)\] \[RC:[0-9]+\] .+$'
 
 assert_all_lines_unified() {
@@ -157,7 +181,9 @@ exec "$T_LOCK_BIN" "\$@"
 EOF
     cat > "$BIN/php" <<EOF
 #!/bin/sh
-exec "$PHP_REAL" "\$@"
+# The host php.ini stays (pcntl is needed by the signal tests), but auto_prepend_file/auto_append_file
+# are cleared: pfSense's php.ini must not load /etc/inc/config.inc (and /tmp/config.cache) into a test.
+exec "$PHP_REAL" -d auto_prepend_file= -d auto_append_file= "\$@"
 EOF
     cat > "$BIN/xml" <<EOF
 #!/bin/sh
@@ -211,7 +237,13 @@ EOF
     cat > "$BIN/pfSsh.php" <<EOF
 #!/bin/sh
 if [ "\${1:-}" = "playback" ] && [ "\${2:-}" = "restartallwan" ]; then exit 0; fi
-"$PHP_REAL" -d "include_path=$d/inc" "$d/inc/pfSsh_runner.php" "\$@"
+"$PHP_REAL" -d auto_prepend_file= -d auto_append_file= -d "include_path=$d/inc" "$d/inc/pfSsh_runner.php" "\$@"
+EOF
+    # Tripwire for the pfSense DNS reload through /etc/inc (must never reach the host's PHP API).
+    cat > "$BIN/dns-php-tripwire" <<'EOF'
+#!/bin/sh
+printf '%s\n' "FORBIDDEN dns php tripwire $*" >> "${FORBIDDEN_OPS_LOG:-/dev/null}"
+exit 1
 EOF
     cat > "$BIN/rc.reload_all" <<'EOF'
 #!/bin/sh
@@ -522,7 +554,17 @@ printf '%s %s 500000 %s 25%% /\n' "\$_src" "\$_blk" "\$((_blk - 500000))"
 exit 0
 EOF
 
+    # Default diskinfo(8): 512-byte sectors, so every test is hermetic on FreeBSD where the real
+    # diskinfo exists and would fail on the mock device names (vtbd1, nda0, ada0). Tests that need
+    # 4Kn (t22, t42) or a failure (t24, t26) overwrite this file after setup_sandbox.
+    cat > "$BIN/diskinfo" <<'EOF'
+#!/bin/sh
+printf '%s\t512\t0\t0\t0\t0\n' "${1:-}"
+exit 0
+EOF
+
     chmod +x "$BIN"/*
+    t_hash_tools_install "$BIN" || return 1
 
     export TMPDIR="$d/tmp" PFCTX_LOG="$LOG" PFCTX_MODULES_DIR="$MODDIR" \
         PFCTX_RUN_LOCK="$d/var/run/pfcontext.lock" PFCTX_EVENT_DIR="$d/var/run/pfcontext.events" \
@@ -532,6 +574,7 @@ EOF
         PFCTX_CONFIG_CACHE="$d/var/run/config.cache" PFCTX_PF_PID_FILE="$d/var/run/pfctlcontext.pid" \
         PFCTX_RESOLV_CONF="$d/resolv.conf" PFCTX_VAR_ETC_DIR="$d/etc_var" \
         PFCTX_DNS_PENDING_FILE="$d/var/run/pfcontext.dns.pending" AUTHORIZED_KEYS_FILE="$d/root_ssh/authorized_keys" \
+        PFCTX_PFSENSE_INC_DIR="$d/pfsense_inc_absent" PFCTX_DNS_PHP_BIN="$BIN/dns-php-tripwire" \
         PFCTX_BOOT_ID="boot-72" PFCTX_RESIZE_BIN="$MODDIR/ResizeZfs" PFCTX_CONTEXT_BIN="$d/ContextOnly" \
         PFCTX_MAX_RETRIES=3 PFCTX_RETRY_BASE_DELAY=60 PFCTX_RETRY_MAX_DELAY=300 \
         PFCTX_NOW_EPOCH=1000 PFCTX_NO_ENQUEUE_ON_BUSY=0
@@ -2201,5 +2244,12 @@ run_case 42 "ZFS субметаслабный рост раздела на 4Kn (
 run_case 43 "Охранный тест ZFS: рост раздела на 2 GiB без роста пула при expandsize=0 -> TRANSIENT и resize.retry" t43
 
 run_cases_wait
+
+host_guard_fp "$TMPDIR_ROOT/host.guard.start" > "$TMPDIR_ROOT/host.guard.after"
+if ! cmp -s "$TMPDIR_ROOT/host.guard.before" "$TMPDIR_ROOT/host.guard.after"; then
+    _hg_chg=$(diff "$TMPDIR_ROOT/host.guard.before" "$TMPDIR_ROOT/host.guard.after" | sed -n 's/^[<>] //p' | tr '\n' ' ')
+    report_case "0" "HOST GUARD: pfSense paths of the host changed" "FAIL" "$_hg_chg"
+fi
+
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]

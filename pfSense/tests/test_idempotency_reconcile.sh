@@ -337,7 +337,7 @@ setup_sandbox() {
     export FORBIDDEN_OPS_LOG="$d/forbidden.log"
     reset_counters
 
-    netmock_patch_tree "$d" "$SRC_DIR" "$CONTEXT_ONLY" "$MOCK_BIN" "$MOCK_BIN:/usr/bin:/bin"
+    netmock_patch_tree "$d" "$SRC_DIR" "$CONTEXT_ONLY" "$MOCK_BIN" "$MOCK_BIN:$T_SYS_PATH"
     : > "$d/cd0"
 }
 
@@ -1606,10 +1606,22 @@ t35() {
     setup_sandbox t35
     _t35_src="$SRC_DIR/etc/context.d"
     mkdir -p "${d:?}/fb/ctx/modules" || return 1
-    cp "$_t35_src/ContextOnly" "$d/fb/ctx/" || return 1
-    cp "$_t35_src/modules/queue-runner.sh" "$_t35_src/modules/pfctl_off" \
-        "$_t35_src/modules/ResizeZfs" "$d/fb/ctx/modules/" || return 1
-    cp "$SRC_DIR/usr/local/etc/rc.d/pfcontext.sh" "$d/fb/" || return 1
+    # Rewrite /etc/context.d/{modules,VERSION} and PATH so installed host files on pfSense
+    # are never loaded or reached when testing the missing-lock.sh emergency log path.
+    for _t35_pair in \
+        "$_t35_src/ContextOnly|$d/fb/ctx/ContextOnly" \
+        "$_t35_src/modules/queue-runner.sh|$d/fb/ctx/modules/queue-runner.sh" \
+        "$_t35_src/modules/pfctl_off|$d/fb/ctx/modules/pfctl_off" \
+        "$_t35_src/modules/ResizeZfs|$d/fb/ctx/modules/ResizeZfs" \
+        "$SRC_DIR/usr/local/etc/rc.d/pfcontext.sh|$d/fb/pfcontext.sh"; do
+        _t35_in="${_t35_pair%%|*}"
+        _t35_out="${_t35_pair#*|}"
+        sed -e "s|/etc/context.d/modules/|$d/fb/no_modules/|g" \
+            -e "s|/etc/context.d/VERSION|$d/fb/no_version|g" \
+            -e "s|^PATH=.*|PATH=$MOCK_BIN:$T_SYS_PATH|" \
+            -e "s|^export PATH=.*|export PATH=$MOCK_BIN:$T_SYS_PATH|" \
+            "$_t35_in" > "$_t35_out" || return 1
+    done
     printf '9.8.7\n' > "$d/fb/ctx/VERSION"
     : > "$d/fb/pf.pid"
     for _t35_s in ctx/ContextOnly ctx/modules/queue-runner.sh ctx/modules/pfctl_off \
@@ -1620,7 +1632,7 @@ t35() {
             PFCTX_PF_PID_FILE="$d/fb/pf.pid" sh "./$_t35_s" start >/dev/null 2>&1) || _t35_rc=$?
         [ "$_t35_rc" -eq 1 ] || return 1
         _t35_want="9.8.7"
-        [ "$_t35_s" = "pfcontext.sh" ] && [ ! -r /etc/context.d/VERSION ] && _t35_want="unknown"
+        [ "$_t35_s" = "pfcontext.sh" ] && _t35_want="unknown"
         grep -qF "[pfcontext:$_t35_want]" "$d/fb/log" || return 1
     done
 }
@@ -1784,7 +1796,7 @@ t38() {
     t38_xml re1 re2
     xml_md5=$(file_md5 "$xml_file")
     reset_counters
-    MOCK_OD_FAIL=1 t38_run || return 1
+    ( export MOCK_OD_FAIL=1; t38_run ) || return 1
     [ "$(count_lines "$XML_ED_LOG")" -eq 0 ] && [ "$(count_lines "$MV_COUNT_FILE")" -eq 0 ] \
         && [ "$(file_md5 "$xml_file")" = "$xml_md5" ] \
         && [ -z "$(find "$d/backup" -name 'config.xml.*')" ] \
@@ -2042,7 +2054,7 @@ t44() {
     setup_sandbox t44
     pfsense_stubs
     unset MOCK_PLAYBACK_FAIL
-    sed -i.bak "s|^PATH=.*|PATH=$d/bin:$MOCK_BIN:/usr/bin:/bin|" "$d/ContextOnly" && rm -f "$d/ContextOnly".bak
+    sed -i.bak "s|^PATH=.*|PATH=$d/bin:$MOCK_BIN:$T_SYS_PATH|" "$d/ContextOnly" && rm -f "$d/ContextOnly".bak
     sleep 60 & export MOCK_SSHD_LIVE_PID=$!
     t44_case() { if [ -n "$1" ]; then printf 'SSH_ENABLE="%s"\n' "$1" > "$d/mnt/context.sh"; else : > "$d/mnt/context.sh"; fi; : > "$PHP_CALLS"; }
     t44_xml() { xcount '//system/ssh/enable' "$xml_file"; }
@@ -2085,7 +2097,7 @@ t45() {
     setup_sandbox t45
     pfsense_stubs
     unset MOCK_PLAYBACK_FAIL
-    sed -i.bak "s|^PATH=.*|PATH=$d/bin:$MOCK_BIN:/usr/bin:/bin|" "$d/modules/queue-runner.sh" && rm -f "$d/modules/queue-runner.sh".bak
+    sed -i.bak "s|^PATH=.*|PATH=$d/bin:$MOCK_BIN:$T_SYS_PATH|" "$d/modules/queue-runner.sh" && rm -f "$d/modules/queue-runner.sh".bak
     t45_xml 192.168.1.100 192.168.1.199
     # Without a request nothing happens; during boot or on failure the request stays.
     t45_run && [ ! -s "$PHP_CALLS" ] || return 1
@@ -2139,7 +2151,7 @@ t46() {
     setup_sandbox t46
     pfsense_stubs
     unset MOCK_PLAYBACK_FAIL MOCK_CERT_FAIL MOCK_CERT_IN_USE
-    sed -i.bak "s|^PATH=.*|PATH=$d/bin:$MOCK_BIN:/usr/bin:/bin|" "$d/modules/queue-runner.sh" && rm -f "$d/modules/queue-runner.sh".bak
+    sed -i.bak "s|^PATH=.*|PATH=$d/bin:$MOCK_BIN:$T_SYS_PATH|" "$d/modules/queue-runner.sh" && rm -f "$d/modules/queue-runner.sh".bak
     t46_xml; t46_remember OLDCRT
     # Same boot as the installation, or still booting: nothing happens.
     : > "$d/cert.hold"; t46_run && [ ! -s "$PHP_CALLS" ] && [ "$(t46_ref)" = oldref ] || return 1
@@ -2181,7 +2193,7 @@ t47_run() {
         PFCTX_DHCP_PENDING="$d/no.dhcp" PFCTX_DEVD_RELOAD_FILE="$d/devd.reload" PFCTX_RESIZE_LOCK="$d/resize.lock" \
         sh "$d/modules/queue-runner.sh"
 }
-t47_key() { printf 'old-priv-%s\n' "$1" > "$d/ssh/ssh_host_$1_key"; printf 'old-pub-%s\n' "$1" > "$d/ssh/ssh_host_$1_key.pub"; touch -d '2020-01-01' "$d/ssh/ssh_host_$1_key.pub"; }
+t47_key() { printf 'old-priv-%s\n' "$1" > "$d/ssh/ssh_host_$1_key"; printf 'old-pub-%s\n' "$1" > "$d/ssh/ssh_host_$1_key.pub"; touch -t 202001010000 "$d/ssh/ssh_host_$1_key.pub"; }
 t47_old() { grep -q "^old-priv-$1\$" "$d/ssh/ssh_host_$1_key" && grep -q "^old-pub-$1\$" "$d/ssh/ssh_host_$1_key.pub"; }
 t47_new() { grep -q "^new-priv-$1\$" "$d/ssh/ssh_host_$1_key" && grep -q "^new-pub-$1\$" "$d/ssh/ssh_host_$1_key.pub"; }
 t47_rec() { printf '%s %s\n' "$1" "$(sha256sum < "$d/ssh/ssh_host_$1_key.pub" | awk '{print $1}')" >> "$d/sshkeys.installed"; }
@@ -2202,7 +2214,7 @@ printf 'new-priv-%s\n' "$type" > "$out"; printf 'new-pub-%s\n' "$type" > "$out.p
 EOS
     printf '#!/bin/sh\necho "pfSctl $*" >> "%s"\n' "$PHP_CALLS" > "$d/bin/pfSctl"
     chmod +x "$d/bin/ssh-keygen" "$d/bin/pfSctl"
-    sed -i.bak "s|^PATH=.*|PATH=$d/bin:$MOCK_BIN:/usr/bin:/bin|" "$d/modules/queue-runner.sh" && rm -f "$d/modules/queue-runner.sh".bak
+    sed -i.bak "s|^PATH=.*|PATH=$d/bin:$MOCK_BIN:$T_SYS_PATH|" "$d/modules/queue-runner.sh" && rm -f "$d/modules/queue-runner.sh".bak
     t47_boot=$(($(date +%s) - 60))
     t47_key rsa; t47_key ed25519; : > "$d/sshkeys.installed"; t47_rec rsa; t47_rec ed25519; : > "$PHP_CALLS"
     # Same boot as the installation, or still booting: nothing happens.
@@ -2686,7 +2698,7 @@ t66() {
     printf 'early-host\n' > "$MOCK_HOSTNAME_FILE"
     printf 'nameserver 9.9.9.9\n' > "$d/resolv.conf"
     reset_counters
-    PFCTX_EVENT_TYPE=boot run_sandbox || return 1
+    ( export PFCTX_EVENT_TYPE=boot; run_sandbox ) || return 1
     [ "$(count_lines "$IFACE_LOG")" -eq 0 ] && [ "$(count_lines "$ROUTE_LOG")" -eq 0 ] \
         && [ "$(count_lines "$RESTART_COUNT_FILE")" -eq 0 ] && [ "$(count_lines "$RELOAD_ALL_COUNT_FILE")" -eq 0 ] \
         && [ "$(count_lines "$HOSTNAME_LOG")" -eq 0 ] \
@@ -2774,9 +2786,9 @@ t70() {
     t6x_early_nics
     t6x_early_ctx ''
     _t70_md5=$(file_md5 "$xml_file")
-    if MOCK_MOUNT_FAIL=1 run_early; then :; else return 1; fi
+    if ( export MOCK_MOUNT_FAIL=1; run_early ); then :; else return 1; fi
     [ "$(file_md5 "$xml_file")" = "$_t70_md5" ] && t6x_no_live_ops && grep -q "cannot mount" "$LOG" || return 1
-    MOCK_MOUNTED_LINE="/dev/other on $d/mnt (cd9660, local)" run_early || return 1
+    ( export MOCK_MOUNTED_LINE="/dev/other on $d/mnt (cd9660, local)"; run_early ) || return 1
     [ "$(file_md5 "$xml_file")" = "$_t70_md5" ] && t6x_no_live_ops && grep -q "already mounted by someone else" "$LOG" || return 1
     printf 'pending=1\n' > "$d/pfcontext.apply.pending"
     run_early || return 1
@@ -3248,16 +3260,16 @@ ETH1_MASK="255.255.255.0"
 ETH1_TYPE="lan"
 EOF
     _t78a_rc=0
-    MOCK_XML_SEL_TRUNC_MATCH="count(//interfaces/*)" MOCK_XML_SEL_TRUNC_OUT="2" run_sandbox || _t78a_rc=$?
+    ( export MOCK_XML_SEL_TRUNC_MATCH="count(//interfaces/*)" MOCK_XML_SEL_TRUNC_OUT="2"; run_sandbox ) || _t78a_rc=$?
     [ "$_t78a_rc" -eq 1 ] && [ "$(file_md5 "$xml_file")" = "$_t78a_md5" ] \
         && [ "$(count_lines "$IFACE_LOG")" -eq 0 ] \
         && grep -q "Failed reading interface roles" "$LOG" || return 1
 
     : > "$LOG"
     _t78a2_rc=0
-    MOCK_XML_SEL_TRUNC_MATCH="count(//interfaces/*)" \
-        MOCK_XML_SEL_TRUNC_OUT="2${_t78_nl}wan{FS}vtnet0{FS}02:00:00:00:00:11{FS}END" \
-        run_sandbox || _t78a2_rc=$?
+    ( export MOCK_XML_SEL_TRUNC_MATCH="count(//interfaces/*)" \
+        MOCK_XML_SEL_TRUNC_OUT="2${_t78_nl}wan{FS}vtnet0{FS}02:00:00:00:00:11{FS}END"
+        run_sandbox ) || _t78a2_rc=$?
     [ "$_t78a2_rc" -eq 1 ] && [ "$(file_md5 "$xml_file")" = "$_t78a_md5" ] \
         && [ "$(count_lines "$IFACE_LOG")" -eq 0 ] \
         && grep -q "Failed reading interface roles" "$LOG" || return 1
@@ -3294,7 +3306,7 @@ ETH1_MASK="255.255.255.0"
 ETH1_TYPE="lan"
 EOF
     _t78b_rc=0
-    MOCK_XML_SEL_TRUNC_MATCH="count(//interfaces/lan)" MOCK_XML_SEL_TRUNC_OUT="0" run_sandbox || _t78b_rc=$?
+    ( export MOCK_XML_SEL_TRUNC_MATCH="count(//interfaces/lan)" MOCK_XML_SEL_TRUNC_OUT="0"; run_sandbox ) || _t78b_rc=$?
     [ "$_t78b_rc" -eq 1 ] && [ "$(xcount '//interfaces/lan' "$xml_file")" -eq 1 ] \
         && [ "$(file_md5 "$xml_file")" = "$_t78b_md5" ] \
         && grep -q "Unexpected XML interface count (err) for lan" "$LOG" || return 1
@@ -3333,9 +3345,9 @@ EOF
     : > "$LOG"
     _t78x_md5=$(file_md5 "$xml_file")
     _t78x_rc=0
-    MOCK_XML_SEL_TRUNC_MATCH="count(//interfaces/*)" \
-        MOCK_XML_SEL_TRUNC_OUT="1${_t78_nl}opt5{FS}vtnet0{FS}{FS}extra{FS}END" \
-        run_sandbox || _t78x_rc=$?
+    ( export MOCK_XML_SEL_TRUNC_MATCH="count(//interfaces/*)" \
+        MOCK_XML_SEL_TRUNC_OUT="1${_t78_nl}opt5{FS}vtnet0{FS}{FS}extra{FS}END"
+        run_sandbox ) || _t78x_rc=$?
     [ "$_t78x_rc" -eq 1 ] && [ "$(xcount '//interfaces/opt5' "$xml_file")" -eq 1 ] \
         && [ "$(file_md5 "$xml_file")" = "$_t78x_md5" ] \
         && grep -q "Failed reading interface roles" "$LOG" || return 1
@@ -3381,9 +3393,9 @@ EOF
     : > "$LOG"
     _t78h1be_md5=$(file_md5 "$xml_file")
     _t78h1be_rc=0
-    MOCK_XML_SEL_TRUNC_MATCH="count(//interfaces/lan)" \
-        MOCK_XML_SEL_TRUNC_OUT="1{FS}1{FS}1{FS}1{FS}1{FS}1{FS}1{FS}vtnet1{FS}02:00:00:00:00:22{FS}10.201.0.25{FS}24{FS}LAN{FS}extra{FS}END" \
-        run_sandbox || _t78h1be_rc=$?
+    ( export MOCK_XML_SEL_TRUNC_MATCH="count(//interfaces/lan)" \
+        MOCK_XML_SEL_TRUNC_OUT="1{FS}1{FS}1{FS}1{FS}1{FS}1{FS}1{FS}vtnet1{FS}02:00:00:00:00:22{FS}10.201.0.25{FS}24{FS}LAN{FS}extra{FS}END"
+        run_sandbox ) || _t78h1be_rc=$?
     [ "$_t78h1be_rc" -eq 1 ] && [ "$(file_md5 "$xml_file")" = "$_t78h1be_md5" ] \
         && grep -q "Unexpected XML interface count (err) for lan" "$LOG"
 }
@@ -3415,7 +3427,7 @@ ETH0_IP="198.18.79.131"
 ETH0_MASK="255.255.255.0"
 EOF
     _t79_md5=$(file_md5 "$xml_file")
-    _t79_rc=0; MOCK_OD_FAIL=1 run_sandbox || _t79_rc=$?
+    _t79_rc=0; ( export MOCK_OD_FAIL=1; run_sandbox ) || _t79_rc=$?
     [ "$_t79_rc" -ne 0 ] \
         && grep -q 'unable to load modules/net-state.sh' "$LOG" \
         && [ "$(count_lines "$IFACE_LOG")" -eq 0 ] \

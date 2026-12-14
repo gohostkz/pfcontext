@@ -252,7 +252,29 @@ EOF
 chmod +x "$MOCK_BIN/diff"
 
 export REAL_XMLSTARLET_BIN="$REAL_XMLSTARLET"
-export PATH="$MOCK_BIN:$PATH"
+# Never the host's PATH (on pfSense as root it holds /sbin and /usr/local/sbin: real ifconfig, route,
+# sysctl, pfSsh.php). Hash tools by absolute path, the rest from the system directories (T_SYS_PATH).
+t_hash_tools_install "$MOCK_BIN" || { echo "cannot install hash tool wrappers" >&2; exit 1; }
+export PATH="$MOCK_BIN:$T_SYS_PATH"
+
+# reload-iface.sh is sourced from a copy whose host paths point into the sandbox: /etc/rc.reload_all (a
+# mock that fails loudly: no case may reach it), the pf pid file and resolv.conf of the host.
+cat > "$MOCK_BIN/rc.reload_all" <<'EOF'
+#!/bin/sh
+echo "rc.reload_all mock: a sandbox reached the service reload" >&2
+exit 97
+EOF
+chmod +x "$MOCK_BIN/rc.reload_all"
+# lock.sh and net-state.sh sit next to it: reload-iface.sh looks there before /etc/context.d/modules.
+mkdir -p "$TMPDIR_ROOT/modules" || exit 1
+for _m in lock.sh net-state.sh; do
+    cp "$(dirname -- "$RELOAD_IFACE")/$_m" "$TMPDIR_ROOT/modules/$_m" || exit 1
+done
+sed -e "s|/etc/rc.reload_all|$MOCK_BIN/rc.reload_all|g" \
+    -e "s|/var/run/pfctlcontext.pid|$TMPDIR_ROOT/pfctlcontext.pid|g" \
+    -e "s|/etc/resolv.conf|$TMPDIR_ROOT/resolv.conf|g" \
+    "$RELOAD_IFACE" > "$TMPDIR_ROOT/modules/reload-iface.sh" || exit 1
+RELOAD_IFACE="$TMPDIR_ROOT/modules/reload-iface.sh"
 
 PASS_BLOCK="$TMPDIR_ROOT/pass_block.sh"
 sed -n '/^# --- Password override logic ---$/,/^# --- Gateway and default route configuration ---$/p' "$CONTEXT_ONLY" | sed '$d' > "$PASS_BLOCK"
@@ -277,8 +299,11 @@ reset_fault_env() {
     export PFCTL_COUNT_FILE=""
     export CALL_COUNT_FILE=""
     export MOCK_XML_FILE=""
-    export PFCTX_CONFIG_CACHE=""
-    unset XML_BASELINE_HASH XML_BASELINE_TRACKED AUTHORIZED_KEYS_FILE 2>/dev/null || true
+    # Never empty: sync-conf.sh falls back to the host's /tmp/config.cache (and /root/.ssh for addsshkey.sh)
+    # and removes the cache after every verified replace. A case that checks the cache sets its own.
+    export PFCTX_CONFIG_CACHE="$TMPDIR_ROOT/config.cache"
+    export AUTHORIZED_KEYS_FILE="$TMPDIR_ROOT/no_root_home/.ssh/authorized_keys"
+    unset XML_BASELINE_HASH XML_BASELINE_TRACKED 2>/dev/null || true
     PASSWORD_SYNC_FAILED="NO"
     XML_SYNC_FAILED="NO"
     CONTEXT_ERROR="NO"
@@ -300,7 +325,7 @@ file_md5() {
 }
 
 file_mode() {
-    stat -c '%a' "$1" 2>/dev/null || stat -f '%Mp%Lp' "$1" 2>/dev/null
+    t_file_mode "$1"
 }
 
 build_xml() {

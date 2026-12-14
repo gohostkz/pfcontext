@@ -258,6 +258,11 @@ case "\$_mv_last" in
     *resolv.conf)
         [ -n "\${RESOLV_WRITE_COUNT_FILE:-}" ] && echo 1 >> "\$RESOLV_WRITE_COUNT_FILE"
         ;;
+    *pfcontext.dns.pending)
+        if [ "\${MOCK_FAIL_MV_DNS_PENDING:-0}" = "1" ]; then
+            exit 1
+        fi
+        ;;
 esac
 exec "$REAL_MV" "\$@"
 EOF
@@ -364,13 +369,13 @@ EOF
 
 cat > "$MOCK_BIN/route" <<'EOF'
 #!/bin/sh
-[ -n "${ROUTE_LOG:-}" ] && echo "$*" >> "$ROUTE_LOG"
+[ -n "${ROUTE_LOG:-}" ] && printf '%s\n' "$*" >> "$ROUTE_LOG"
 exit 0
 EOF
 
 cat > "$MOCK_BIN/pfSsh.php" <<'EOF'
 #!/bin/sh
-[ -n "${RESTART_COUNT_FILE:-}" ] && echo "$*" >> "$RESTART_COUNT_FILE"
+[ -n "${RESTART_COUNT_FILE:-}" ] && printf '%s\n' "$*" >> "$RESTART_COUNT_FILE"
 if [ "${1:-}" = "playback" ] && [ "${2:-}" = "restartallwan" ]; then
     if [ "${MOCK_CORRUPT_RESOLV_ON_WAN:-0}" = "1" ] && [ -n "${PFCTX_RESOLV_CONF:-}" ]; then
         printf 'nameserver 203.0.113.99 # stale wan overwrite\n' > "$PFCTX_RESOLV_CONF"
@@ -395,7 +400,7 @@ EOF
 
 cat > "$MOCK_BIN/pfctl" <<'EOF'
 #!/bin/sh
-[ -n "${PFCTL_LOG:-}" ] && echo "$*" >> "$PFCTL_LOG"
+[ -n "${PFCTL_LOG:-}" ] && printf '%s\n' "$*" >> "$PFCTL_LOG"
 if [ "${1:-}" = "-s" ] && [ "${2:-}" = "info" ]; then
     _st=$(cat "$MOCK_PFCTL_STATE_FILE" 2>/dev/null || echo "Enabled")
     echo "Status: $_st for 0 days 00:01:00"
@@ -427,13 +432,14 @@ exit 0
 EOF
 
 chmod +x "$MOCK_BIN"/*
+t_hash_tools_install "$MOCK_BIN" || exit 1
 
 file_md5() {
     "$REAL_MD5SUM" "$1" | awk '{print $1}'
 }
 
 file_mode() {
-    stat -c '0%a' "$1" 2>/dev/null || stat -f '%Lp' "$1" 2>/dev/null
+    printf '0%s\n' "$(t_file_mode "$1")"
 }
 
 count_lines() {
@@ -463,7 +469,7 @@ build_xml() {
 }
 
 reset_env() {
-    unset MOCK_FAIL_MV MOCK_FAIL_XML_DNS_ED MOCK_FAIL_SYS_RESOLV MOCK_FAIL_DNSMASQ \
+    unset MOCK_FAIL_MV MOCK_FAIL_MV_DNS_PENDING MOCK_FAIL_XML_DNS_ED MOCK_FAIL_SYS_RESOLV MOCK_FAIL_DNSMASQ \
           MOCK_FAIL_UNBOUND MOCK_FAIL_DNS_RELOAD MOCK_FAIL_RM_DNS_PENDING \
           MOCK_FAIL_RELOAD_ALL MOCK_FAIL_RESTARTALLWAN MOCK_SIGKILL_AFTER_CACHE_RM \
           MOCK_SIGKILL_ON_SYS_RESOLV MOCK_SYMLINK_PENDING_AFTER_CACHE_RM MOCK_SERVICE_DELAY_FILE \
@@ -536,7 +542,7 @@ setup_sandbox() {
             -e "s|/etc/rc.reload_all|$MOCK_BIN/rc.reload_all|g" \
             -e "s|/var/log/context.log|$d/ctx.log|g" \
             -e "s|/etc/resolv.conf|$d/resolv.conf|g" \
-            -e "s|^PATH=.*|PATH=$MOCK_BIN:/usr/bin:/bin|" \
+            -e "s|^PATH=.*|PATH=$MOCK_BIN:$T_SYS_PATH|" \
             "$m" > "$d/modules/$mb"
         chmod +x "$d/modules/$mb"
     done
@@ -550,7 +556,7 @@ setup_sandbox() {
         -e "s|/etc/context.d/modules/|$d/modules/|g" \
         -e "s|/mnt/context|$d/mnt|g" \
         -e "s|/etc/resolv.conf|$d/resolv.conf|g" \
-        -e "s|^PATH=.*|PATH=$MOCK_BIN:/usr/bin:/bin|" \
+        -e "s|^PATH=.*|PATH=$MOCK_BIN:$T_SYS_PATH|" \
         "$CONTEXT_ONLY" > "$d/ContextOnly"
     chmod +x "$d/ContextOnly"
 }
@@ -1189,6 +1195,11 @@ case "\$_mv_last" in
     *resolv.conf)
         [ -n "\${RESOLV_WRITE_COUNT_FILE:-}" ] && echo 1 >> "\$RESOLV_WRITE_COUNT_FILE"
         ;;
+    *pfcontext.dns.pending)
+        if [ "\${MOCK_FAIL_MV_DNS_PENDING:-0}" = "1" ]; then
+            exit 1
+        fi
+        ;;
 esac
 exec "$REAL_MV" "\$@"
 EOF
@@ -1207,6 +1218,11 @@ case "\$_mv_last" in
         ;;
     *resolv.conf)
         [ -n "\${RESOLV_WRITE_COUNT_FILE:-}" ] && echo 1 >> "\$RESOLV_WRITE_COUNT_FILE"
+        ;;
+    *pfcontext.dns.pending)
+        if [ "\${MOCK_FAIL_MV_DNS_PENDING:-0}" = "1" ]; then
+            exit 1
+        fi
         ;;
 esac
 exec "$REAL_MV" "\$@"
@@ -1318,12 +1334,12 @@ t21() {
     orig_xml_md5=$(file_md5 "$xml_file")
     mkdir -p "$d/ro_pending"
     export PFCTX_DNS_PENDING_FILE="$d/ro_pending/pfcontext.dns.pending"
-    chmod 0500 "$d/ro_pending"
+    export MOCK_FAIL_MV_DNS_PENDING=1
     cat > "$d/mnt/context.sh" <<'EOF'
 ETH0_DNS="9.9.9.9 1.0.0.1"
 EOF
     rc=0; run_sandbox || rc=$?
-    chmod 0700 "$d/ro_pending"
+    unset MOCK_FAIL_MV_DNS_PENDING
     [ "$rc" -eq 1 ] \
         && [ "$(count_lines "$MV_COUNT_FILE")" -eq 0 ] \
         && [ "$(file_md5 "$xml_file")" = "$orig_xml_md5" ] \

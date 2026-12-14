@@ -39,9 +39,18 @@ done
 TMPDIR_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/pfctx_gw.XXXXXX")
 trap 'rm -rf "$TMPDIR_ROOT"' EXIT
 export PFCTX_LOGLEVEL_FILE="$TMPDIR_ROOT/loglevel"
+export PFCTX_LOG="$TMPDIR_ROOT/ctx.log"
+export PFCTX_RESOLV_CONF="$TMPDIR_ROOT/resolv.conf"
+export PFCTX_PF_PID_FILE="$TMPDIR_ROOT/pfctlcontext.pid"
+export PFCTX_CONFIG_XML="$TMPDIR_ROOT/config.xml"
+export PFCTX_BACKUP_DIR="$TMPDIR_ROOT/backup"
+export PFCTX_CONTEXT_BIN="$TMPDIR_ROOT/ContextOnly"
+export PFCTX_RESIZE_BIN="$TMPDIR_ROOT/ResizeZfs"
+export PFCTX_FIRSTBOOT_FLAG="$TMPDIR_ROOT/firstboot"
 
 MOCK_BIN="$TMPDIR_ROOT/bin"
-mkdir -p "$MOCK_BIN"
+HASH_BIN="$TMPDIR_ROOT/hashbin"
+mkdir -p "$MOCK_BIN" "$HASH_BIN" "$TMPDIR_ROOT/backup"
 
 cat > "$MOCK_BIN/xml" <<EOF
 #!/bin/sh
@@ -165,8 +174,30 @@ exit 0
 EOF
 chmod +x "$MOCK_BIN/pfSsh.php"
 
+cat > "$MOCK_BIN/pfctl" <<'EOF'
+#!/bin/sh
+[ "${1:-}" = "-s" ] && [ "${2:-}" = "info" ] && echo "Status: Enabled"
+exit 0
+EOF
+cat > "$MOCK_BIN/rc.reload_all" <<'EOF'
+#!/bin/sh
+[ -n "${RELOAD_ALL_LOG:-}" ] && printf '%s\n' "rc.reload_all $*" >> "$RELOAD_ALL_LOG"
+exit 0
+EOF
+chmod +x "$MOCK_BIN/pfctl" "$MOCK_BIN/rc.reload_all"
+t_lock_tool_install "$MOCK_BIN" || exit 1
+t_hash_tools_install "$HASH_BIN" || exit 1
+
 export REAL_XMLSTARLET_BIN="$REAL_XMLSTARLET"
-export PATH="$MOCK_BIN:$PATH"
+export PATH="$MOCK_BIN:$HASH_BIN:$T_SYS_PATH"
+
+RELOAD_IFACE_SANDBOX="$TMPDIR_ROOT/reload-iface.sh"
+sed -e "s|/etc/rc.reload_all|$MOCK_BIN/rc.reload_all|g" \
+    -e "s|/etc/resolv.conf|$TMPDIR_ROOT/resolv.conf|g" \
+    -e "s|/var/run/pfctlcontext.pid|$TMPDIR_ROOT/pfctlcontext.pid|g" \
+    -e "s|/var/log/context.log|$TMPDIR_ROOT/ctx.log|g" \
+    "$RELOAD_IFACE" > "$RELOAD_IFACE_SANDBOX"
+RELOAD_IFACE="$RELOAD_IFACE_SANDBOX"
 
 GW_BLOCK="$TMPDIR_ROOT/gw_block.sh"
 sed -n '/^# --- Gateway and default route configuration ---$/,/^# --- ADDITIONAL MODULES/p' "$CONTEXT_ONLY" | sed '$d' > "$GW_BLOCK"
@@ -210,6 +241,7 @@ reset_gw_env() {
     export ROUTE_LOG=""
     export ACTIVE_GW_FILE=""
     export RESTART_COUNT_FILE=""
+    export RELOAD_ALL_LOG=""
     PASSWORD_SYNC_FAILED="NO"
     XML_SYNC_FAILED="NO"
     CONTEXT_ERROR="NO"
@@ -223,6 +255,7 @@ reset_gw_env() {
 
 run_gw_pipeline() {
     tail_rc=0
+    export PFCTX_LOG="$LOG" PFCTX_RESOLV_CONF="$d/resolv.conf" PFCTX_PF_PID_FILE="$d/pfctlcontext.pid"
     . "$REPO_DIR/etc/context.d/modules/lock.sh"
     . "$REPO_DIR/etc/context.d/modules/net-state.sh"
     . "$GW_BLOCK"
@@ -1002,6 +1035,25 @@ EOF
         grep -q 'Detected WAN_GATEWAY=10.0.70.1 from ETH7' "$LOG"
     )
 ) && report_case "22" "SSOT pfctx_ctx_eth_indices в net-state.sh: единый источник без дубля в GW_BLOCK и fail-closed загрузчика" "PASS" "ssot_eth_indices_ok" || report_case "22" "SSOT pfctx_ctx_eth_indices в net-state.sh: единый источник без дубля в GW_BLOCK и fail-closed загрузчика" "FAIL" "ssot_eth_indices_failed"
+
+# 23: Successful RC_RELOAD_ALL=YES reaches reload-iface.sh and invokes the sandbox rc.reload_all mock (never host /etc/rc.reload_all)
+(
+    d="$TMPDIR_ROOT/g23"; mkdir -p "$d"
+    xml_file="$d/config.xml"; backup_xml_file="$d/backup.xml"; LOG="$d/ctx.log"; PID="$d/net.pid"
+    : > "$LOG"; echo add > "$PID"
+    build_gw_xml "$xml_file" "yes"
+    cp "$xml_file" "$backup_xml_file"
+    reset_gw_env
+    export ROUTE_LOG="$d/route.log" ACTIVE_GW_FILE="$d/active.gw" RESTART_COUNT_FILE="$d/r.cnt" RELOAD_ALL_LOG="$d/reload_all.log"
+    : > "$ROUTE_LOG"; : > "$RELOAD_ALL_LOG"; echo 0 > "$RESTART_COUNT_FILE"
+    WAN_GATEWAY="10.0.0.1"
+    RC_RELOAD_ALL="YES"
+    export RC_RELOAD_ALL
+    run_gw_pipeline
+    [ "$tail_rc" -eq 0 ] \
+        && grep -Fxq 'rc.reload_all start' "$RELOAD_ALL_LOG" \
+        && [ "$(cat "$RESTART_COUNT_FILE")" -eq 1 ]
+) && report_case "23" "Успешный RC_RELOAD_ALL=YES доходит до reload-iface и вызывает мок rc.reload_all" "PASS" "rc_reload_all_mock_called" || report_case "23" "Успешный RC_RELOAD_ALL=YES доходит до reload-iface и вызывает мок rc.reload_all" "FAIL" "rc_reload_all_mock_missed"
 
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]

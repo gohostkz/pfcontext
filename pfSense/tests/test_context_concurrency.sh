@@ -58,7 +58,7 @@ REAL_SED=$(command -v sed)
 REAL_MKTEMP=$(command -v mktemp)
 
 # ---- Lock tool wrapper ----
-# ContextOnly runs with PATH=$MOCK_BIN:/usr/bin:/bin (setup_sandbox), so the host lock tool is put
+# ContextOnly runs with PATH=$MOCK_BIN:$T_SYS_PATH (setup_sandbox), so the host lock tool is put
 # here under its own name (lockf or flock, tests/lib_common.sh) and lock.sh takes the same branch as
 # on pfSense under the emulation. With MOCK_CONFIG_LOCK_BUSY set, a fd-form call on the config lock
 # (matched by dev:inode through php://fd) that finds the lock held leaves that file: the sign that
@@ -348,6 +348,13 @@ fi
 exit 0
 EOF
 chmod +x "$MOCK_BIN"/*
+# The hash tools ContextOnly needs, by absolute path: pfSense keeps md5/md5sum/sha256 in /sbin, which the
+# sandbox PATH ($MOCK_BIN:$T_SYS_PATH) never contains.
+if ! t_hash_tools_install "$MOCK_BIN"; then
+    report_case "0" "Подготовка песочницы (md5/sha256 в MOCK_BIN)" "FAIL" "hash_tools_install_failed"
+    echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
+    exit 1
+fi
 
 # Note: mount grep check in ContextOnly checks `mount | grep -q "on $CONTEXT_MOUNT "`
 cat > "$MOCK_BIN/mount_wrapper" <<'EOF'
@@ -377,10 +384,12 @@ reset_env() {
              MOCK_CD_SOURCE MOCK_MNT_DIR MOCK_MNT_STATE MOCK_CUR_GW MOCK_FAIL_BASE_CP \
              MOCK_CP_LOCK_LOG MOCK_CONFIG_LOCK_BUSY PFCTX_EVENT_TYPE PFCTX_MAX_RERUNS PFCTX_RERUN_COUNT \
              PFCTX_LOCK_INHERITED _pfctx_rl_dir _pfctx_rl_pid XML_BASELINE_FILE \
-             XML_BASELINE_HASH XML_BASELINE_TRACKED AUTHORIZED_KEYS_FILE PASSWORD PASSWORD_ROOT \
+             XML_BASELINE_HASH XML_BASELINE_TRACKED PASSWORD PASSWORD_ROOT \
              SSH_PUBLIC_KEY WAN_GATEWAY SET_HOSTNAME; do
         unset "$v" 2>/dev/null || true
     done
+    # Sandbox path, never unset: unset falls back to the host /root/.ssh/authorized_keys (VM4).
+    export AUTHORIZED_KEYS_FILE="${d:?reset_env needs the case dir}/no_root_home/.ssh/authorized_keys"
     PASSWORD_SYNC_FAILED="NO"; XML_SYNC_FAILED="NO"; CONTEXT_ERROR="NO"
     RC_RELOAD_ALL="NO"; RC_RELOAD_IFACE="NO"; PFCTL=""
     export PASSWORD_SYNC_FAILED XML_SYNC_FAILED CONTEXT_ERROR RC_RELOAD_ALL RC_RELOAD_IFACE
@@ -450,7 +459,7 @@ setup_sandbox() {
         -e "s|/etc/context.d/modules/|$d/modules/|g" \
         -e "s|/mnt/context|$d/mnt|g" \
         -e "s|/etc/resolv.conf|$d/resolv.conf|g" \
-        -e "s|^PATH=.*|PATH=$MOCK_BIN:/usr/bin:/bin|" \
+        -e "s|^PATH=.*|PATH=$MOCK_BIN:$T_SYS_PATH|" \
         "$CONTEXT_ONLY" > "$d/ContextOnly"
     chmod +x "$d/ContextOnly"
 }
@@ -1091,7 +1100,7 @@ echo "CACHE=${PFCTX_CONFIG_CACHE:-}"
 echo "RLOCK=${PFCTX_RUN_LOCK:-}"
 echo "EV=${PFCTX_EVENT_DIR:-}"
 if [ -n "${PFCTX_TEST_TMPDIR:-}" ] && [ -d "$PFCTX_TEST_TMPDIR" ]; then
-    echo "MODE=$(stat -c '%a' "$PFCTX_TEST_TMPDIR" 2>/dev/null || stat -f '%Mp%Lp' "$PFCTX_TEST_TMPDIR")"
+    echo "MODE=$(. "$PFCTX_T_LIB_COMMON" && t_file_mode "$PFCTX_TEST_TMPDIR")"
 fi
 printf '0\tiso\tPASS\tok\n'
 EOF
@@ -1101,7 +1110,8 @@ EOF
     # The copied runner still requires a valid PHP playback fragment for lint.
     mkdir -p "$TMPDIR_ROOT/etc/phpshellsessions"
     cp "$CHANGEPASS" "$TMPDIR_ROOT/etc/phpshellsessions/ChangePassTool"
-    out=$(sh "$probe_dir/run.sh") || return 1
+    # The probe reads the mode with t_file_mode (stat -f '%Mp%Lp' would print 0700 on FreeBSD).
+    out=$(PFCTX_T_LIB_COMMON="$SCRIPT_DIR/lib_common.sh"; export PFCTX_T_LIB_COMMON; sh "$probe_dir/run.sh") || return 1
     dir_val=$(printf '%s\n' "$out" | sed -n 's/^DIR=//p')
     lock_val=$(printf '%s\n' "$out" | sed -n 's/^LOCK=//p')
     cache_val=$(printf '%s\n' "$out" | sed -n 's/^CACHE=//p')

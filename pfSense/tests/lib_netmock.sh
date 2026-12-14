@@ -43,7 +43,7 @@ EOF
     cat > "$_nm_bin/uname" <<'EOF'
 #!/bin/sh
 [ -n "${TRACE_PROC_LOG:-}" ] && printf '%s\n' "uname" >> "$TRACE_PROC_LOG"
-PATH="/usr/bin:/bin"
+PATH="${T_SYS_PATH:-/usr/bin:/bin}"
 if [ "${1:-}" = "-n" ] && [ -n "${MOCK_HOSTNAME_FILE:-}" ] && [ -f "$MOCK_HOSTNAME_FILE" ]; then
     cat "$MOCK_HOSTNAME_FILE"
     exit 0
@@ -54,7 +54,7 @@ EOF
 #!/bin/sh
 [ -n "${TRACE_PROC_LOG:-}" ] && printf '%s\n' "hostname" >> "$TRACE_PROC_LOG"
 _hn_path="$PATH"
-PATH="/usr/bin:/bin"
+PATH="${T_SYS_PATH:-/usr/bin:/bin}"
 if [ "$#" -eq 0 ]; then
     cat "${MOCK_HOSTNAME_FILE:-/etc/hostname}"
     exit 0
@@ -69,7 +69,7 @@ EOF
     cat > "$_nm_bin/ifconfig" <<'EOF'
 #!/bin/sh
 [ -n "${TRACE_PROC_LOG:-}" ] && printf '%s\n' "ifconfig" >> "$TRACE_PROC_LOG"
-PATH="/usr/bin:/bin"
+PATH="${T_SYS_PATH:-/usr/bin:/bin}"
 _if_dir="${MOCK_NET_DIR:?}/ifaces"
 _if_ord="${MOCK_NET_DIR}/if_order"
 
@@ -196,7 +196,7 @@ EOF
     cat > "$_nm_bin/netstat" <<'EOF'
 #!/bin/sh
 [ -n "${TRACE_PROC_LOG:-}" ] && printf '%s\n' "netstat" >> "$TRACE_PROC_LOG"
-PATH="/usr/bin:/bin"
+PATH="${T_SYS_PATH:-/usr/bin:/bin}"
 echo "Routing tables"
 echo "Internet:"
 echo "Destination        Gateway            Netif"
@@ -208,7 +208,7 @@ EOF
     cat > "$_nm_bin/route" <<'EOF'
 #!/bin/sh
 [ -n "${TRACE_PROC_LOG:-}" ] && printf '%s\n' "route" >> "$TRACE_PROC_LOG"
-PATH="/usr/bin:/bin"
+PATH="${T_SYS_PATH:-/usr/bin:/bin}"
 _rf="${MOCK_ROUTES_FILE:?}"
 if [ "${1:-}" = "flush" ]; then
     echo "FORBIDDEN route flush" >> "${FORBIDDEN_OPS_LOG:-/dev/null}"
@@ -236,7 +236,7 @@ EOF
     cat > "$_nm_bin/pfctl" <<'EOF'
 #!/bin/sh
 [ -n "${TRACE_PROC_LOG:-}" ] && printf '%s\n' "pfctl" >> "$TRACE_PROC_LOG"
-PATH="/usr/bin:/bin"
+PATH="${T_SYS_PATH:-/usr/bin:/bin}"
 echo "pfctl $*" >> "${PFCTL_LOG:-/dev/null}"
 _pfs="${MOCK_PFCTL_STATE_FILE:-}"
 if [ "${1:-}" = "-s" ] && [ "${2:-}" = "info" ]; then
@@ -255,6 +255,9 @@ EOF
     for _nm_c in mount umount uname hostname ifconfig netstat route pfctl; do
         chmod +x "$_nm_bin/$_nm_c" || return 1
     done
+    if command -v t_hash_tools_install >/dev/null 2>&1; then
+        t_hash_tools_install "$_nm_bin" || return 1
+    fi
     return 0
 }
 

@@ -29,6 +29,8 @@ first_executable() { first_executable_strict "$@"; }
 PKG_REAL=$(first_executable "${PFCTX_PKG_BIN:-}" pkg-static pkg /opt/pf/pkg-tools/sbin/pkg /opt/pf/pkg-tools/bin/pkg || true)
 BSDTAR_BIN=$(first_executable bsdtar || true)
 SHA256_BIN=$(first_executable sha256sum sha256 || true)
+# Host xmlstarlet for sandbox mocks (so a sandbox PATH never needs /usr/local/bin of the host).
+XML_REAL=$(resolve_xmlstarlet_binary || true)
 
 if [ -z "$PKG_REAL" ] || ! "$PKG_REAL" help create >/dev/null 2>&1 || ! "$PKG_REAL" help repo >/dev/null 2>&1; then
     report_case "0" "Проверка зависимостей (compatible FreeBSD pkg)" "SKIP" "pkg_missing"
@@ -54,6 +56,31 @@ done
 
 TMPDIR_ROOT=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/pfctx_pkgtest.XXXXXX")
 trap 'rm -rf "$TMPDIR_ROOT"' EXIT
+
+# Host guard (L2): pfSense files of the host that this suite must never create, remove or modify.
+# The listing, the size/mtime/ctime of every path and the entries newer than the suite start are
+# compared at the end; a difference is reported as a FAIL instead of a silent host leak. A pure read
+# cannot be seen this way, so a sandbox that runs production modules also pins their PHP and the DNS
+# reload to its own stubs (the pkg hooks themselves run no PHP).
+# /tmp/config.cache is deliberately NOT guarded: pfSense itself rewrites it (an open web GUI on a public
+# WAN is enough - scanners), so it would fail every run without a test involved.
+HOST_GUARD_PATHS="/etc/inc /etc/version /etc/resolv.conf /etc/context.d /etc/ssh /cf/conf /var/etc
+/tmp/config.lock /tmp/dhcpd.sh /tmp/rules.debug /usr/local/sbin/pfSsh.php
+/usr/local/etc/rc.d/pfcontext.sh /var/log/context.log"
+# Print the fingerprint of the guarded host paths; $1 - stamp file, entries newer than it are listed.
+host_guard_fp() {
+    for _hgf in $HOST_GUARD_PATHS; do
+        if [ -e "$_hgf" ] || [ -L "$_hgf" ]; then
+            printf '%s %s\n' "$_hgf" "$(stat -c '%s.%Y.%Z' "$_hgf" 2>/dev/null || stat -f '%z.%m.%c' "$_hgf" 2>/dev/null || echo '?')"
+            [ -d "$_hgf" ] || continue
+            find "$_hgf" -newer "$1" -print 2>/dev/null | head -n 20
+        else
+            printf '%s absent\n' "$_hgf"
+        fi
+    done
+}
+: > "$TMPDIR_ROOT/host.guard.start"
+host_guard_fp "$TMPDIR_ROOT/host.guard.start" > "$TMPDIR_ROOT/host.guard.before"
 export PFCTX_LOGLEVEL_FILE="$TMPDIR_ROOT/loglevel"
 
 PKG_ABI="FreeBSD:16:amd64"
@@ -844,7 +871,7 @@ t17() {
     cp "$SRC_DIR/etc/context.d/VERSION" "$_d/root/etc/context.d/VERSION"
     sed -e "s|/etc/context.d/modules/|$_d/root/etc/context.d/modules/|g" \
         -e "s|/var/log/context.log|$_d/ctx.log|g" \
-        -e "s|^PATH=.*|PATH=$_d/rzbin:/sbin:/bin:/usr/sbin:/usr/bin|" \
+        -e "s|^PATH=.*|PATH=$_d/rzbin:$T_SYS_PATH|" \
         "$SRC_DIR/etc/context.d/modules/ResizeZfs" > "$_d/root/etc/context.d/modules/ResizeZfs"
     sed -e "s|/etc/context.d/modules/ResizeZfs|$_d/ResizeZfs.stub|g" \
         -e "s|/etc/context.d/modules/|$_d/root/etc/context.d/modules/|g" \
@@ -936,7 +963,34 @@ if [ "\${1:-}" = "show" ] && [ "\${2:-}" = "vtbd0" ]; then
 fi
 exit 0
 EOF
-    chmod 0755 "$_d/rzbin/mount" "$_d/rzbin/zpool" "$_d/rzbin/gpart"
+    # ResizeZfs is executed below with PATH=$_d/rzbin:$T_SYS_PATH only: every disk tool it may call is a
+    # mock here, so on pfSense the real /sbin and /usr/sbin (gpart, zpool, diskinfo, growfs, df) are
+    # never reached. diskinfo otherwise reads the geometry of the host's own disk.
+    cat > "$_d/rzbin/diskinfo" <<'EOF'
+#!/bin/sh
+printf '%s\t512\t41943040\t41943040\t0\t0\n' "${1:-/dev/vtbd0}"
+exit 0
+EOF
+    cat > "$_d/rzbin/growfs" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+    cat > "$_d/rzbin/df" <<'EOF'
+#!/bin/sh
+printf 'Filesystem 1K-blocks Used Avail Capacity Mounted on\n/dev/vtbd0p4 10000000 5000000 5000000 50%% /\n'
+exit 0
+EOF
+    cat > "$_d/rzbin/glabel" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+    cat > "$_d/rzbin/zfs" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+    chmod 0755 "$_d/rzbin/mount" "$_d/rzbin/zpool" "$_d/rzbin/gpart" "$_d/rzbin/diskinfo" \
+        "$_d/rzbin/growfs" "$_d/rzbin/df" "$_d/rzbin/glabel" "$_d/rzbin/zfs"
+    t_hash_tools_install "$_d/rzbin" || return 1
     PATH="$_d/rzbin:$PATH" PFCTX_PKG_BUSY_FILE="$_d/root/var/run/pfcontext.pkg.busy" \
         PFCTX_RESIZE_LOCK="$_d/root/var/run/pfcontext.resize.lock" \
         PFCTX_EVENT_DIR="$_d/root/var/run/pfcontext.events" \
@@ -971,6 +1025,9 @@ EOF
         PFCTX_EVENT_DIR="$_d/root/var/run/pfcontext.events" \
         PFCTX_MODULES_DIR="$_d/root/etc/context.d/modules" \
         PFCTX_LOG="$_d/ctx.log" \
+        PFCTX_RESOLV_CONF="$_d/ctx.resolv.conf" PFCTX_PF_PID_FILE="$_d/root/var/run/pfctlcontext.pid" \
+        PFCTX_VAR_ETC_DIR="$_d/root/var/etc" PFCTX_CONFIG_XML="$_d/root/cf/conf/config.xml" \
+        PFCTX_CONTEXT_BIN="$_d/ContextOnly.stub" PFCTX_RESIZE_BIN="$_d/ResizeZfs.stub" \
         PFCTX_EVENT_TYPE="cdrom" \
         sh "$SRC_DIR/etc/context.d/ContextOnly" >/dev/null 2>&1 || _ctx_rc=$?
 
@@ -1176,6 +1233,11 @@ t22() {
     cp "$SRC_DIR/etc/context.d/modules/"*.sh "$_d/mods/"
     cp "$SRC_DIR/etc/context.d/VERSION" "$_d/VERSION"
     printf '# pfSense-devd.conf mock\n' > "$_d/etc/pfSense-devd.conf"
+    # Sandbox copy of queue-runner.sh: its PATH keeps only the mocks and $T_SYS_PATH, so it never
+    # reaches /sbin, /usr/sbin or /usr/local/sbin (real devd, pfSsh.php, ifconfig) of the host.
+    sed "s|^PATH=.*|PATH=$_d/bin:$T_SYS_PATH|" "$_d/mods/queue-runner.sh" > "$_d/queue-test.sh"
+    # $T_SYS_PATH has no /usr/local/bin on pfSense: the host xmlstarlet is reachable by absolute path.
+    [ -z "$XML_REAL" ] || { printf '#!/bin/sh\nexec "%s" "$@"\n' "$XML_REAL" > "$_d/bin/xml" && chmod 0755 "$_d/bin/xml"; }
 
     # Mock devd & cron binaries
     cat > "$_d/bin/devd" <<'EOF'
@@ -1259,7 +1321,9 @@ EOF
 
     PFCTX_BOOT_ID="boot-t22" PFCTX_MODULES_DIR="$_d/mods" PFCTX_LOG="$_d/qr.log" \
         PFCTX_EVENT_DIR="$_d/var/run/pfcontext.events" PFCTX_PKG_BUSY_FILE="$_d/var/run/pfcontext.pkg.busy" \
-        sh "$_d/mods/queue-runner.sh" || {
+        PFCTX_RUN_LOCK="$_d/var/run/pfcontext.lock" PFCTX_CONTEXT_BIN="$_d/bin/absent-context" \
+        PFCTX_RESIZE_BIN="$_d/bin/absent-resize" \
+        sh "$_d/queue-test.sh" || {
             kill -TERM "$_dp1" "$_cp1" 2>/dev/null || true; return 1
         }
     _dp2=$(tr -d '[:space:]' < "$PFCTX_DEVD_PID" 2>/dev/null || true)
@@ -1279,10 +1343,11 @@ EOF
 cat "$_d/pgrep.pid"
 EOF
     chmod +x "$_d/bin/pgrep"
-    sed "s|^PATH=.*|PATH=$_d/bin:/usr/bin:/bin|" "$_d/mods/queue-runner.sh" > "$_d/queue-test.sh"
     printf 'boot_id=boot-t22\nattempts=0\n' > "$PFCTX_DEVD_RELOAD_FILE"
     PFCTX_BOOT_ID="boot-t22" PFCTX_MODULES_DIR="$_d/mods" PFCTX_LOG="$_d/qr.log" \
         PFCTX_EVENT_DIR="$_d/var/run/pfcontext.events" PFCTX_PKG_BUSY_FILE="$_d/var/run/pfcontext.pkg.busy" \
+        PFCTX_RUN_LOCK="$_d/var/run/pfcontext.lock" PFCTX_CONTEXT_BIN="$_d/bin/absent-context" \
+        PFCTX_RESIZE_BIN="$_d/bin/absent-resize" \
         sh "$_d/queue-test.sh" || { kill -TERM "$_dp2" "$_cp1" "$_bystander" 2>/dev/null || true; return 1; }
     _dp3=$(tr -d '[:space:]' < "$PFCTX_DEVD_PID" 2>/dev/null || true)
     _ok=0
@@ -1295,6 +1360,8 @@ EOF
     printf 'boot_id=boot-t22\nattempts=0\n' > "$PFCTX_DEVD_RELOAD_FILE"
     PFCTX_BOOT_ID="boot-t22" PFCTX_MODULES_DIR="$_d/mods" PFCTX_LOG="$_d/qr.log" \
         PFCTX_EVENT_DIR="$_d/var/run/pfcontext.events" PFCTX_PKG_BUSY_FILE="$_d/var/run/pfcontext.pkg.busy" \
+        PFCTX_RUN_LOCK="$_d/var/run/pfcontext.lock" PFCTX_CONTEXT_BIN="$_d/bin/absent-context" \
+        PFCTX_RESIZE_BIN="$_d/bin/absent-resize" \
         sh "$_d/queue-test.sh" || { kill -TERM "$_dp3" "$_cp1" 2>/dev/null || true; return 1; }
     _dp4=$(tr -d '[:space:]' < "$PFCTX_DEVD_PID" 2>/dev/null || true)
     if kill -0 "$_dp3" 2>/dev/null || [ -z "$_dp4" ] || ! kill -0 "$_dp4" 2>/dev/null; then
@@ -1311,6 +1378,8 @@ EOF
     _rc_ps=0
     PFCTX_BOOT_ID="boot-t22" PFCTX_MODULES_DIR="$_d/mods" PFCTX_LOG="$_d/qr.log" \
         PFCTX_EVENT_DIR="$_d/var/run/pfcontext.events" PFCTX_PKG_BUSY_FILE="$_d/var/run/pfcontext.pkg.busy" \
+        PFCTX_RUN_LOCK="$_d/var/run/pfcontext.lock" PFCTX_CONTEXT_BIN="$_d/bin/absent-context" \
+        PFCTX_RESIZE_BIN="$_d/bin/absent-resize" \
         sh "$_d/queue-test.sh" || _rc_ps=$?
     rm -f "$_d/bin/ps"
     [ "$_rc_ps" -ne 0 ] && kill -0 "$_dp2" 2>/dev/null \
@@ -1475,6 +1544,9 @@ t26() {
     _d="$TMPDIR_ROOT/t26"
     mkdir -p "$_d/var/run" "$_d/etc" "$_d/bin" "$_d/mods"
     cp "$SRC_DIR/etc/context.d/modules/"*.sh "$_d/mods/"
+    # Sandbox copy of queue-runner.sh: mock PATH only (see t22).
+    sed "s|^PATH=.*|PATH=$_d/bin:$T_SYS_PATH|" "$_d/mods/queue-runner.sh" > "$_d/queue-test.sh"
+    [ -z "$XML_REAL" ] || { printf '#!/bin/sh\nexec "%s" "$@"\n' "$XML_REAL" > "$_d/bin/xml" && chmod 0755 "$_d/bin/xml"; }
     cp "$SRC_DIR/etc/context.d/VERSION" "$_d/VERSION"
     : > "$_d/etc/pfSense-devd.conf"
     cat > "$_d/bin/devd" <<EOF
@@ -1485,12 +1557,12 @@ _n=0; while [ ! -s "$_d/var/run/devd.pid" ] && [ "\$_n" -lt 100 ]; do sleep 0.05
 EOF
     chmod 0755 "$_d/bin/devd"
     printf '#!/bin/sh\nexit 1\n' > "$_d/bin/pgrep"; chmod 0755 "$_d/bin/pgrep"
-    sed "s|^PATH=.*|PATH=$_d/bin:/usr/bin:/bin|" "$_d/mods/queue-runner.sh" > "$_d/queue-test.sh"
     printf 'boot_id=boot-t26\nattempts=0\n' > "$_d/var/run/pfcontext.devd.reload"
     env -u PFCTX_RUN_ID -u PFCTX_VERSION -u PFCTX_EVENT_TYPE \
         PFCTX_DEVD_BIN="$_d/bin/devd" PFCTX_DEVD_CONF="$_d/etc/pfSense-devd.conf" PFCTX_DEVD_PID="$_d/var/run/devd.pid" \
         PFCTX_DEVD_RELOAD_FILE="$_d/var/run/pfcontext.devd.reload" PFCTX_BOOT_ID="boot-t26" PFCTX_MODULES_DIR="$_d/mods" \
         PFCTX_LOG="$_d/qr.log" PFCTX_EVENT_DIR="$_d/var/run/pfcontext.events" PFCTX_PKG_BUSY_FILE="$_d/var/run/pfcontext.pkg.busy" \
+        PFCTX_CONTEXT_BIN="$_d/bin/absent-context" PFCTX_RESIZE_BIN="$_d/bin/absent-resize" \
         PFCTX_RUN_LOCK="$_d/run.lock" PFCTX_RESIZE_LOCK="$_d/resize.lock" PFCTX_DNS_PENDING_FILE="$_d/var/run/dns.pending" \
         sh "$_d/queue-test.sh"
     _rc=$?
@@ -1802,7 +1874,9 @@ t33() {
         pkgq_root "$_r"
         if [ "$_t33_c" = interrupted ]; then
             # pre-install of a transaction that ended (its pkg process is gone) wrote kind=fresh.
-            PATH="$_d/bin:$PATH" PKG_ROOTDIR="$_r" PKG_UPGRADE="" sh -c 'sh "$1" pfcontext PRE-INSTALL' _ "$SRC_DIR/pkg/pkg-pre-install" > "$_r.pre.log" 2>&1 || return 1
+            # The trailing "exit $?" keeps sh -c from exec'ing its only command (FreeBSD sh does),
+            # so pre-install runs as a child whose recorded pkg_pid is dead when post-install runs.
+            PATH="$_d/bin:$PATH" PKG_ROOTDIR="$_r" PKG_UPGRADE="" sh -c 'sh "$1" pfcontext PRE-INSTALL; exit $?' _ "$SRC_DIR/pkg/pkg-pre-install" > "$_r.pre.log" 2>&1 || return 1
         else
             pkgq_pre "$_r" "$_d/bin" "" || return 1
         fi
@@ -1849,7 +1923,8 @@ t34() {
     } > "$_d/bin/pkg-static"
     chmod 0755 "$_d/bin/pkg-static"
     pkgq_root "$_r"
-    PKG_DBDIR="$_r/var/db/pkg" pkgq_pre "$_r" "$_d/bin" "" || return 1
+    export PKG_DBDIR="$_r/var/db/pkg"
+    pkgq_pre "$_r" "$_d/bin" "" || return 1
     [ "$(cat "$_d/bin/args")" = "-r $_r query %n pfcontext xmlstarlet" ] \
         && [ "$(cat "$_d/bin/env")" = "dbdir=$_r/var/db/pkg" ] \
         && grep -qx 'kind=fresh' "$_r/var/run/pfcontext.pkg.busy"
@@ -2155,6 +2230,12 @@ run_case 36 "Уведомление о ручной копии без firstboot:
 run_case 37 "Новая установка без пригодного config.xml/сертификата или пути записи предупреждает и советует --check" t37
 run_case 38 "INSTALL.md: обновление, переустановка и откат с env PKG_UPGRADE=true для любой версии" t38
 run_case 39 "post-install не принимает fresh из записи чужого владельца (fakeroot), прежние записи сохраняются" t39
+
+host_guard_fp "$TMPDIR_ROOT/host.guard.start" > "$TMPDIR_ROOT/host.guard.after"
+if ! cmp -s "$TMPDIR_ROOT/host.guard.before" "$TMPDIR_ROOT/host.guard.after"; then
+    _hg_chg=$(diff "$TMPDIR_ROOT/host.guard.before" "$TMPDIR_ROOT/host.guard.after" | sed -n 's/^[<>] //p' | tr '\n' ' ')
+    report_case "0" "HOST GUARD: pfSense paths of the host changed" "FAIL" "$_hg_chg"
+fi
 
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]

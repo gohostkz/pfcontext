@@ -44,9 +44,18 @@ fi
 TMPDIR_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/pfctx_pfctl.XXXXXX")
 trap 'rm -rf "$TMPDIR_ROOT"' EXIT
 export PFCTX_LOGLEVEL_FILE="$TMPDIR_ROOT/loglevel"
+export PFCTX_LOG="$TMPDIR_ROOT/ctx.log"
+export PFCTX_RESOLV_CONF="$TMPDIR_ROOT/resolv.conf"
+export PFCTX_PF_PID_FILE="$TMPDIR_ROOT/pfctlcontext.pid"
+export PFCTX_CONFIG_XML="$TMPDIR_ROOT/config.xml"
+export PFCTX_BACKUP_DIR="$TMPDIR_ROOT/backup"
+export PFCTX_CONTEXT_BIN="$TMPDIR_ROOT/ContextOnly"
+export PFCTX_RESIZE_BIN="$TMPDIR_ROOT/ResizeZfs"
+export PFCTX_FIRSTBOOT_FLAG="$TMPDIR_ROOT/firstboot"
 
 MOCK_BIN="$TMPDIR_ROOT/bin"
-mkdir -p "$MOCK_BIN"
+HASH_BIN="$TMPDIR_ROOT/hashbin"
+mkdir -p "$MOCK_BIN" "$HASH_BIN" "$TMPDIR_ROOT/backup"
 
 # xml (xmlstarlet) wrapper: runs the real xmlstarlet (REAL_XMLSTARLET_BIN) with fault injection;
 # MOCK_REAL_XML=1 disables the faults. The target file is the last argument.
@@ -168,8 +177,25 @@ exit 0
 EOF
 chmod +x "$MOCK_BIN/pfctl"
 
+cat > "$MOCK_BIN/rc.reload_all" <<'EOF'
+#!/bin/sh
+[ -n "${RELOAD_ALL_LOG:-}" ] && printf '%s\n' "rc.reload_all $*" >> "$RELOAD_ALL_LOG"
+exit 0
+EOF
+chmod +x "$MOCK_BIN/rc.reload_all"
+t_lock_tool_install "$MOCK_BIN" || exit 1
+t_hash_tools_install "$HASH_BIN" || exit 1
+
 export REAL_XMLSTARLET_BIN="$REAL_XMLSTARLET"
-export PATH="$MOCK_BIN:$PATH"
+export PATH="$MOCK_BIN:$HASH_BIN:$T_SYS_PATH"
+
+RELOAD_IFACE_SANDBOX="$TMPDIR_ROOT/reload-iface.sh"
+sed -e "s|/etc/rc.reload_all|$MOCK_BIN/rc.reload_all|g" \
+    -e "s|/etc/resolv.conf|$TMPDIR_ROOT/resolv.conf|g" \
+    -e "s|/var/run/pfctlcontext.pid|$TMPDIR_ROOT/pfctlcontext.pid|g" \
+    -e "s|/var/log/context.log|$TMPDIR_ROOT/ctx.log|g" \
+    "$RELOAD_IFACE" > "$RELOAD_IFACE_SANDBOX"
+RELOAD_IFACE="$RELOAD_IFACE_SANDBOX"
 
 TAIL_BLOCK="$TMPDIR_ROOT/tail_block.sh"
 sed -n '/^# Remove the PID file after successful completion of operations/,$p' "$CONTEXT_ONLY" > "$TAIL_BLOCK"
@@ -238,6 +264,7 @@ reset_env() {
     export MOCK_XML_SEL_EXTRA_LINE_FILE=""
     export RESTART_COUNT_FILE=""
     export PFCTL_COUNT_FILE=""
+    export RELOAD_ALL_LOG=""
     PASSWORD_SYNC_FAILED="NO"
     XML_SYNC_FAILED="NO"
     CONTEXT_ERROR="NO"
@@ -251,6 +278,7 @@ reset_env() {
 
 run_pipeline() {
     tail_rc=0
+    export PFCTX_LOG="$LOG" PFCTX_RESOLV_CONF="$d/resolv.conf" PFCTX_PF_PID_FILE="$d/pfctlcontext.pid"
     . "$PFCTL_MOD"
     . "$SYNC_CONF"
     . "$RELOAD_IFACE"
@@ -717,7 +745,7 @@ exit 1
 MDEOF
     chmod +x "$fake_md5sum_dir/md5sum"
     (
-        PATH="$fake_md5sum_dir:$MOCK_BIN:/bin:/usr/bin"
+        PATH="$fake_md5sum_dir:$MOCK_BIN:$T_SYS_PATH"
         run_pipeline
         [ "$tail_rc" -eq 1 ] && [ "${XML_SYNC_FAILED}" = "YES" ] && [ "${CONTEXT_ERROR}" = "YES" ] \
             && [ "${RC_RELOAD_IFACE}" = "NO" ] && [ "$(cat "$RESTART_COUNT_FILE")" -eq 0 ]
@@ -732,7 +760,7 @@ MDEOF
     chmod +x "$fake_md5_dir/md5"
     (
         reset_env; export RESTART_COUNT_FILE="$d/r.cnt"; echo 0 > "$RESTART_COUNT_FILE"
-        PATH="$fake_md5_dir:$MOCK_BIN:/bin:/usr/bin"
+        PATH="$fake_md5_dir:$MOCK_BIN:$T_SYS_PATH"
         run_pipeline
         [ "$tail_rc" -eq 1 ] && [ "${XML_SYNC_FAILED}" = "YES" ] && [ "${CONTEXT_ERROR}" = "YES" ] \
             && [ "${RC_RELOAD_IFACE}" = "NO" ] && [ "$(cat "$RESTART_COUNT_FILE")" -eq 0 ]
@@ -922,6 +950,23 @@ MDEOF
         && [ "$(xml_count "//interfaces/wan/blockpriv" "$backup_xml_file")" -eq 0 ] \
         && grep -q 'failed to verify target interface wan' "$LOG"
 ) && report_case "32" "O2: многострочный вывод счётчиков отвергается, а не читается по первой строке" "PASS" "multiline_counts_rejected" || report_case "32" "O2: многострочный вывод счётчиков отвергается, а не читается по первой строке" "FAIL" "multiline_counts_accepted"
+
+# 33: Successful RC_RELOAD_ALL=YES reaches reload-iface.sh and invokes the sandbox rc.reload_all mock (never host /etc/rc.reload_all)
+(
+    d="$TMPDIR_ROOT/c33"; mkdir -p "$d"
+    xml_file="$d/config.xml"; backup_xml_file="$d/backup.xml"; LOG="$d/ctx.log"; PID="$d/net.pid"
+    : > "$LOG"; echo add > "$PID"
+    build_iface_xml "$xml_file" "wan,lan" 1 1
+    cp "$xml_file" "$backup_xml_file"
+    reset_env; export RESTART_COUNT_FILE="$d/r.cnt" RELOAD_ALL_LOG="$d/reload_all.log"
+    : > "$RELOAD_ALL_LOG"; echo 0 > "$RESTART_COUNT_FILE"
+    RC_RELOAD_ALL="YES"
+    export RC_RELOAD_ALL
+    run_pipeline
+    [ "$tail_rc" -eq 0 ] \
+        && grep -Fxq 'rc.reload_all start' "$RELOAD_ALL_LOG" \
+        && [ "$(cat "$RESTART_COUNT_FILE")" -eq 1 ]
+) && report_case "33" "Успешный RC_RELOAD_ALL=YES доходит до reload-iface и вызывает мок rc.reload_all" "PASS" "rc_reload_all_mock_called" || report_case "33" "Успешный RC_RELOAD_ALL=YES доходит до reload-iface и вызывает мок rc.reload_all" "FAIL" "rc_reload_all_mock_missed"
 
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]
