@@ -235,6 +235,17 @@ file_mode() {
 # Args: $1 - path. Returns: 0 if exists, 1 on timeout.
 wait_for_file() { _wait_for_file_n "$1" 100; }
 
+# Wait until file $2 has a line matching the fixed string $1 (a mock writes it from a signal trap,
+# so it lands after the signal sender returns). Polls every 0.05s, up to 200 times (10s).
+wait_for_log_line() {
+    _wll_i=0
+    while ! grep -qF -- "$1" "$2" 2>/dev/null && [ "$_wll_i" -lt 200 ]; do
+        sleep 0.05
+        _wll_i=$((_wll_i + 1))
+    done
+    grep -qF -- "$1" "$2" 2>/dev/null
+}
+
 # Pre-build the CE 2.9 target once for scenarios that use the shared package.
 SHARED_DIST="$TMPDIR_ROOT/shared_dist"
 PFCTX_PKG_BIN="$PKG_REAL" sh "$BUILD_SCRIPT" --src-dir "$SRC_DIR" --out-dir "$SHARED_DIST" > "$TMPDIR_ROOT/shared_build.log" 2>&1 || true
@@ -805,7 +816,7 @@ EOF
         && ! grep -q 'devd_killed_by_hup' "$MOCK_DAEMON_LOG" \
         && grep -q 'devd_stopped_by_term' "$MOCK_DAEMON_LOG" \
         && grep -q "devd_start:-q -f $_d/etc/pfSense-devd.conf" "$MOCK_DAEMON_LOG" \
-        && grep -q 'cron_sighup_reloaded' "$MOCK_DAEMON_LOG" || return 1
+        && wait_for_log_line 'cron_sighup_reloaded' "$MOCK_DAEMON_LOG" || return 1
 
     # GREEN: pkg-post-deinstall with PKG_UPGRADE=true leaves pfcontext.pkg.busy and does NOT touch daemons
     : > "$_d/var/run/pfcontext.pkg.busy"
