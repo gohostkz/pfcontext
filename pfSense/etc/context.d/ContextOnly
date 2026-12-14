@@ -66,6 +66,7 @@ PID="/etc/context.d/net.pid"
 CONTEXT_DEV="/dev/cd0"
 CONTEXT_FILE="$CONTEXT_MOUNT/context.sh"
 xml_file="/cf/conf/config.xml"
+unset PFCTX_CTX_TMP_FILE _ctx_pol_tmp_ro _ctx_pol_tmp_locked
 
 # Early mode (only from the command line, never from context.sh): called by
 # /etc/rc.custom_boot_early before pfSense reads config.xml. It plans the network from
@@ -321,6 +322,21 @@ _ctx_safe_unset() {
     return 0
 }
 
+# Remove the verified 0600 policy copy without trusting a PFCTX_CTX_TMP_FILE mutated by context.sh.
+# Args: none. Returns: 0.
+_ctx_cleanup_pol_tmp() {
+    if [ "${_ctx_pol_tmp_locked:-0}" -eq 1 ]; then
+        [ -n "${_ctx_pol_tmp_ro:-}" ] && rm -f "$_ctx_pol_tmp_ro" 2>/dev/null || true
+    elif [ -n "${PFCTX_CTX_TMP_FILE:-}" ]; then
+        case "$PFCTX_CTX_TMP_FILE" in
+            "${TMPDIR:-/tmp}/pfctx_pol."*)
+                [ ! -L "$PFCTX_CTX_TMP_FILE" ] && rm -f "$PFCTX_CTX_TMP_FILE" 2>/dev/null || true
+                ;;
+        esac
+    fi
+    return 0
+}
+
 # Clean up temporary snapshot/staging/lock resources on normal exit or fatal error.
 # Args: none. Side effects: removes XML_BASELINE_FILE, network snapshot dir, and module temps; releases fd 9.
 _ctx_on_exit() {
@@ -339,6 +355,7 @@ _ctx_on_exit() {
         rm -f "$_ctx_apply_prior_file" 2>/dev/null || true
     fi
     [ -n "${XML_BASELINE_FILE:-}" ] && rm -f "$XML_BASELINE_FILE" 2>/dev/null || true
+    _ctx_cleanup_pol_tmp
     _ctx_early_umount
     pfctx_flock_release 9 _pfctx_rl
 }
@@ -443,6 +460,7 @@ _ctx_on_signal() {
         pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Signal rollback incomplete; retaining network snapshot ${PFCTX_NET_SNAPSHOT_DIR:-unknown}"
     fi
     [ -n "${XML_BASELINE_FILE:-}" ] && rm -f "$XML_BASELINE_FILE" 2>/dev/null || true
+    _ctx_cleanup_pol_tmp
     if [ "${_ctx_apply_keep_prior:-0}" -eq 0 ] && [ -n "${_ctx_apply_prior_file:-}" ]; then
         rm -f "$_ctx_apply_prior_file" 2>/dev/null || true
     fi
@@ -970,10 +988,13 @@ fi
 # after sourcing keeps it (PFCTX_CTX_POLICY is protected), and acted on after the unmount below.
 PFCTX_CTX_POLICY="unreadable"
 PFCTX_CTX_LOG_LEVEL=""
+PFCTX_CTX_TMP_FILE=""
 if [ -f "$CONTEXT_FILE" ] && [ ! -L "$CONTEXT_FILE" ]; then
-    pfctx_ctx_policy file "$CONTEXT_FILE" || true
+    pfctx_ctx_policy file "$CONTEXT_FILE" keep || true
     unset PFCTX_CTX_TEXT
 fi
+readonly _ctx_pol_tmp_ro="${PFCTX_CTX_TMP_FILE:-}"
+readonly _ctx_pol_tmp_locked=1
 if [ -f "$CONTEXT_FILE" ] && [ ! -L "$CONTEXT_FILE" ] && [ "$PFCTX_CTX_POLICY" = "enabled" ]; then
     _ctx_defer_or_log _ctx_defer_src "Found $CONTEXT_FILE — sourcing"
 fi
@@ -1003,7 +1024,7 @@ readonly _pfctx_ctl_vars="
   PFCTX_NO_ENQUEUE_ON_BUSY PFCTX_ERROR_CLASS PFCTX_ERROR_REASON PFCTX_VERSION PFCTX_LOCK_INHERITED
   PFCTX_MODULES_DIR PFCTX_CLAIMED_EVENTS PFCTX_CLAIM_GEN PFCTX_NET_SNAPSHOT_DIR PFCTX_NET_JOURNAL
   PFCTX_RECOVERY_STATE PFCTX_FS PFCTX_RS _ctx_network_committed _ctx_primary_sync _ctx_keep_snapshot _ctx_direct_apply_retry
-  PFCTX_CTX_POLICY PFCTX_CTX_LOG_LEVEL _pfctx_log_level _ctx_defer_on _ctx_defer_lock _ctx_defer_start _ctx_defer_src _ctx_in_signal _ctx_traps_set
+  PFCTX_CTX_POLICY PFCTX_CTX_LOG_LEVEL PFCTX_CTX_TMP_FILE _pfctx_log_level _ctx_defer_on _ctx_defer_lock _ctx_defer_start _ctx_defer_src _ctx_in_signal _ctx_traps_set
   _pfctx_rl_dir _pfctx_rl_pid _ctx_did_mount _ctx_early _ctx_pid_fp_start _ctx_if_fp_start
   _PFCTX_PARENT_EXIT_TRAP _PFCTX_PARENT_INT_TRAP _PFCTX_PARENT_TERM_TRAP
 "
@@ -1017,18 +1038,23 @@ unset _pfctx_ifs_set _pfctx_ifs_val
 # --- END SAVE CONTROL VARS ---
 if [ -f "$CONTEXT_FILE" ] && [ ! -L "$CONTEXT_FILE" ]; then
     if [ "$PFCTX_CTX_POLICY" = "enabled" ]; then
-        # Only context.sh may set it: the value checked after the restore below is its own.
-        unset PF_CONTEXT PF_CONTEXT_LOG_LEVEL
-        set -a
-        # shellcheck source=/dev/null
-        . "$CONTEXT_FILE"
-        set +a
+        # Source the verified 0600 copy from pfctx_ctx_policy (eliminates second read / TOCTOU).
+        if [ -n "${_ctx_pol_tmp_ro:-}" ] && [ -f "$_ctx_pol_tmp_ro" ] && [ ! -L "$_ctx_pol_tmp_ro" ]; then
+            # Only context.sh may set it: the value checked after the restore below is its own.
+            unset PF_CONTEXT PF_CONTEXT_LOG_LEVEL
+            set -a
+            # shellcheck source=/dev/null
+            . "$_ctx_pol_tmp_ro"
+            set +a
+        else
+            PFCTX_CTX_POLICY="unreadable"
+        fi
     fi
     # --- BEGIN RESTORE CONTROL VARS ---
     # Same readonly list as the save loop. Unset non-exported service variables first to strip
     # any export attribute added by `set -a` during context.sh before restoring their saved values.
     # IFS is whatever context.sh left: the loop uses the default and then puts that value back.
-    unset PFCTX_CTX_POLICY PFCTX_CTX_LOG_LEVEL _pfctx_log_level _ctx_defer_on _ctx_defer_lock _ctx_defer_start _ctx_defer_src _ctx_in_signal _ctx_traps_set
+    unset PFCTX_CTX_POLICY PFCTX_CTX_LOG_LEVEL PFCTX_CTX_TMP_FILE _pfctx_log_level _ctx_defer_on _ctx_defer_lock _ctx_defer_start _ctx_defer_src _ctx_in_signal _ctx_traps_set
     _pfctx_ifs_set=${IFS+set}; _pfctx_ifs_val=${IFS-}
     IFS=$(printf ' \t\n_'); IFS=${IFS%_}
     for _pfctx_pv in $_pfctx_ctl_vars; do
@@ -1044,6 +1070,8 @@ if [ -f "$CONTEXT_FILE" ] && [ ! -L "$CONTEXT_FILE" ]; then
     _pfctx_pw_root="${PASSWORD_ROOT:-}"
     unset PASSWORD PASSWORD_ROOT
     _ctx_safe_unset PF_CONTEXT_LOG_LEVEL
+    _ctx_cleanup_pol_tmp
+    PFCTX_CTX_TMP_FILE=""
     # The value this shell got by sourcing must agree with the isolated run (it differs when
     # context.sh depends on the environment): otherwise the run stops like NO or invalid.
     # Logged only now: pfctx_log runs date(1), which must not inherit the passwords.

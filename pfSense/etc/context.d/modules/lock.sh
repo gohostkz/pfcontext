@@ -49,7 +49,7 @@
 
 # Clear in-process log level and policy log-level class on module load so inherited
 # environment variables can never influence any entry point.
-unset _pfctx_log_level PFCTX_CTX_LOG_LEVEL
+unset _pfctx_log_level PFCTX_CTX_LOG_LEVEL PFCTX_CTX_TMP_FILE
 
 # Short sleep helper compatible with both GNU/busybox sub-second sleep and strict POSIX sleep.
 # Args: none. Returns: 0. Side effects: pauses execution briefly (~50-100ms or 1s fallback).
@@ -548,9 +548,10 @@ _pfctx_end=1"
 pfctx_ctx_policy() {
     PFCTX_CTX_POLICY="unreadable"
     # unset first: an export flag inherited from the caller's environment would pass state on.
-    unset PFCTX_CTX_TEXT PFCTX_CTX_LOG_LEVEL _pcp_out _pcp_ll
+    unset PFCTX_CTX_TEXT PFCTX_CTX_LOG_LEVEL PFCTX_CTX_TMP_FILE _pcp_out _pcp_ll _pcp_exp _pcp_got _pcp_tmp
     PFCTX_CTX_TEXT=""
     PFCTX_CTX_LOG_LEVEL=""
+    PFCTX_CTX_TMP_FILE=""
     # Only a positive whole number: 0 means no limit to timeout(1).
     _pcp_to="${PFCTX_CTX_TIMEOUT:-}"
     case "$_pcp_to" in
@@ -571,8 +572,35 @@ pfctx_ctx_policy() {
         fi
     else
         [ -f "$2" ] && [ ! -L "$2" ] || return 1
-        PFCTX_CTX_TEXT=$(timeout -k 2 "$_pcp_to" cat -- "$2" 2>/dev/null 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-) \
-            || { PFCTX_CTX_TEXT=""; return 1; }
+        # Verify bytes read match stat size: FreeBSD cd9660 VFS returns 0 bytes with rc=0 on a truncated ISO.
+        # Put GNU stat -c first: on FreeBSD -c is rejected cleanly without stdout, whereas GNU stat -f means --file-system.
+        _pcp_exp=$(stat -c '%s' -- "$2" 2>/dev/null || stat -f '%z' -- "$2" 2>/dev/null)
+        case "$_pcp_exp" in
+            ''|*[!0-9]*) return 1 ;;
+        esac
+        _pcp_tmp=$(umask 077 && mktemp "${TMPDIR:-/tmp}/pfctx_pol.XXXXXX" 2>/dev/null) || return 1
+        PFCTX_CTX_TMP_FILE="$_pcp_tmp"
+        if ! timeout -k 2 "$_pcp_to" cat -- "$2" > "$_pcp_tmp" 2>/dev/null 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-; then
+            rm -f "$_pcp_tmp" 2>/dev/null || true
+            PFCTX_CTX_TMP_FILE=""
+            return 1
+        fi
+        _pcp_got=$(stat -c '%s' -- "$_pcp_tmp" 2>/dev/null || stat -f '%z' -- "$_pcp_tmp" 2>/dev/null)
+        if [ "$_pcp_got" != "$_pcp_exp" ]; then
+            rm -f "$_pcp_tmp" 2>/dev/null || true
+            PFCTX_CTX_TMP_FILE=""
+            return 1
+        fi
+        if ! PFCTX_CTX_TEXT=$(cat -- "$_pcp_tmp" 2>/dev/null); then
+            rm -f "$_pcp_tmp" 2>/dev/null || true
+            PFCTX_CTX_TMP_FILE=""
+            PFCTX_CTX_TEXT=""
+            return 1
+        fi
+        if [ "${3:-}" != "keep" ]; then
+            rm -f "$_pcp_tmp" 2>/dev/null || true
+            PFCTX_CTX_TMP_FILE=""
+        fi
     fi
     # printf is a builtin: the text never becomes an argument of a process. The run gets none of
     # the service descriptors (4-9: run lock, config lock; as for mount), and timeout(1) stops it.
@@ -619,7 +647,11 @@ pfctx-policy:rc:0}"
         "pfctx-policy:start"*) PFCTX_CTX_POLICY="invalid" ;;
         *) PFCTX_CTX_POLICY="unreadable" ;;
     esac
-    unset _pcp_out _pcp_ll
+    if [ "$PFCTX_CTX_POLICY" != "enabled" ] && [ -n "${PFCTX_CTX_TMP_FILE:-}" ]; then
+        rm -f "$PFCTX_CTX_TMP_FILE" 2>/dev/null || true
+        PFCTX_CTX_TMP_FILE=""
+    fi
+    unset _pcp_out _pcp_ll _pcp_exp _pcp_got _pcp_tmp
     [ "$PFCTX_CTX_POLICY" = "enabled" ]
 }
 

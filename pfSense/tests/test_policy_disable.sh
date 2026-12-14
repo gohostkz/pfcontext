@@ -115,6 +115,40 @@ cat > "$MOCK_BIN/cat" <<EOF
 if [ -e "\${MOCK_READ_HANG:-/nonexistent}" ]; then
     case "\$*" in *context.sh*) exec sleep 8 ;; esac
 fi
+if [ -n "\${MOCK_CAT_SIG_FILE:-}" ]; then
+    case "\$*" in
+        *context.sh*)
+            : > "\$MOCK_CAT_SIG_FILE"
+            exec sleep 1
+            ;;
+    esac
+fi
+if [ -e "\${MOCK_CAT_SHORT:-/nonexistent}" ]; then
+    case "\$*" in
+        *context.sh*)
+            _mcs_f=""
+            for _mcs_a in "\$@"; do _mcs_f="\$_mcs_a"; done
+            _mcs_n=\$("$(first_executable cat)" "\$MOCK_CAT_SHORT" 2>/dev/null)
+            case "\$_mcs_n" in
+                ''|*[!0-9]*|0) ;;
+                *) dd if="\$_mcs_f" bs=1 count="\$_mcs_n" 2>/dev/null ;;
+            esac
+            exit 0
+            ;;
+    esac
+fi
+if [ -e "\${MOCK_CAT_TRUNC_AFTER:-/nonexistent}" ]; then
+    case "\$*" in
+        *context.sh*)
+            _mct_f=""
+            for _mct_a in "\$@"; do _mct_f="\$_mct_a"; done
+            "$(first_executable cat)" "\$@"
+            _mct_rc=\$?
+            : > "\$_mct_f"
+            exit "\$_mct_rc"
+            ;;
+    esac
+fi
 exec "$(first_executable cat)" "\$@"
 EOF
 # env(1): logs its arguments (they must never carry the text of context.sh) and can fail to start.
@@ -157,7 +191,8 @@ sandbox() {
         PFCTX_BOOTING_FILE="$d/booting" PFCTX_VAR_ETC_DIR="$d/var_etc" PFCTX_DNS_PENDING_FILE="$d/pfcontext.dns.pending" \
         PFCTX_APPLY_PENDING_FILE="$d/pfcontext.apply.pending" PFCTX_PF_PID_FILE="$d/pfctlcontext.pid" PFCTX_CONTEXT_DEV="$d/context.iso" \
         PFCTX_CONTEXT_LABEL="$d/iso9660_CONTEXT" ENV_LOG="$d/env.log" MOCK_ENV_FAIL="$d/env.fail" \
-        PW_LEAK_LOG="$d/pw.leak" TIMEOUT_LOG="$d/timeout.log" MOCK_READ_HANG="$d/read.hang" \
+        PW_LEAK_LOG="$d/pw.leak" TIMEOUT_LOG="$d/timeout.log" MOCK_READ_HANG="$d/read.hang" MOCK_CAT_SHORT="$d/cat.short" \
+        MOCK_CAT_TRUNC_AFTER="$d/cat.trunc_after" \
         PFCTX_DEVD_RELOAD_FILE="$d/devd.reload" PFCTX_DHCP_PENDING="$d/dhcp.pending" PFCTX_DHCP_DONE="$d/dhcp.done" \
         PFCTX_CERT_STATE="$d/cert.installed" PFCTX_CERT_HOLD="$d/cert.hold" PFCTX_SSHKEY_STATE="$d/sshkeys.installed" \
         PFCTX_SSH_DIR="$d/ssh" PFCTX_BOOT_EPOCH=1 PFCTX_BOOT_LOCK="$d/boot.lock" PFCTX_BOOT_STATE="$d/boot.state" \
@@ -807,6 +842,88 @@ t19() {
     [ "$_ok" -eq 1 ]
 }
 
+# ---------------------------------------------------------------- 20
+# Short read of a non-empty context.sh (e.g. truncated cd9660 returning 0 or fewer bytes with
+# rc=0) is treated as unreadable (TRANSIENT retry, nothing applied); a genuinely 0-byte file
+# and a file with trailing newlines stay enabled.
+t20() {
+    sandbox t20 || return 1
+    ctx "PF_CONTEXT='YES'"
+    printf 'state=PERMANENT_FAILED\nerror_reason=prior_fail\n' > "$d/events/failed.1"
+    _md5=$(file_md5 "$xml_file")
+    # (a) 0-byte short read of non-empty context.sh -> unreadable, rc=1, TRANSIENT retry, prior failed.* kept.
+    printf '0\n' > "$d/cat.short"
+    _rc=0
+    ( export PFCTX_EVENT_TYPE=cdrom; run_ctx ) > /dev/null 2>&1 || _rc=$?
+    [ "$_rc" -eq 1 ] && untouched "$_md5" && [ ! -e "$d/firstboot" ] && [ ! -e "$d/ctx.ran" ] \
+        && [ -f "$d/events/failed.1" ] \
+        && [ "$(nfiles 'retry.*')" -eq 1 ] \
+        && grep -q 'last_error_reason=context_unreadable' "$d"/events/retry.* \
+        && grep -q 'Cannot read or run' "$LOG" \
+        || { echo "t20a 0-byte short read: rc=$_rc"; return 1; }
+    # (b) Partial short read (10 bytes of larger file) -> pfctx_ctx_policy file returns unreadable.
+    . "$SRC_DIR/etc/context.d/modules/lock.sh" || return 1
+    printf '10\n' > "$d/cat.short"
+    PATH="$MOCK_BIN:$PATH" pfctx_ctx_policy file "$d/mnt/context.sh" || true
+    [ "$PFCTX_CTX_POLICY" = "unreadable" ] || { echo "t20b partial short read: $PFCTX_CTX_POLICY"; return 1; }
+    rm -f "$d/cat.short"
+    # (c) Genuinely 0-byte context.sh -> enabled (existing behaviour).
+    : > "$d/mnt/context.sh"
+    PATH="$MOCK_BIN:$PATH" pfctx_ctx_policy file "$d/mnt/context.sh" || return 1
+    [ "$PFCTX_CTX_POLICY" = "enabled" ] || { echo "t20c empty file: $PFCTX_CTX_POLICY"; return 1; }
+    # (d) Trailing newlines do not trigger a false short-read mismatch.
+    printf 'PF_CONTEXT=YES\n\n\n' > "$d/mnt/context.sh"
+    PATH="$MOCK_BIN:$PATH" pfctx_ctx_policy file "$d/mnt/context.sh" || return 1
+    [ "$PFCTX_CTX_POLICY" = "enabled" ] || { echo "t20d trailing newlines: $PFCTX_CTX_POLICY"; return 1; }
+    [ -z "$(find "$d/tmp" -maxdepth 1 -name 'pfctx_pol.*')" ] || { echo "t20d leftover pfctx_pol"; return 1; }
+    # (e) TOCTOU: truncating context.sh after pfctx_ctx_policy read does not affect ContextOnly sourcing.
+    sandbox t20e || return 1
+    ctx "PF_CONTEXT='YES'"
+    : > "$d/cat.trunc_after"
+    run_ctx > /dev/null 2>&1 || { echo "t20e run_ctx failed"; return 1; }
+    applied && [ -z "$(find "$d/tmp" -maxdepth 1 -name 'pfctx_pol.*')" ] \
+        || { echo "t20e TOCTOU second read or leftover pfctx_pol"; return 1; }
+    # (f) No pfctx_pol.* left in TMPDIR after timeout or SIGTERM during cat.
+    sandbox t20f || return 1
+    ctx "PF_CONTEXT='YES'"
+    : > "$d/read.hang"
+    ( export PFCTX_CTX_TIMEOUT=1; run_ctx ) > /dev/null 2>&1 || true
+    rm -f "$d/read.hang"
+    [ -z "$(find "$d/tmp" -maxdepth 1 -name 'pfctx_pol.*')" ] || { echo "t20f timeout leftover pfctx_pol"; return 1; }
+    MOCK_CAT_SIG_FILE="$d/cat.ready" sh "$d/ContextOnly" >/dev/null 2>&1 &
+    _t20_pid=$!
+    wait_for_file "$d/cat.ready" 100 || { kill -KILL "$_t20_pid" 2>/dev/null || true; echo "t20f never reached cat"; return 1; }
+    kill -TERM "$_t20_pid" 2>/dev/null || true
+    t_reap "$_t20_pid" 100 || { echo "t20f SIGTERM timed out"; return 1; }
+    [ "$T_REAP_RC" -eq 130 ] || { echo "t20f expected rc=130 got $T_REAP_RC"; return 1; }
+    [ -z "$(find "$d/tmp" -maxdepth 1 -name 'pfctx_pol.*')" ] || { echo "t20f SIGTERM leftover pfctx_pol"; return 1; }
+    # (g) Tampering with PFCTX_CTX_TMP_FILE inside context.sh + exit 1 or kill -TERM $$:
+    # decoy file must survive untouched and pfctx_pol.* must still be removed.
+    for _t20_act in "exit 1" "kill -TERM \$\$"; do
+        sandbox "t20g_${_t20_act%% *}" || return 1
+        printf 'KEEP-DECOY\n' > "$d/decoy"
+        # shellcheck disable=SC2016 # Expanded when ContextOnly sources context.sh.
+        ctx "PF_CONTEXT='YES'
+if [ -n \"\${PFCTX_LOG:-}\" ]; then
+    PFCTX_CTX_TMP_FILE='$d/decoy'
+    $_t20_act
+fi"
+        run_ctx > /dev/null 2>&1 || true
+        [ -f "$d/decoy" ] && [ "$(cat "$d/decoy")" = "KEEP-DECOY" ] \
+            || { echo "t20g (${_t20_act}): decoy deleted or modified"; return 1; }
+        [ -z "$(find "$d/tmp" -maxdepth 1 -name 'pfctx_pol.*')" ] \
+            || { echo "t20g (${_t20_act}): leftover pfctx_pol"; return 1; }
+    done
+    # (h) Inherited PFCTX_CTX_TMP_FILE in caller env must NEVER be deleted on an early exit
+    # after EXIT trap setup (e.g. invalid config.xml failing snapshot before pfctx_ctx_policy).
+    sandbox t20h || return 1
+    printf 'not-xml\n' > "$xml_file"
+    printf 'KEEP-ENV-DECOY\n' > "$d/tmp/pfctx_pol.decoy"
+    ( export PFCTX_CTX_TMP_FILE="$d/tmp/pfctx_pol.decoy"; run_ctx ) > /dev/null 2>&1 || true
+    [ -f "$d/tmp/pfctx_pol.decoy" ] && [ "$(cat "$d/tmp/pfctx_pol.decoy")" = "KEEP-ENV-DECOY" ] \
+        || { echo "t20h inherited PFCTX_CTX_TMP_FILE decoy deleted"; return 1; }
+}
+
 run_case 1 "ContextOnly: NO ignores the context, keeps markers, no retry" t01
 run_case 2 "ContextOnly --early: NO writes nothing" t02
 run_case 3 "Invalid PF_CONTEXT: ERROR once, rc=1, no retry, silent ticks" t03
@@ -826,6 +943,7 @@ run_case 16 "Entry points: no service descriptors for context.sh; run lock not h
 run_case 17 "ContextOnly: value after source must agree with the policy" t17
 run_case 18 "context.sh runs: once per read, queue-runner at most once per tick" t18
 run_case 19 "Time limit covers reading context.sh; PFCTX_CTX_TIMEOUT only positive" t19
+run_case 20 "Short read of context.sh is unreadable; genuinely empty file stays enabled" t20
 run_cases_wait
 
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
