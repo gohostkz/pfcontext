@@ -4,7 +4,7 @@ Status of the work on `pfcontext` for pfSense CE 2.9.x (FreeBSD 16 amd64). Work 
 
 Statuses: **done** (released), **in progress**, **open** (known, not done), **planned**, **declined** (the owner decided not to do it; kept for reference).
 
-## 1. Current state (2026-12-12)
+## 1. Current state (2026-12-14)
 
 | Item | State |
 | --- | --- |
@@ -74,9 +74,9 @@ A native check is a run on pfSense of code that is implemented and covered by au
 
 ### 3.4 Needs no hardware (code, tests, wording)
 
-- [x] **Log line of the early step** (fixed, unreleased): when the early context cannot be applied it says "the boot service applies the context"; that does not hold when pfSense stops at the interface assignment prompt first.
+- [x] **Log line of the early step** (fixed in 0.7.1): when the early context cannot be applied it says "the boot service applies the context"; that does not hold when pfSense stops at the interface assignment prompt first.
 - [ ] **Early network context, code items (0.5.02):** the config cache can survive a kill between rename and invalidation (the early step writes no apply intent); the image script prepares physical roles only (an address on a VLAN/bridge role, `system/dnsNgw` and provider alias fields stay); a `config.xml` save between the image preflight and the commit is not re-checked; on a configured VM the early step rewrites the network from the context again after a manual XML change; a password over 72 bytes is rejected later by the boot service; with an empty `defaultgw4` and several inherited gateways the early step does not check the default; no test delivers a signal while the context disc is mounted.
-- [x] **A VM without WAN logs a warning (0.5.12)** (fixed, unreleased: logged at DEBUG) about the skipped WAN `blockpriv`/`blockbogons` settings.
+- [x] **A VM without WAN logs a warning (0.5.12)** (fixed in 0.7.1: logged at DEBUG) about the skipped WAN `blockpriv`/`blockbogons` settings.
 - [x] **Boot state `DEFERRED` after a collision with the queue service (seen once on CE 2.9.2):** documented, not fixed in code (owner decision 2026-12-13), see §6. The cron queue service and the boot service started in the same second; the queue run processed the boot event, the state file kept `DEFERRED`.
 - [ ] **`PF_CONTEXT`, known limits (0.5.09):** `timeout` cannot stop uninterruptible kernel I/O; on FreeBSD a background command of `context.sh` still running at the limit makes the value invalid; `context.sh` runs twice per `ContextOnly` run, once in `iface-remap.sh` and every minute while the `PFCTL=NO` watchdog is active.
 
@@ -108,7 +108,7 @@ A native check is a run on pfSense of code that is implemented and covered by au
 | 9 | Alignment of the documentation with the code; check of install, upgrade, rollback and removal (the documentation of stage 10 is written with that stage) | 1–8 |
 | 10 | Aliases of network interfaces: the `ETHx_ALIASy_*` variables of OpenNebula (extra IPv4/IPv6 addresses on a NIC) as pfSense IP Alias virtual IPs. Today the context has no variable for them and `pfcontext-golden-image` refuses a template with virtual IPs. Design first: which `ETHx_ALIASy_*` variables are read, how an alias is matched to its NIC (by `ETHx_ALIASy_MAC` or by the parent index), removal of an alias that left the context, the early step, the golden image | 1–8 |
 
-Stage 3 (`PF_CONTEXT`) is done in 0.5.09, stage 4 (`PF_CONTEXT_LOG_LEVEL`) in 0.5.11. Stages 5 and 6 (bridges) are done in 0.5.13; a bridge at boot was checked on pfSense with the 0.6.0 code; stages 7–10 are not implemented, their designs are in the git history of this file.
+Stage 3 (`PF_CONTEXT`) is done in 0.5.09, stage 4 (`PF_CONTEXT_LOG_LEVEL`) in 0.5.11 (checked on pfSense with 0.7.1). Stages 5 and 6 (bridges) are done in 0.5.13; a bridge at boot was checked on pfSense with the 0.6.0 code. Stage 7 is done in 0.7.0; stages 8–10 are not implemented.
 
 ## 5. Verification by version
 
