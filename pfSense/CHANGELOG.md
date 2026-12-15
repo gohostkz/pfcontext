@@ -2,6 +2,9 @@
 
 Short history of pfcontext. Versions 0.4.02–0.4.26 were experimental development builds without customer installations; upgrade compatibility is guaranteed only starting from the first published stable release.
 
+## [Unreleased]
+- A short read of `context.sh` (fewer bytes than its size) is now unreadable: nothing from the context is applied and the run is retried. The same happens when the verified copy of `context.sh` is lost before it is sourced.
+
 ## [0.7.1] - 2026-12-14
 - The early step's log line no longer promises that the boot service applies the context when pfSense may stop at the interface assignment prompt first.
 - Without a `wan` role the skipped WAN `blockpriv`/`blockbogons` settings are logged at DEBUG, not as a warning.

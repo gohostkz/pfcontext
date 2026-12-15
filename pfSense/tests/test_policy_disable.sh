@@ -92,10 +92,22 @@ cat > "$MOCK_BIN/pfSctl" <<'EOF'
 echo "pfSctl $*" >> "${PFSSH_LOG:-/dev/null}"
 exit 0
 EOF
-# date(1) runs in every log line: it reports an exported PASSWORD/PASSWORD_ROOT it inherits.
+# date(1) runs in every log line: it reports an exported PASSWORD/PASSWORD_ROOT it inherits,
+# and optionally removes or replaces a pfctx_pol.* copy once (for the missing/symlink tmp test).
 cat > "$MOCK_BIN/date" <<EOF
 #!/bin/sh
 [ -z "\${PASSWORD:-}\${PASSWORD_ROOT:-}" ] || echo "date saw a password" >> "\${PW_LEAK_LOG:-/dev/null}"
+if [ -f "\${MOCK_DATE_TAMPER_POL:-/nonexistent}" ]; then
+    for _mp in "\${TMPDIR:-/tmp}"/pfctx_pol.*; do
+        [ -e "\$_mp" ] || [ -L "\$_mp" ] || continue
+        _mm=\$(cat "\$MOCK_DATE_TAMPER_POL" 2>/dev/null || true)
+        rm -f "\$MOCK_DATE_TAMPER_POL" "\$_mp" 2>/dev/null || true
+        if [ "\$_mm" = "symlink" ]; then
+            ln -s "\${MOCK_DATE_SYMLINK_TARGET:-/nonexistent}" "\$_mp" 2>/dev/null || true
+        fi
+        break
+    done
+fi
 exec "$(first_executable date)" "\$@"
 EOF
 # timeout(1): logs its arguments (the time limit used).
@@ -193,6 +205,7 @@ sandbox() {
         PFCTX_CONTEXT_LABEL="$d/iso9660_CONTEXT" ENV_LOG="$d/env.log" MOCK_ENV_FAIL="$d/env.fail" \
         PW_LEAK_LOG="$d/pw.leak" TIMEOUT_LOG="$d/timeout.log" MOCK_READ_HANG="$d/read.hang" MOCK_CAT_SHORT="$d/cat.short" \
         MOCK_CAT_TRUNC_AFTER="$d/cat.trunc_after" \
+        MOCK_DATE_TAMPER_POL="$d/date.tamper" MOCK_DATE_SYMLINK_TARGET="$d/symlink.target" \
         PFCTX_DEVD_RELOAD_FILE="$d/devd.reload" PFCTX_DHCP_PENDING="$d/dhcp.pending" PFCTX_DHCP_DONE="$d/dhcp.done" \
         PFCTX_CERT_STATE="$d/cert.installed" PFCTX_CERT_HOLD="$d/cert.hold" PFCTX_SSHKEY_STATE="$d/sshkeys.installed" \
         PFCTX_SSH_DIR="$d/ssh" PFCTX_BOOT_EPOCH=1 PFCTX_BOOT_LOCK="$d/boot.lock" PFCTX_BOOT_STATE="$d/boot.state" \
@@ -924,6 +937,34 @@ fi"
         || { echo "t20h inherited PFCTX_CTX_TMP_FILE decoy deleted"; return 1; }
 }
 
+# ---------------------------------------------------------------- 21
+# Verified temporary copy removed or replaced with a symlink between pfctx_ctx_policy
+# and source in ContextOnly: must stay unreadable across RESTORE CONTROL VARS (rc=1,
+# TRANSIENT context_unreadable retry, prior failed.* kept, no firstboot, config.xml and
+# loglevel unchanged, context.sh not executed).
+t21() {
+    for _t21_mode in rm symlink; do
+        sandbox "t21_${_t21_mode}" || return 1
+        ctx "PF_CONTEXT='YES'"
+        printf 'INFO\n' > "$d/loglevel"
+        printf 'state=PERMANENT_FAILED\nerror_reason=prior_fail\n' > "$d/events/failed.1"
+        printf "PF_CONTEXT='YES'\n: > '%s/ctx.ran'\n" "$d" > "$d/symlink.target"
+        printf '%s\n' "$_t21_mode" > "$d/date.tamper"
+        _md5=$(file_md5 "$xml_file")
+        _rc=0
+        ( export PFCTX_EVENT_TYPE=cdrom; run_ctx ) > /dev/null 2>&1 || _rc=$?
+        [ "$_rc" -eq 1 ] && untouched "$_md5" && [ ! -e "$d/firstboot" ] \
+            && [ -f "$d/events/failed.1" ] \
+            && [ "$(nfiles 'retry.*')" -eq 1 ] \
+            && grep -q 'last_error_reason=context_unreadable' "$d"/events/retry.* \
+            && grep -q 'Cannot read or run' "$LOG" \
+            && [ -f "$d/loglevel" ] && [ "$(cat "$d/loglevel")" = "INFO" ] \
+            && [ -z "$(find "$d/tmp" -maxdepth 1 -name 'pfctx_pol.*')" ] \
+            && [ -f "$d/symlink.target" ] \
+            || { echo "t21 (${_t21_mode}): rc=$_rc loglevel=$(cat "$d/loglevel" 2>/dev/null || echo MISSING) retry=$(nfiles 'retry.*') failed=$(nfiles 'failed.*') firstboot=$([ -e "$d/firstboot" ] && echo yes || echo no)"; return 1; }
+    done
+}
+
 run_case 1 "ContextOnly: NO ignores the context, keeps markers, no retry" t01
 run_case 2 "ContextOnly --early: NO writes nothing" t02
 run_case 3 "Invalid PF_CONTEXT: ERROR once, rc=1, no retry, silent ticks" t03
@@ -944,6 +985,7 @@ run_case 17 "ContextOnly: value after source must agree with the policy" t17
 run_case 18 "context.sh runs: once per read, queue-runner at most once per tick" t18
 run_case 19 "Time limit covers reading context.sh; PFCTX_CTX_TIMEOUT only positive" t19
 run_case 20 "Short read of context.sh is unreadable; genuinely empty file stays enabled" t20
+run_case 21 "Missing or symlinked verified copy before source stays unreadable after RESTORE" t21
 run_cases_wait
 
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"

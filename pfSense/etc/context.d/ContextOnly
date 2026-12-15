@@ -66,7 +66,7 @@ PID="/etc/context.d/net.pid"
 CONTEXT_DEV="/dev/cd0"
 CONTEXT_FILE="$CONTEXT_MOUNT/context.sh"
 xml_file="/cf/conf/config.xml"
-unset PFCTX_CTX_TMP_FILE _ctx_pol_tmp_ro _ctx_pol_tmp_locked
+unset PFCTX_CTX_TMP_FILE _ctx_pol_tmp_ro _ctx_pol_tmp_locked _ctx_pol_src_missing
 
 # Early mode (only from the command line, never from context.sh): called by
 # /etc/rc.custom_boot_early before pfSense reads config.xml. It plans the network from
@@ -1037,6 +1037,7 @@ if [ "$_pfctx_ifs_set" = set ]; then IFS=$_pfctx_ifs_val; else unset IFS; fi
 unset _pfctx_ifs_set _pfctx_ifs_val
 # --- END SAVE CONTROL VARS ---
 if [ -f "$CONTEXT_FILE" ] && [ ! -L "$CONTEXT_FILE" ]; then
+    _ctx_pol_src_missing=0
     if [ "$PFCTX_CTX_POLICY" = "enabled" ]; then
         # Source the verified 0600 copy from pfctx_ctx_policy (eliminates second read / TOCTOU).
         if [ -n "${_ctx_pol_tmp_ro:-}" ] && [ -f "$_ctx_pol_tmp_ro" ] && [ ! -L "$_ctx_pol_tmp_ro" ]; then
@@ -1046,8 +1047,10 @@ if [ -f "$CONTEXT_FILE" ] && [ ! -L "$CONTEXT_FILE" ]; then
             # shellcheck source=/dev/null
             . "$_ctx_pol_tmp_ro"
             set +a
+            _ctx_pol_src_missing=0
         else
-            PFCTX_CTX_POLICY="unreadable"
+            # Cannot set PFCTX_CTX_POLICY here: RESTORE CONTROL VARS below would overwrite it back to enabled.
+            _ctx_pol_src_missing=1
         fi
     fi
     # --- BEGIN RESTORE CONTROL VARS ---
@@ -1070,6 +1073,10 @@ if [ -f "$CONTEXT_FILE" ] && [ ! -L "$CONTEXT_FILE" ]; then
     _pfctx_pw_root="${PASSWORD_ROOT:-}"
     unset PASSWORD PASSWORD_ROOT
     _ctx_safe_unset PF_CONTEXT_LOG_LEVEL
+    if [ "${_ctx_pol_src_missing:-0}" -eq 1 ]; then
+        PFCTX_CTX_POLICY="unreadable"
+    fi
+    unset _ctx_pol_src_missing
     _ctx_cleanup_pol_tmp
     PFCTX_CTX_TMP_FILE=""
     # The value this shell got by sourcing must agree with the isolated run (it differs when

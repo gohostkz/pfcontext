@@ -291,7 +291,7 @@ Work is done in the visible Herdr terminals (`hc ls`); no hidden or duplicate ag
 | Name | Role | Agent (Herdr terminal) | Duties |
 | --- | --- | --- | --- |
 | Прораб | Orchestrator | Claude Code (`t1`) | Analysis, decomposition, assignment of tasks and file areas, acceptance, versions and commits. Writes no feature code; edits project instructions. |
-| Кулибин | Developer 1 | pi (`t4`; was AntiGravity) | Code, fixes, tests, remarks of the reviewer. |
+| Кулибин | Developer 1 | AntiGravity (`t4`) | Code, fixes, tests, remarks of the reviewer. |
 | Костыль | Developer 2 | Claude Code, second session (`t1f`) | The same as Developer 1, on independent tasks. |
 | Шуруп | Developer 3 | pi, second session (`t1w`) | The same as Developer 1, on independent tasks. |
 | Душнила | Reviewer | Codex (`t1c`) | Read-only audit of the changes of the developers: logic, security, compatibility, regressions, excess complexity, sufficiency of tests; a repeat review after fixes. Changes no files. |

@@ -531,11 +531,17 @@ _pfctx_end=1"
 # commands context.sh leaves in the background and stops them at the limit (-k 2: SIGKILL 2 s later). context.sh runs every time
 # the policy is read, so it must not depend on the environment and should only assign variables.
 # Args: $1 - "file" (a context.sh path: the mounted CD-ROM) or "iso" (the context device or image,
-#   read with tar(1), never mounted); $2 - the path.
+#   read with tar(1), never mounted); $2 - the path; $3 - optional "keep" ("file" mode only: keep
+#   the verified 0600 temporary copy in PFCTX_CTX_TMP_FILE when PFCTX_CTX_POLICY=enabled so the caller
+#   can source it without a second read).
 # Outputs: PFCTX_CTX_POLICY = enabled, disabled, invalid, absent ("iso" only: no context disk) or
 #   unreadable (no context.sh could be read or run); PFCTX_CTX_LOG_LEVEL = off|error|warn|info|debug|unset|invalid
 #   (published only with enabled/disabled and rc=0, empty otherwise, never exported); PFCTX_CTX_TEXT = the text of context.sh, empty
-#   if none was read. It may hold secrets: never log or export it, unset it when done.
+#   if none was read (may hold secrets: never log or export it, unset it when done); PFCTX_CTX_TMP_FILE = path to the
+#   0600 temporary copy in "file" mode (set before cat so signal traps can remove it; deleted and cleared by
+#   pfctx_ctx_policy on error, on any non-enabled policy, or when $3 != "keep"; when kept with keep+enabled,
+#   the caller owns cleanup on normal exit and signals). In "file" mode, bytes written to the temp copy are
+#   compared with stat size of $2 so a short read with rc=0 (FreeBSD cd9660 on a truncated ISO) becomes unreadable.
 #   Returns: 0 if enabled, 1 otherwise. Side effects: whatever context.sh does when it runs.
 # Inputs: PFCTX_CONTEXT_LABEL (default /dev/iso9660/CONTEXT), only in "iso" mode; PFCTX_CTX_TIMEOUT.
 # FreeBSD specifics: bsdtar reads context.sh straight from the ISO 9660 device (-x -O -f). An empty
