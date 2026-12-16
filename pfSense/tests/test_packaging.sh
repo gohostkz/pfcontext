@@ -1026,6 +1026,7 @@ EOF
     cp "$(command -v sleep)" "$_d/pkg"
     "$_d/pkg" 10 &
     _alive_pkg=$!
+    wait_for_process_comm "$_alive_pkg" pkg || { kill "$_alive_pkg" 2>/dev/null; wait "$_alive_pkg" 2>/dev/null; return 1; }
     printf 'pkg_pid=%s\nphase=install\ncreated_at=%s\n' "$_alive_pkg" "$(date +%s)" > "$_d/root/var/run/pfcontext.pkg.busy"
     printf 'state=PENDING\ntype=cdrom\npid=1\ncreated_at=1\nattempts=0\nnext_retry_at=0\n' > "$_d/root/var/run/pfcontext.events/ev.pre"
     : > "$_d/root/var/run/pfctlcontext.pid"
@@ -1198,6 +1199,7 @@ t21() {
     cp "$(command -v sleep)" "$_d/pkg"
     "$_d/pkg" 30 &
     _other_pkg=$!
+    wait_for_process_comm "$_other_pkg" pkg || { kill "$_other_pkg" 2>/dev/null; wait "$_other_pkg" 2>/dev/null; return 1; }
     printf 'pkg_pid=%s\nphase=upgrade\ncreated_at=%s\nboot_id=boot-t21\n' "$_other_pkg" "$(date +%s)" > "$_d/root/var/run/pfcontext.pkg.busy"
 
     _rc_pi=0
@@ -1537,6 +1539,7 @@ t25() {
     cp "$(command -v sleep)" "$_d/pkg"
     "$_d/pkg" 30 &
     _other=$!
+    wait_for_process_comm "$_other" pkg || { kill "$_other" 2>/dev/null; wait "$_other" 2>/dev/null || true; return 1; }
     _start=$(TZ=UTC LC_ALL=C ps -o lstart= -p "$_other" | awk '{$1=$1; print}')
     printf 'pkg_pid=%s\npkg_start=%s\nboot_id=boot-t25\ncreated_at=1\n' "$_other" "$_start" > "$_busy"
     _rc=0

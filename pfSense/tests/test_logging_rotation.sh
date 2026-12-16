@@ -92,6 +92,7 @@ setup_ctx_sandbox() {
         -e "s|/cf/conf/backup|$d/cf/conf/backup|g" \
         -e "s|/etc/context\.d/modules/|$MODDIR/|g" \
         -e "s|/etc/context\.d/net\.pid|$d/etc_ctx/net.pid|g" \
+        -e "s|/dev/cd0|$d/cd0|g" \
         "$CONTEXT_ONLY" > "$d/ContextOnly"
     chmod +x "$d/ContextOnly"
 

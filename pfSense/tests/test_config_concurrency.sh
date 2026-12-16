@@ -324,7 +324,8 @@ run_head() {
     sed -n '1,/^: "\${WAN_GATEWAY:=}"/p' "$CONTEXT_ONLY" | sed '$d' \
       | sed -e "s|/cf/conf/config.xml|$d/config.xml|g" -e "s|/cf/conf/backup/|$d/backup/|g" \
             -e "s|/var/log/context.log|$d/ctx.log|g" -e "s|/etc/context.d/net.pid|$d/net.pid|g" \
-            -e "s|/mnt/context|$d/mnt|g" -e "s|^PATH=.*|PATH=$path_prefix$MOCK_BIN:$T_SYS_PATH|" > "$d/head.sh"
+            -e "s|/mnt/context|$d/mnt|g" -e "s|/dev/cd0|$d/cd0|g" \
+            -e "s|^PATH=.*|PATH=$path_prefix$MOCK_BIN:$T_SYS_PATH|" > "$d/head.sh"
     printf '%s\n' "$extra" >> "$d/head.sh"
     printf '%s\n' 'ifconfig -l; route -n get default; echo REACHED_NET' >> "$d/head.sh"
     printf '%s\n' 'echo "BASE=${XML_BASELINE_HASH:-}"; echo "COPY=$('"$REAL_MD5SUM"' "$backup_xml_file" 2>/dev/null | cut -d" " -f1)"' >> "$d/head.sh"
@@ -720,10 +721,11 @@ EOF
     sed -n '1,/^: "\${WAN_GATEWAY:=}"/p' "$CONTEXT_ONLY" | sed '$d' \
       | sed -e "s|/cf/conf/config.xml|$d/config.xml|g" -e "s|/cf/conf/backup/|$d/backup/|g" \
             -e "s|/var/log/context.log|$d/ctx.log|g" -e "s|/etc/context.d/net.pid|$d/net.pid|g" \
-            -e "s|/mnt/context|$d/mnt|g" -e "s|^PATH=.*|PATH=$MOCK_BIN:$T_SYS_PATH|" > "$d/head.sh"
+            -e "s|/mnt/context|$d/mnt|g" -e "s|/dev/cd0|$d/cd0|g" \
+            -e "s|^PATH=.*|PATH=$MOCK_BIN:$T_SYS_PATH|" > "$d/head.sh"
     sed -n '/^: "\${WAN_GATEWAY:=}"/,/^# Mount the CD-ROM if it is not mounted yet$/p' "$CONTEXT_ONLY" | sed '$d' >> "$d/head.sh"
     sed -n '/^# Mount the CD-ROM if it is not mounted yet$/,/^# Unmount the disk after all operations are complete$/p' "$CONTEXT_ONLY" | sed '$d' \
-      | sed -e "s|/mnt/context|$d/mnt|g" >> "$d/head.sh"
+      | sed -e "s|/mnt/context|$d/mnt|g" -e "s|/dev/cd0|$d/cd0|g" >> "$d/head.sh"
     cat >> "$d/head.sh" <<'EOF'
 echo "PATHV=$PATH"; echo "CTXF=$CONTEXT_FILE"
 echo "XML=$xml_file"; echo "BAK=$backup_xml_file"; echo "LOGV=$LOG"; echo "PIDV=$PID"

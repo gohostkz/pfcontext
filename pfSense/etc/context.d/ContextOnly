@@ -3106,13 +3106,16 @@ EOF
         if [ -n "$_ctx_wan_if_idx" ]; then _ctx_explicit_wan=1; fi
         if [ -n "$_ctx_lan_if_idx" ]; then _ctx_explicit_lan=1; fi
         _ctx_reserved_opts=""
-        for _apr_r in $_alias_pinned_roles; do
-            if _ctx_is_opt_role "$_apr_r"; then
-                _ctx_reserved_opts="${_ctx_reserved_opts}${_ctx_reserved_opts:+ }${_apr_r}"
-            fi
-        done
         _ctx_kept_opts=""
         _ctx_kept_roles=""
+        # Reserve pinned optN roles in _ctx_kept_roles (not _ctx_reserved_opts) so _ctx_alloc_opt
+        # still lets the owner NIC keep its own previous optN from _ctx_kept_opts when TYPE is omitted,
+        # while automatic allocation for any other NIC skips every pinned optN.
+        for _apr_r in $_alias_pinned_roles; do
+            if _ctx_is_opt_role "$_apr_r"; then
+                _ctx_kept_roles="${_ctx_kept_roles}${_ctx_kept_roles:+ }${_apr_r}"
+            fi
+        done
         while IFS='|' read -r _ps_if _ps_mac _ps_idx; do
             [ -n "${_ps_if:-}" ] || continue
             # A NIC chosen by WAN_IF / LAN_IF takes its role from there: its TYPE and old OPT role count for nothing.

@@ -131,6 +131,7 @@ setup_sandbox() {
         -e "s|/cf/conf/backup|$d/cf/conf/backup|g" \
         -e "s|/etc/context\.d/modules/|$MODDIR/|g" \
         -e "s|/etc/context\.d/net\.pid|$d/etc_ctx/net.pid|g" \
+        -e "s|/dev/cd0|$d/cd0|g" \
         "$CONTEXT_ONLY" > "$d/ContextOnly"
     chmod +x "$d/ContextOnly"
 
@@ -1139,6 +1140,7 @@ t16() {
     cp "$(command -v sleep)" "$BIN/pkg"
     "$BIN/pkg" 15 &
     _pkg_pid=$!
+    wait_for_process_comm "$_pkg_pid" pkg || { kill "$_pkg_pid" 2>/dev/null; wait "$_pkg_pid" 2>/dev/null; return 1; }
     printf 'pkg_pid=%s\nphase=upgrade\ncreated_at=%s\n' "$_pkg_pid" "$(pfctx_now_epoch 2>/dev/null || echo 1000)" > "$PFCTX_PKG_BUSY_FILE"
 
     _rc=0
@@ -1191,6 +1193,7 @@ EOF
     cp "$(command -v sleep)" "$BIN/pkg"
     "$BIN/pkg" 15 &
     _pkg_pid=$!
+    wait_for_process_comm "$_pkg_pid" pkg || { kill "$_pkg_pid" 2>/dev/null; wait "$_pkg_pid" 2>/dev/null; return 1; }
     printf 'pkg_pid=%s\nphase=install\ncreated_at=1000\n' "$_pkg_pid" > "$PFCTX_PKG_BUSY_FILE"
     PFCTX_RESIZE_BIN="$d/rz_wrap" PFCTX_CONTEXT_BIN="$d/ctx_wrap" sh "$d/pfcontext.sh" start || { kill "$_pkg_pid" 2>/dev/null; return 1; }
     _wi=0
@@ -1681,6 +1684,7 @@ EOF
     cp "$(command -v sleep)" "$BIN/pkg"
     "$BIN/pkg" 15 &
     _t25_pkg=$!
+    wait_for_process_comm "$_t25_pkg" pkg || { kill "$_t25_pkg" 2>/dev/null; wait "$_t25_pkg" 2>/dev/null; return 1; }
     printf 'pkg_pid=%s\nphase=upgrade\ncreated_at=1000\nboot_id=%s\n' "$_t25_pkg" "$PFCTX_BOOT_ID" > "$PFCTX_PKG_BUSY_FILE"
     _t25_busy=0; pfctx_pkg_is_busy && _t25_busy=1
     kill "$_t25_pkg" 2>/dev/null || true; wait "$_t25_pkg" 2>/dev/null || true
@@ -1832,6 +1836,7 @@ t28() {
     cp "$(command -v sleep)" "$BIN/pkg"
     "$BIN/pkg" 30 &
     pkg_proc=$!
+    wait_for_process_comm "$pkg_proc" pkg || { kill "$pkg_proc" 2>/dev/null; wait "$pkg_proc" 2>/dev/null; return 1; }
     printf 'pkg_pid=%s\ncreated_at=1\nboot_id=%s\n' "$pkg_proc" "$PFCTX_BOOT_ID" > "$PFCTX_PKG_BUSY_FILE"
     export PFCTX_PKG_BUSY_TTL=1
     live_busy=0; pfctx_pkg_is_busy && live_busy=1

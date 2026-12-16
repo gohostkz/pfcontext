@@ -1868,6 +1868,181 @@ ETH0_ALIAS1_IP='192.0.2.21'"
     return 0
 }
 
+# ---------------------------------------------------------------- 33
+# fix081: owner of a pinned optN with an owned VIP and omitted ETHx_TYPE keeps its own role
+# and applies primary IPv4 changes without false alias_holds_role WARN (both empty and filled
+# spoofmac); two pinned optN NICs without TYPE both update; a new NIC cannot steal pinned optN;
+# wan with an alias and omitted TYPE also updates primary IPv4 cleanly.
+t33() {
+    # (a) Owner of pinned opt1 without TYPE (empty spoofmac AND filled spoofmac, IPv6 VIP on opt1).
+    for _sf_mode in empty filled; do
+        alias_sandbox "t33a_${_sf_mode}" || return 1
+        netmock_add_iface "$d/net" vtnet2 "02:00:00:00:00:30" UP "" "198.51.101.10" "255.255.255.0"
+        netmock_add_iface "$d/net" vtnet3 "02:00:00:00:00:40" UP "" "198.51.102.10" "255.255.255.0"
+        # Baseline: wan=vtnet0, opt1=vtnet1 (with IPv6 + own IPv6 VIP), opt2=vtnet2, opt4=vtnet3.
+        cat > "$d/mnt/context.sh" <<'EOF'
+PF_CONTEXT='YES'
+NETWORK='YES'
+ETH0_MAC='02:00:00:00:00:10'
+ETH0_IP='192.0.2.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='wan'
+ETH1_MAC='02:00:00:00:00:20'
+ETH1_IP='198.51.100.10'
+ETH1_MASK='255.255.255.0'
+ETH1_TYPE='opt1'
+ETH2_MAC='02:00:00:00:00:30'
+ETH2_IP='198.51.101.10'
+ETH2_MASK='255.255.255.0'
+ETH2_TYPE='opt2'
+ETH3_MAC='02:00:00:00:00:40'
+ETH3_IP='198.51.102.10'
+ETH3_MASK='255.255.255.0'
+ETH3_TYPE='opt4'
+EOF
+        run_ctx >/dev/null 2>&1 || return 1
+        "$REAL_XMLSTARLET" ed -L \
+            -s "//interfaces/opt1" -t elem -n "ipaddrv6" -v "2001:db8:1::1" \
+            -s "//interfaces/opt1" -t elem -n "subnetv6" -v "64" \
+            "$xml_file" || return 1
+        if [ "$_sf_mode" = "empty" ]; then
+            "$REAL_XMLSTARLET" ed -L -u "//interfaces/opt1/spoofmac" -v "" "$xml_file" || return 1
+        fi
+        # Create own IPv6 VIP on opt1 first.
+        cat >> "$d/mnt/context.sh" <<'EOF'
+ETH1_ALIAS0_IP6='2001:db8:1::20'
+EOF
+        run_ctx >/dev/null 2>&1 || return 1
+        pfctx_own_vips "$xml_file" | grep -q '^1	0	ipv6_global	opt1	2001:db8:1::20	64	' \
+            || { echo "t33a (${_sf_mode}) setup VIP missing"; return 1; }
+        if [ "$_sf_mode" = "empty" ]; then
+            "$REAL_XMLSTARLET" ed -L -u "//interfaces/opt1/spoofmac" -v "" "$xml_file" || return 1
+        fi
+        # Now OMIT ETH1_TYPE and change ETH1_IP to 198.51.100.5 while alias stays in context!
+        cat > "$d/mnt/context.sh" <<'EOF'
+PF_CONTEXT='YES'
+NETWORK='YES'
+ETH0_MAC='02:00:00:00:00:10'
+ETH0_IP='192.0.2.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='wan'
+ETH1_MAC='02:00:00:00:00:20'
+ETH1_IP='198.51.100.5'
+ETH1_MASK='255.255.255.0'
+ETH1_ALIAS0_IP6='2001:db8:1::20'
+ETH2_MAC='02:00:00:00:00:30'
+ETH2_IP='198.51.101.10'
+ETH2_MASK='255.255.255.0'
+ETH2_TYPE='opt2'
+ETH3_MAC='02:00:00:00:00:40'
+ETH3_IP='198.51.102.10'
+ETH3_MASK='255.255.255.0'
+ETH3_TYPE='opt4'
+EOF
+        : > "$LOG"
+        run_ctx >/dev/null 2>&1 || { echo "t33a (${_sf_mode}) run_ctx failed"; return 1; }
+        [ "$(xsel '//interfaces/opt1/ipaddr' "$xml_file")" = "198.51.100.5" ] \
+            && [ "$(xsel '//interfaces/opt1/if' "$xml_file")" = "vtnet1" ] \
+            && ! grep -q 'alias_holds_role' "$LOG" \
+            || { echo "t33a (${_sf_mode}) opt1 IP not updated or false WARN: ip=$(xsel '//interfaces/opt1/ipaddr' "$xml_file")"; return 1; }
+    done
+
+    # (b) Two optN NICs (opt1, opt2) with aliases, both without TYPE, both change primary IPv4;
+    # (c) a new NIC vtnet3 without TYPE gets opt3 (does NOT steal opt1/opt2).
+    alias_sandbox t33bc || return 1
+    netmock_add_iface "$d/net" vtnet2 "02:00:00:00:00:30" UP "" "198.51.101.10" "255.255.255.0"
+    cat > "$d/mnt/context.sh" <<'EOF'
+PF_CONTEXT='YES'
+NETWORK='YES'
+ETH0_MAC='02:00:00:00:00:10'
+ETH0_IP='192.0.2.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='wan'
+ETH1_MAC='02:00:00:00:00:20'
+ETH1_IP='198.51.100.10'
+ETH1_MASK='255.255.255.0'
+ETH1_TYPE='opt1'
+ETH1_ALIAS0_IP='198.51.100.20'
+ETH2_MAC='02:00:00:00:00:30'
+ETH2_IP='198.51.101.10'
+ETH2_MASK='255.255.255.0'
+ETH2_TYPE='opt2'
+ETH2_ALIAS0_IP='198.51.101.20'
+EOF
+    run_ctx >/dev/null 2>&1 || return 1
+    netmock_add_iface "$d/net" vtnet3 "02:00:00:00:00:40" UP "" "198.51.102.10" "255.255.255.0"
+    cat > "$d/mnt/context.sh" <<'EOF'
+PF_CONTEXT='YES'
+NETWORK='YES'
+ETH0_MAC='02:00:00:00:00:10'
+ETH0_IP='192.0.2.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='wan'
+ETH1_MAC='02:00:00:00:00:20'
+ETH1_IP='198.51.100.11'
+ETH1_MASK='255.255.255.0'
+ETH1_ALIAS0_IP='198.51.100.20'
+ETH2_MAC='02:00:00:00:00:30'
+ETH2_IP='198.51.101.11'
+ETH2_MASK='255.255.255.0'
+ETH2_ALIAS0_IP='198.51.101.20'
+ETH3_MAC='02:00:00:00:00:40'
+ETH3_IP='198.51.102.10'
+ETH3_MASK='255.255.255.0'
+EOF
+    : > "$LOG"
+    run_ctx >/dev/null 2>&1 || { echo "t33bc run_ctx failed"; return 1; }
+    [ "$(xsel '//interfaces/opt1/ipaddr' "$xml_file")" = "198.51.100.11" ] \
+        && [ "$(xsel '//interfaces/opt2/ipaddr' "$xml_file")" = "198.51.101.11" ] \
+        && [ "$(xsel '//interfaces/opt3/if' "$xml_file")" = "vtnet3" ] \
+        && ! grep -q 'alias_holds_role' "$LOG" \
+        || { echo "t33bc two optN or new NIC failed"; return 1; }
+    # (c2) Explicit TYPE=opt1 on another NIC (vtnet3) is still refused (alias_holds_role).
+    cat > "$d/mnt/context.sh" <<'EOF'
+PF_CONTEXT='YES'
+NETWORK='YES'
+ETH0_MAC='02:00:00:00:00:10'
+ETH0_IP='192.0.2.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='wan'
+ETH1_MAC='02:00:00:00:00:20'
+ETH1_IP='198.51.100.11'
+ETH1_MASK='255.255.255.0'
+ETH1_ALIAS0_IP='198.51.100.20'
+ETH3_MAC='02:00:00:00:00:40'
+ETH3_IP='198.51.102.10'
+ETH3_MASK='255.255.255.0'
+ETH3_TYPE='opt1'
+EOF
+    : > "$LOG"
+    run_ctx >/dev/null 2>&1 || return 1
+    [ "$(xsel '//interfaces/opt1/if' "$xml_file")" = "vtnet1" ] && grep -q 'alias_holds_role' "$LOG" \
+        || { echo "t33c2 other NIC stole pinned opt1"; return 1; }
+
+    # (d) wan with an alias and omitted ETH0_TYPE changes primary IPv4 -> applied cleanly, no WARN.
+    alias_sandbox t33d || return 1
+    write_ctx "ETH0_ALIAS0_IP='192.0.2.20'"
+    run_ctx >/dev/null 2>&1 || return 1
+    cat > "$d/mnt/context.sh" <<'EOF'
+PF_CONTEXT='YES'
+NETWORK='YES'
+ETH0_MAC='02:00:00:00:00:10'
+ETH0_IP='192.0.2.15'
+ETH0_MASK='255.255.255.0'
+ETH0_ALIAS0_IP='192.0.2.20'
+ETH1_MAC='02:00:00:00:00:20'
+ETH1_IP='198.51.100.10'
+ETH1_MASK='255.255.255.0'
+ETH1_TYPE='opt1'
+EOF
+    : > "$LOG"
+    run_ctx >/dev/null 2>&1 || { echo "t33d wan without TYPE failed"; return 1; }
+    [ "$(xsel '//interfaces/wan/ipaddr' "$xml_file")" = "192.0.2.15" ] \
+        && ! grep -q 'alias_holds_role' "$LOG" \
+        || { echo "t33d wan IP not updated or false WARN"; return 1; }
+    return 0
+}
+
 run_case 1 "pfctx_own_vips: owned vs foreign VIPs and fail-closed errors" t01
 run_case 2 "pfctx_vip_find_refs: _vip<uniqid>, canonical IPv4/IPv6, punctuation, exclusions" t02
 run_case 3 "pfctx_ctx_alias_slots: sorted slots with gaps, range and leading-zero checks" t03
@@ -1900,6 +2075,7 @@ run_case 29 "ContextOnly (r6): kept VIP in _alias_keep_uids blocks ADD of new IP
 run_case 30 "ContextOnly (r6): pre-existing duplicate own VIPs in same slot left untouched with WARN" t30
 run_case 31 "ContextOnly (r7): index-shift does not lose planned alias B when slot replacement of A is blocked" t31
 run_case 32 "ContextOnly (r8): _ctx_alias_gen_ids failure cancels all alias actions (no partial DELETE/ADD)" t32
+run_case 33 "ContextOnly (fix081): pinned optN/wan owner without TYPE keeps role and updates primary IPv4" t33
 run_cases_wait
 
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"

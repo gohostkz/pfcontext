@@ -1661,6 +1661,7 @@ EOF
     sed \
         -e "s|^PATH=.*|PATH=$case_dir/bin:$T_SYS_PATH|" \
         -e "s|^CONTEXT_MOUNT=.*|CONTEXT_MOUNT=\"$case_dir/mnt\"|" \
+        -e "s|/dev/cd0|$case_dir/cd0|g" \
         -e "s|^PID=.*|PID=\"$case_dir/net.pid\"|" \
         -e "s|^xml_file=.*|xml_file=\"$xml_file\"|" \
         -e "s|/cf/conf/backup/config.xml.|$case_dir/bak/config.xml.|g" \

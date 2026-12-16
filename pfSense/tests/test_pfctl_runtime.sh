@@ -274,6 +274,7 @@ setup_sandbox() {
         -e "s|/etc/context.d/firstboot|$d/firstboot|g" \
         -e "s|/etc/context.d/modules/|$d/modules/|g" \
         -e "s|/mnt/context|$d/mnt|g" \
+        -e "s|/dev/cd0|$d/cd0|g" \
         -e "s|/etc/resolv.conf|$d/resolv.conf|g" \
         -e "s|^PATH=.*|PATH=$MOCK_BIN:$T_SYS_PATH|" \
         "$CONTEXT_ONLY" > "$d/ContextOnly"

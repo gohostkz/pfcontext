@@ -47,10 +47,18 @@ export PFCTX_CERT_STATE PFCTX_SSHKEY_STATE PFCTX_CERT_HOLD PFCTX_DHCP_PENDING PF
 # of tests/emulate_pfsense_path.sh --guard-only checks them on pfSense).
 # Kept on the host default, read only and never reached for a write: PFCTX_BOOTING_FILE (existence of
 # pfSense's boot flag), PFCTX_CHANGEPASS and PFCTX_NEWSYSLOG_SRC (files read and copied from),
-# PFCTX_CONTEXT_DEV/PFCTX_CONTEXT_LABEL (handed to mount, always a mock), PFCTX_MODULES_DIR (code read;
-# empty default), PFCTX_PFSENSE_INC_DIR (only the DNS reload reads it; PFCTX_DNS_RELOAD_CMD below closes
-# that), PFCTX_APPLY_PENDING_FILE (derived from PFCTX_DNS_PENDING_FILE or PFCTX_RUN_LOCK; run.sh unsets it).
+# PFCTX_MODULES_DIR (code read; empty default), PFCTX_PFSENSE_INC_DIR (only the DNS reload reads it;
+# PFCTX_DNS_RELOAD_CMD below closes that), PFCTX_APPLY_PENDING_FILE (derived from
+# PFCTX_DNS_PENDING_FILE or PFCTX_RUN_LOCK; run.sh unsets it).
+# PFCTX_CONTEXT_DEV/PFCTX_CONTEXT_LABEL point to nonexistent sandbox paths too: modules that read the
+# context ISO (`queue-runner.sh`, `pfctl_off`, `iface-remap.sh`) default to the host's real /dev/cd0 and
+# /dev/iso9660/CONTEXT without them. A suite that tests a context sets both to its own sandbox paths;
+# copies of ContextOnly also rewrite the hard-coded /dev/cd0 to their sandbox path in the suite sed.
 _t_host_nodir="$_t_host_base.host.d"
+t_host_context_dev_default="${_t_host_nodir}/dev/cd0"
+t_host_context_label_default="${_t_host_nodir}/dev/iso9660/CONTEXT"
+: "${PFCTX_CONTEXT_DEV:=$t_host_context_dev_default}"
+: "${PFCTX_CONTEXT_LABEL:=$t_host_context_label_default}"
 : "${PFCTX_CONFIG_CACHE:=$_t_host_base.config.cache}"
 : "${PFCTX_CONFIG_LOCK:=$_t_host_base.config.lock}"
 : "${PFCTX_RUN_LOCK:=$_t_host_base.pfcontext.lock}"
@@ -74,7 +82,22 @@ _t_host_nodir="$_t_host_base.host.d"
 export PFCTX_CONFIG_CACHE PFCTX_CONFIG_LOCK PFCTX_RUN_LOCK PFCTX_BOOT_LOCK PFCTX_BOOT_STATE PFCTX_DNS_PENDING_FILE \
     PFCTX_EVENT_DIR PFCTX_STATE_DIR PFCTX_BRIDGES_FILE PFCTX_FIRSTBOOT_FLAG PFCTX_VAR_ETC_DIR PFCTX_CRON_DIR \
     PFCTX_ROOT_HOME AUTHORIZED_KEYS_FILE PFCTX_LOG_DIR PFCTX_CRON_PID PFCTX_DEVD_PID PFCTX_SSHD_PID \
-    PFCTX_CRON_BIN PFCTX_DEVD_BIN
+    PFCTX_CRON_BIN PFCTX_DEVD_BIN PFCTX_CONTEXT_DEV PFCTX_CONTEXT_LABEL
+
+# Fail fast if a suite or its environment points at the host's real context disk or label. Tests must
+# use nonexistent sandbox defaults or their own sandbox paths. This check runs on Linux and pfSense.
+case "$PFCTX_CONTEXT_DEV" in
+    /dev/cd*|/dev/acd*|/dev/iso9660/*)
+        printf 'ERROR: tests must not use the real context device %s (set PFCTX_CONTEXT_DEV to a sandbox path)\n' "$PFCTX_CONTEXT_DEV" >&2
+        exit 3
+        ;;
+esac
+case "$PFCTX_CONTEXT_LABEL" in
+    /dev/iso9660/*)
+        printf 'ERROR: tests must not use the real context label %s (set PFCTX_CONTEXT_LABEL to a sandbox path)\n' "$PFCTX_CONTEXT_LABEL" >&2
+        exit 3
+        ;;
+esac
 
 # T_SYS_PATH - the system directories a sandbox puts after its mock directory when it rewrites the
 # "PATH=" line of a production script: sed "s|^PATH=.*|PATH=$MOCK_BIN:$T_SYS_PATH|". Never /sbin or
@@ -123,6 +146,31 @@ wait_for_pid_exit() {
         _wpe_i=$((_wpe_i + 1))
     done
     ! kill -0 "$_wpe_pid" 2>/dev/null
+}
+
+# Wait until process $1 has command name $2 (basename of ps -o comm=), polling every 0.1 s up to
+# $3 polls (default 50 = about 5 s). A child started in the background may still be sh between
+# fork and exec, so a name or start-time check made immediately can observe sh instead of the
+# stand-in binary. Prints a diagnostic on timeout.
+# Args: $1 - PID, $2 - expected command name, $3 - optional max polls (default 50).
+# Returns: 0 if the command name matched, 1 on timeout.
+wait_for_process_comm() {
+    _wpc_pid="${1:-}"
+    _wpc_name="${2:-}"
+    _wpc_max="${3:-50}"
+    case "$_wpc_max" in ''|*[!0-9]*|0) _wpc_max=50 ;; esac
+    _wpc_i=0
+    _wpc_comm=""
+    while :; do
+        _wpc_comm=$(ps -o comm= -p "$_wpc_pid" 2>/dev/null | tr -d '[:space:]')
+        [ "${_wpc_comm##*/}" = "$_wpc_name" ] && return 0
+        [ "$_wpc_i" -lt "$_wpc_max" ] || break
+        sleep 0.1
+        _wpc_i=$((_wpc_i + 1))
+    done
+    printf 'wait_for_process_comm: PID %s did not become %s (last comm=%s)\n' \
+        "$_wpc_pid" "$_wpc_name" "${_wpc_comm:-unavailable}" >&2
+    return 1
 }
 
 # Succeeds while process $1 exists and is not a zombie (a finished child not yet reaped still
@@ -211,7 +259,7 @@ PFCTX_DHCP_DONE PFCTX_DEVD_RELOAD_FILE PFCTX_PKG_BUSY_FILE PFCTX_RESIZE_LOCK PFC
 PFCTX_CONFIG_LOCK PFCTX_RUN_LOCK PFCTX_BOOT_LOCK PFCTX_BOOT_STATE PFCTX_DNS_PENDING_FILE PFCTX_EVENT_DIR
 PFCTX_STATE_DIR PFCTX_BRIDGES_FILE PFCTX_FIRSTBOOT_FLAG PFCTX_VAR_ETC_DIR PFCTX_CRON_DIR PFCTX_ROOT_HOME
 AUTHORIZED_KEYS_FILE PFCTX_LOG_DIR PFCTX_CRON_PID PFCTX_DEVD_PID PFCTX_SSHD_PID PFCTX_CRON_BIN PFCTX_DEVD_BIN
-PFCTX_DNS_RELOAD_CMD"
+PFCTX_DNS_RELOAD_CMD PFCTX_CONTEXT_DEV PFCTX_CONTEXT_LABEL"
 
 # Resolve real xmlstarlet binary respecting XMLSTARLET_BINARY override.
 # Output: executable path on stdout. Returns: 0 if found, 1 otherwise.

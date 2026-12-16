@@ -106,5 +106,100 @@ if [ "$rc" -ne 0 ] && [ "$rc_plain" -eq 0 ] && grep -q 'SKIP=1' "$T/skip77.log" 
 else
     report_case 6 "FAIL_ON_SKIP rejects a skip_case SKIP, a plain run accepts it" FAIL "rc=$rc plain=$rc_plain"
 fi
+# lib_common.sh rejects real context device/label values and sets nonexistent sandbox defaults that env -i keeps.
+_ctx_rc=0
+PFCTX_CONTEXT_DEV=/dev/cd0 sh -c '. "$1/lib_common.sh"' sh "$SCRIPT_DIR" >/dev/null 2>&1 || _ctx_rc=$?
+_ctx_lbl_rc=0
+PFCTX_CONTEXT_LABEL=/dev/iso9660/CONTEXT sh -c '. "$1/lib_common.sh"' sh "$SCRIPT_DIR" >/dev/null 2>&1 || _ctx_lbl_rc=$?
+_ctx_vars=$(env -i PATH="$PATH" TMPDIR="$T" sh -c '
+    . "$1/lib_common.sh" || exit 1
+    [ -n "$PFCTX_CONTEXT_DEV" ] && [ "$PFCTX_CONTEXT_DEV" != /dev/cd0 ] || exit 2
+    [ -n "$PFCTX_CONTEXT_LABEL" ] && [ "$PFCTX_CONTEXT_LABEL" != /dev/iso9660/CONTEXT ] || exit 3
+    [ ! -e "$PFCTX_CONTEXT_DEV" ] && [ ! -e "$PFCTX_CONTEXT_LABEL" ] || exit 4
+    case " $T_SANDBOX_ENV_VARS " in *" PFCTX_CONTEXT_DEV "*) ;; *) exit 5 ;; esac
+    case " $T_SANDBOX_ENV_VARS " in *" PFCTX_CONTEXT_LABEL "*) ;; *) exit 6 ;; esac
+    printf "%s|%s" "$PFCTX_CONTEXT_DEV" "$PFCTX_CONTEXT_LABEL"
+' sh "$SCRIPT_DIR" 2>/dev/null) || _ctx_vars=""
+if [ "$_ctx_rc" -eq 3 ] && [ "$_ctx_lbl_rc" -eq 3 ] && [ -n "$_ctx_vars" ]; then
+    report_case 7 "lib_common: real context device/label rejected, sandbox defaults exported for env -i" PASS ok
+else
+    report_case 7 "lib_common: real context device/label rejected, sandbox defaults exported for env -i" FAIL "dev_rc=$_ctx_rc label_rc=$_ctx_lbl_rc vars=$_ctx_vars"
+fi
+# Static check: every full copy or script-head slice of production ContextOnly in test files must
+# rewrite the hard-coded /dev/cd0; small excerpts that start below CONTEXT_DEV are not copies.
+contextonly_copy_check() {
+    awk '
+      BEGIN { bad = 0 }
+      function check(b, f, ln,    srcn, repn, iscopy, b2) {
+        b2 = b
+        if (b2 ~ /^[[:space:]]*#/) { return }
+        if (b2 ~ /(^|[;&|[:space:]])awk[[:space:]]/) { return }
+        srcn = gsub(/[$](CONTEXT_ONLY|_nm_ctx)|[$][{](CONTEXT_ONLY|_nm_ctx)[}]/, "&", b2)
+        if (srcn == 0) { return }
+        b2 = b
+        if (!(b2 ~ /(^|[;&|[:space:]])(sed|cp|cat|tee)([[:space:]]|$)/)) { return }
+        if (!(b2 ~ />|>>/) && !(b2 ~ /(^|[;&|[:space:]])cp[[:space:]]/)) { return }
+        iscopy = 0
+        if (b2 ~ /(^|[;&|[:space:]])(cp|cat|tee)[[:space:]]/) { iscopy = 1 }
+        if (b2 ~ /(^|[;&|[:space:]])sed[[:space:]]/) {
+            if (b2 !~ /sed[[:space:]]+[^;|]*[[:space:]]-n([[:space:]]|$)/ && b2 !~ /sed[[:space:]]+-n([[:space:]]|$)/) {
+                iscopy = 1
+            } else if (b2 ~ /sed[[:space:]]+-n[[:space:]]+[^ ]*1,/) {
+                iscopy = 1
+            }
+        }
+        if (iscopy) {
+            b2 = b
+            repn = gsub(/\/dev\/cd0/, "&", b2)
+            if (repn < srcn) {
+                printf "%s:%d: ContextOnly copy/slice without /dev/cd0 rewrite: %s\n", f, ln, b
+                bad = 1
+            }
+        }
+      }
+      FNR == 1 { file = FILENAME; start = FNR; buf = "" }
+      {
+        line = $0
+        if (line ~ /\\$/) {
+            sub(/\\$/, "", line)
+            if (buf == "") { start = FNR }
+            buf = buf line " "
+            next
+        }
+        if (buf == "") { start = FNR }
+        buf = buf line
+        check(buf, file, start)
+        buf = ""
+      }
+      END {
+        if (buf != "") { check(buf, file, start) }
+        exit bad ? 1 : 0
+      }
+    ' "$@"
+}
+# Self-test: 3 copies with 2 rewrites must fail; 3 copies with 3 rewrites must pass.
+_ctx_bad_sample="$T/contextonly_bad.sh"
+_ctx_good_sample="$T/contextonly_good.sh"
+# Build samples without leaving a literal $CONTEXT_ONLY operation in this script itself.
+printf 'sed -e "s|/dev/cd0|%s/cd0|g" "$%s" > "%s/ContextOnly1"\n' "$T" "CONTEXT_ONLY" "$T" > "$_ctx_good_sample"
+printf 'sed -e "s|/dev/cd0|%s/cd0|g" "$%s" > "%s/ContextOnly2"\n' "$T" "CONTEXT_ONLY" "$T" >> "$_ctx_good_sample"
+printf 'sed -e "s|/dev/cd0|%s/cd0|g" "$%s" > "%s/ContextOnly3"\n' "$T" "CONTEXT_ONLY" "$T" >> "$_ctx_good_sample"
+cp "$_ctx_good_sample" "$_ctx_bad_sample"
+sed '$d' "$_ctx_good_sample" > "$_ctx_bad_sample"
+printf 'sed -e "s|/mnt/context|%s/mnt|g" "$%s" > "%s/ContextOnly3"\n' "$T" "CONTEXT_ONLY" "$T" >> "$_ctx_bad_sample"
+_ctx_bad_rc=0
+_ctx_bad_out=$(contextonly_copy_check "$_ctx_bad_sample") || _ctx_bad_rc=$?
+_ctx_good_rc=0
+_ctx_good_out=$(contextonly_copy_check "$_ctx_good_sample") || _ctx_good_rc=$?
+_ctx_scan_bad=""
+for _f in "$SCRIPT_DIR"/test_*.sh "$SCRIPT_DIR/measure_baseline.sh" "$SCRIPT_DIR/lib_netmock.sh"; do
+    [ -f "$_f" ] || continue
+    _f_out=$(contextonly_copy_check "$_f") || _ctx_scan_bad="${_ctx_scan_bad}${_f_out}\n"
+done
+if [ "$_ctx_bad_rc" -ne 0 ] && [ "$_ctx_good_rc" -eq 0 ] && [ -z "$_ctx_scan_bad" ]; then
+    report_case 8 "ContextOnly copies/slices: 3 copies with 2 rewrites rejected, 3 with 3 accepted, repo clean" PASS ok
+else
+    report_case 8 "ContextOnly copies/slices: 3 copies with 2 rewrites rejected, 3 with 3 accepted, repo clean" FAIL "bad_rc=$_ctx_bad_rc good_rc=$_ctx_good_rc bad_out=$_ctx_bad_out repo=$_ctx_scan_bad"
+fi
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]
