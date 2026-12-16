@@ -3,6 +3,7 @@
 Short history of pfcontext. Versions 0.4.02–0.4.26 were experimental development builds without customer installations; upgrade compatibility is guaranteed only starting from the first published stable release.
 
 ## [0.8.1] - 2026-12-16
+- 0.8.0 was not published as a separate release: 0.8.1 includes its changes, among them the interface aliases `ETHx_ALIASy_*` (entry 0.8.0 in `pfSense/CHANGELOG.md`).
 - An `optN` interface that has an alias of pfcontext and no `ETHx_TYPE` in the context now gets its address changes again. In 0.8.0 the run tried to move the NIC to another `optN`, refused that because of the alias (`alias_holds_role`) and left the new `ETHx_IP`/`ETHx_MASK` out of `config.xml`.
 - The test suites no longer read the context CD-ROM of the machine they run on; a suite that would do so fails (`tests/README.md`). Tests that start a stand-in `pkg` process wait until it has its name.
 
