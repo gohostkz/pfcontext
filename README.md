@@ -45,7 +45,7 @@ All variables and their values: [pfSense/CONTEXT.md](pfSense/CONTEXT.md).
 
 ## Status
 
-Current version: 0.7.1. What was checked on pfSense CE 2.9.2 by version is in [pfSense/ROADMAP.md](pfSense/ROADMAP.md#5-verification-by-version); the known limitations are in [pfSense/ROADMAP.md](pfSense/ROADMAP.md#6-known-limitations).
+Current version of this branch: 0.8.0, not released yet and not checked on pfSense; the install command above uses the last release, 0.7.1. What was checked on pfSense CE 2.9.2 by version is in [pfSense/ROADMAP.md](pfSense/ROADMAP.md#5-verification-by-version); the known limitations are in [pfSense/ROADMAP.md](pfSense/ROADMAP.md#6-known-limitations).
 
 ## Build and test
 

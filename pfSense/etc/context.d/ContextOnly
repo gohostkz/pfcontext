@@ -1500,6 +1500,19 @@ _br_prepared=0
 _br_xml_err=0
 _br_file_ok=1
 _br_reserved_roles=""
+_alias_scanned=0
+_alias_active=0
+_alias_scan_ok=1
+_alias_own_lines=""
+_alias_ctx_slots=""
+_alias_pinned_roles=""
+_alias_pinned_meta=""
+_alias_absent_removable_roles=""
+_alias_unpinned_roles=""
+_alias_promoted_uids=""
+_alias_keep_uids=""
+_alias_xml_actions=""
+_ctx_idx_role_map=""
 _br_reserved_macs=""
 _br_accepted_indices=""
 _br_accepted_macs=""
@@ -2588,6 +2601,238 @@ EOF
     return 0
 }
 
+# ---- INTERFACE ALIASES (ETHx_ALIASy_* -> pfSense IP Alias VIP, Stage 10 v1) ----
+
+# Check whether alias slot ($1=x, $2=y, $3=bucket) is in State 1 (Absent / DETACH / EXTERNAL).
+# Only returns 0 (absent) when NETWORK="YES"; otherwise existing VIPs are preserved.
+# Args: $1 - x, $2 - y, $3 - bucket (ipv4|ipv6_global|ipv6_ula). Returns: 0 if absent, 1 otherwise.
+_ctx_alias_slot_is_absent() {
+    _asa_x="$1"; _asa_y="$2"; _asa_b="$3"
+    [ "${NETWORK:-}" = "YES" ] || return 1
+    _asa_det=$(get_ctx_var "$_asa_x" "ALIAS${_asa_y}_DETACH" | tr -d "\"'[:space:]")
+    [ -n "$_asa_det" ] && return 0
+    _asa_ext=$(get_ctx_var "$_asa_x" "ALIAS${_asa_y}_EXTERNAL" | tr -d "\"'[:space:]" | tr '[:upper:]' '[:lower:]')
+    case "$_asa_ext" in
+        yes|true|1) return 0 ;;
+    esac
+    if ! printf '%s\n' "$_alias_ctx_slots" | grep -qx "${_asa_x} ${_asa_y}"; then
+        return 0
+    fi
+    case "$_asa_b" in
+        ipv4)
+            _asa_v=$(get_ctx_var "$_asa_x" "ALIAS${_asa_y}_IP" | tr -d "\"'[:space:]")
+            [ -z "$_asa_v" ] && return 0
+            ;;
+        ipv6_global)
+            _asa_v=$(get_ctx_var "$_asa_x" "ALIAS${_asa_y}_IP6" | tr -d "\"'[:space:]")
+            [ -n "$_asa_v" ] || _asa_v=$(get_ctx_var "$_asa_x" "ALIAS${_asa_y}_IPV6" | tr -d "\"'[:space:]")
+            [ -z "$_asa_v" ] && return 0
+            ;;
+        ipv6_ula)
+            _asa_u=$(get_ctx_var "$_asa_x" "ALIAS${_asa_y}_IP6_ULA" | tr -d "\"'[:space:]")
+            _asa_v=$(get_ctx_var "$_asa_x" "ALIAS${_asa_y}_IP6" | tr -d "\"'[:space:]")
+            [ -n "$_asa_v" ] || _asa_v=$(get_ctx_var "$_asa_x" "ALIAS${_asa_y}_IPV6" | tr -d "\"'[:space:]")
+            [ -z "$_asa_u" ] && [ -z "$_asa_v" ] && return 0
+            ;;
+    esac
+    return 1
+}
+
+# Add a role to _alias_pinned_roles and its (role|if|mac) tuple to _alias_pinned_meta.
+# Args: $1 - role name. Uses: _xml_roles_meta. Returns: 0.
+_ctx_alias_pin_role() {
+    _apr_role="${1:-}"
+    [ -n "$_apr_role" ] || return 0
+    case " $_alias_pinned_roles " in
+        *" $_apr_role "*) return 0 ;;
+    esac
+    _alias_pinned_roles="${_alias_pinned_roles}${_alias_pinned_roles:+ }${_apr_role}"
+    _apr_if=""; _apr_mac=""
+    if [ -n "${_xml_roles_meta:-}" ]; then
+        while IFS= read -r _apr_l; do
+            [ -n "$_apr_l" ] || continue
+            _apr_l="${_apr_l%"${PFCTX_FS}END"}"
+            _apr_r="${_apr_l%%"$PFCTX_FS"*}"; _apr_rest="${_apr_l#*"$PFCTX_FS"}"
+            [ "$_apr_r" = "$_apr_role" ] || continue
+            _apr_if="${_apr_rest%%"$PFCTX_FS"*}"
+            _apr_mac=$(printf '%s' "${_apr_rest#*"$PFCTX_FS"}" | tr -d "\"'[:space:]" | tr '[:upper:]' '[:lower:]')
+            break
+        done <<EOF_APR
+$_xml_roles_meta
+EOF_APR
+    fi
+    _alias_pinned_meta="${_alias_pinned_meta}${_alias_pinned_meta:+
+}${_apr_role}|${_apr_if}|${_apr_mac}"
+}
+
+# Pre-scan existing VIPs in $backup_xml_file before role planning.
+# Fast path: when no ETH*_ALIAS* vars exist AND config.xml has 0 VIPs, skips php completely.
+# On pfctx_own_vips error, pins all roles referenced by any <vip> and disables alias edits.
+# Sets: _alias_scanned, _alias_active, _alias_scan_ok, _alias_own_lines, _alias_ctx_slots,
+#   _alias_pinned_roles, _alias_pinned_meta. Returns: 0.
+_ctx_alias_scan_xml() {
+    _alias_scanned=1
+    _alias_active=0
+    _alias_scan_ok=1
+    _alias_own_lines=""
+    _alias_pinned_roles=""
+    _alias_pinned_meta=""
+    _alias_absent_removable_roles=""
+    _alias_unpinned_roles=""
+    _alias_promoted_uids=""
+    _alias_keep_uids=""
+    _alias_ctx_slots=$(pfctx_ctx_alias_slots)
+    _asx_cnt=""
+    if ! _asx_cnt=$(pfctx_xml_count '/pfsense/virtualip/vip' "$backup_xml_file"); then
+        _alias_active=1
+        _alias_scan_ok=0
+        XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
+        pfctx_set_error_class "TRANSIENT" "alias_vip_count_failed"
+        pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Failed counting VIPs in $backup_xml_file; refusing to modify network assignments"
+        return 0
+    fi
+    if [ -z "$_alias_ctx_slots" ] && [ "$_asx_cnt" -eq 0 ]; then
+        return 0
+    fi
+    _alias_active=1
+    [ "$_asx_cnt" -gt 0 ] || return 0
+    if ! _alias_own_lines=$(pfctx_own_vips "$backup_xml_file"); then
+        _alias_own_lines=""
+        _alias_scan_ok=0
+        if ! _asx_any=$(xml sel -t -m '/pfsense/virtualip/vip/interface' -v 'normalize-space(.)' -n "$backup_xml_file" 2>/dev/null); then
+            XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
+            pfctx_set_error_class "TRANSIENT" "alias_vip_roles_read_failed"
+            pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Failed reading VIP interface roles from $backup_xml_file; refusing to modify network assignments"
+            return 0
+        fi
+        pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "Failed reading owned VIPs from $backup_xml_file; alias changes skipped and VIP roles pinned"
+        for _asx_r in $(printf '%s\n' "$_asx_any" | sort -u); do
+            _ctx_alias_pin_role "$_asx_r"
+        done
+        return 0
+    fi
+    [ -n "$_alias_own_lines" ] || return 0
+    _asx_tab=$(printf '\t')
+    _asx_dup_slots=" $(printf '%s\n' "$_alias_own_lines" | awk -F '\t' 'NF>=3 { k=$1":"$2":"$3; c[k]++ } END { for (k in c) if (c[k]>1) print k }' | tr '\n' ' ')"
+    _asx_own_roles=$(printf '%s\n' "$_alias_own_lines" | awk -F '\t' 'NF>=4 {print $4}' | sort -u)
+    for _ar in $_asx_own_roles; do
+        _ar_if=""; _ar_mac=""
+        if [ -n "${_xml_roles_meta:-}" ]; then
+            while IFS= read -r _ar_l; do
+                [ -n "$_ar_l" ] || continue
+                _ar_l="${_ar_l%"${PFCTX_FS}END"}"
+                _ar_rn="${_ar_l%%"$PFCTX_FS"*}"; _ar_rest="${_ar_l#*"$PFCTX_FS"}"
+                [ "$_ar_rn" = "$_ar" ] || continue
+                _ar_if="${_ar_rest%%"$PFCTX_FS"*}"
+                _ar_mac=$(printf '%s' "${_ar_rest#*"$PFCTX_FS"}" | tr -d "\"'[:space:]" | tr '[:upper:]' '[:lower:]')
+                break
+            done <<EOF_ARMETA
+$_xml_roles_meta
+EOF_ARMETA
+        fi
+        # Check if all own VIPs on $_ar are in State 1 (absent) with no references.
+        _ar_all_rm=1
+        while IFS="$_asx_tab" read -r _ax _ay _ab _ar2 _aa _abits _auid _aid8; do
+            [ "$_ar2" = "$_ar" ] || continue
+            case "$_asx_dup_slots" in
+                *" ${_ax}:${_ay}:${_ab} "*) _ar_all_rm=0; break ;;
+            esac
+            if _ctx_alias_slot_is_absent "$_ax" "$_ay" "$_ab"; then
+                _asx_rrc=0
+                pfctx_vip_find_refs "$backup_xml_file" "$_auid" "$_aa" >/dev/null || _asx_rrc=$?
+                [ "$_asx_rrc" -eq 1 ] && continue
+            fi
+            _ar_all_rm=0
+            break
+        done <<EOF_ASX
+$_alias_own_lines
+EOF_ASX
+        if [ -n "$_ar_if" ] && ! pfctx_net_iface_exists "$_ar_if"; then
+            # Contract clarification 1: when NIC is absent on host, remove optN and its own VIP(s)
+            # together ONLY if all 4 conditions hold: (1) NETWORK=YES, (2) optN MAC absent from
+            # host and context, (3) all own VIPs on role in State 1 without refs, (4) no foreign VIP on role.
+            _ar_joint_ok=1
+            # In --early mode, keep the role and VIP intact so WAN/LAN still apply cleanly;
+            # the subsequent normal run performs the joint optN + VIP removal.
+            [ "${_ctx_early:-0}" -eq 0 ] && [ "${NETWORK:-}" = "YES" ] && [ "$_ar_all_rm" -eq 1 ] || _ar_joint_ok=0
+            if [ "$_ar_joint_ok" -eq 1 ]; then
+                if ! _ctx_is_opt_role "$_ar" || [ -z "$_ar_mac" ]; then
+                    _ar_joint_ok=0
+                else
+                    case " ${_ctx_all_macs:-} " in
+                        *" $_ar_mac "*) _ar_joint_ok=0 ;;
+                    esac
+                fi
+            fi
+            if [ "$_ar_joint_ok" -eq 1 ]; then
+                _ar_tot_v=$(pfctx_xml_count "/pfsense/virtualip/vip[interface='${_ar}']" "$backup_xml_file" || echo 999)
+                _ar_own_v=$(printf '%s\n' "$_alias_own_lines" | awk -F '\t' -v r="$_ar" '$4==r {c++} END{print c+0}')
+                [ "$_ar_tot_v" -eq "$_ar_own_v" ] || _ar_joint_ok=0
+            fi
+            if [ "$_ar_joint_ok" -eq 1 ]; then
+                _alias_absent_removable_roles="${_alias_absent_removable_roles}${_alias_absent_removable_roles:+ }${_ar}"
+                _alias_unpinned_roles="${_alias_unpinned_roles}${_alias_unpinned_roles:+ }${_ar}"
+            else
+                _ctx_alias_pin_role "$_ar"
+            fi
+        else
+            if [ "$_ar_all_rm" -eq 1 ]; then
+                _alias_unpinned_roles="${_alias_unpinned_roles}${_alias_unpinned_roles:+ }${_ar}"
+            else
+                _ctx_alias_pin_role "$_ar"
+            fi
+        fi
+    done
+    return 0
+}
+
+# Check whether any planned primary IPv4 address in $_plan_file collides with an existing
+# own IPv4 VIP (contract_change_2 B). Must run BEFORE live ifconfig mutations.
+# If a role is newly taking that IP (including moving it to a different role) and the VIP has a
+# _vip<uniqid> reference or ref-scan error -> PERMANENT alias_main_conflict refusing the network update.
+# If the same role(s) ALREADY hold that IP in config.xml (pre-existing overlap) and the VIP has a
+# uniqid ref or scan error -> log one WARN and keep the VIP intact so other roles can still update.
+# Otherwise (no uniqid refs) record its uniqid in _alias_promoted_uids for removal in the same commit.
+# Args: none. Uses: _alias_own_lines, _plan_file, backup_xml_file. Sets: _alias_promoted_uids, _alias_keep_uids. Returns: 0.
+_ctx_alias_check_main_ip_conflicts() {
+    _alias_promoted_uids=""
+    _alias_keep_uids=""
+    [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ] || return 0
+    [ -n "${_alias_own_lines:-}" ] && [ -n "${_plan_file:-}" ] && [ -s "$_plan_file" ] || return 0
+    _acm_tab=$(printf '\t')
+    while IFS="$_acm_tab" read -r _ax _ay _ab _ar _aa _abits _auid _aid8; do
+        [ -n "${_auid:-}" ] && [ "$_ab" = "ipv4" ] || continue
+        _acm_roles=$(awk -F'|' -v ip="$_aa" '$4==ip {print $1}' "$_plan_file")
+        [ -n "$_acm_roles" ] || continue
+        _acm_is_new=0
+        for _acm_r in $_acm_roles; do
+            _acm_cur=$(xml sel -t -v "normalize-space(/pfsense/interfaces/${_acm_r}/ipaddr[1])" "$backup_xml_file" 2>/dev/null || true)
+            if [ "$_acm_cur" != "$_aa" ]; then
+                _acm_is_new=1
+                break
+            fi
+        done
+        _acm_rc=0
+        _acm_out=$(pfctx_vip_find_refs "$backup_xml_file" "$_auid" "$_aa") || _acm_rc=$?
+        if [ "$_acm_rc" -eq 2 ] || printf '%s\n' "$_acm_out" | grep -q '^uniqid	'; then
+            _acm_sum=$(printf '%s\n' "$_acm_out" | awk -F '\t' '$1=="uniqid" { n++; if (n<=6) s=(s ? s ", " : "") $1 ":" $2 } END { print s }')
+            if [ "$_acm_is_new" -eq 0 ]; then
+                pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "Pre-existing overlap: role already holds primary IPv4 ${_aa} matching own VIP ${_auid} (${_acm_sum:-scan_error}); leaving VIP unchanged"
+                _alias_keep_uids="${_alias_keep_uids}${_alias_keep_uids:+ }${_auid}"
+                continue
+            fi
+            XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
+            pfctx_set_error_class "PERMANENT" "alias_main_conflict"
+            pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Planned primary IPv4 ${_aa} conflicts with own VIP ${_auid} referenced by uniqid (${_acm_sum:-scan_error}) (alias_main_conflict); refusing to modify network"
+            return 0
+        fi
+        _alias_promoted_uids="${_alias_promoted_uids}${_alias_promoted_uids:+ }${_auid}"
+    done <<EOF_ACM
+$_alias_own_lines
+EOF_ACM
+    return 0
+}
+
 if [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ]; then
     if ! pfctx_net_snapshot_init "${XML_BASELINE_FILE:-$xml_file}" "$PFCTX_RESOLV_CONF"; then
         XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
@@ -2740,6 +2985,7 @@ EOF
             fi
         fi
         _ctx_br_prepare
+        _ctx_alias_scan_xml
         _managed_xml_roles=""
         _unmanaged_roles=""
         _orig_wan_mac=""
@@ -2860,6 +3106,11 @@ EOF
         if [ -n "$_ctx_wan_if_idx" ]; then _ctx_explicit_wan=1; fi
         if [ -n "$_ctx_lan_if_idx" ]; then _ctx_explicit_lan=1; fi
         _ctx_reserved_opts=""
+        for _apr_r in $_alias_pinned_roles; do
+            if _ctx_is_opt_role "$_apr_r"; then
+                _ctx_reserved_opts="${_ctx_reserved_opts}${_ctx_reserved_opts:+ }${_apr_r}"
+            fi
+        done
         _ctx_kept_opts=""
         _ctx_kept_roles=""
         while IFS='|' read -r _ps_if _ps_mac _ps_idx; do
@@ -2995,6 +3246,41 @@ EOF
                 fi
             fi
 
+            # Enforce D10-6 role pinning (staying owned VIPs, or all VIPs on scan error):
+            # a pinned role never moves to another NIC, and its NIC never takes a second role.
+            if [ -n "$_alias_pinned_roles" ]; then
+                _ap_owner_role=""
+                while IFS='|' read -r _ap_r _ap_if _ap_mac; do
+                    [ -n "${_ap_r:-}" ] || continue
+                    if { [ -n "$_ap_mac" ] && [ "$sys_mac" = "$_ap_mac" ]; } \
+                        || { [ -z "$_ap_mac" ] && [ -n "$_ap_if" ] && [ "$iface" = "$_ap_if" ]; }; then
+                        _ap_owner_role="$_ap_r"
+                        break
+                    fi
+                done <<EOF_AP
+$_alias_pinned_meta
+EOF_AP
+                if [ -n "$_ap_owner_role" ] && [ "$network" != "$_ap_owner_role" ]; then
+                    pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "Role ${_ap_owner_role} is held by an owned IP Alias VIP on $iface (MAC=$sys_mac); refusing to move it to $network (alias_holds_role)"
+                    _preserve_managed_roles="${_preserve_managed_roles}${_preserve_managed_roles:+ }${_ap_owner_role}"
+                    case " $used_networks " in *" $_ap_owner_role "*) ;; *) used_networks="${used_networks}${used_networks:+ }${_ap_owner_role}" ;; esac
+                    if [ "$network" = "wan" ]; then wan_assigned=false; elif [ "$network" = "lan" ]; then lan_assigned=false; fi
+                    if [ "$_ap_owner_role" = "wan" ]; then wan_assigned=true; elif [ "$_ap_owner_role" = "lan" ]; then lan_assigned=true; fi
+                    _ctx_idx_role_map="${_ctx_idx_role_map}${_ctx_idx_role_map:+ }${idx}=${_ap_owner_role}"
+                    continue
+                fi
+                case " $_alias_pinned_roles " in
+                    *" $network "*)
+                        if [ "$_ap_owner_role" != "$network" ]; then
+                            pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "Role ${network} is held by an owned IP Alias VIP on another NIC; refusing to reassign ${network} to $iface (MAC=$sys_mac) (alias_holds_role)"
+                            _preserve_managed_roles="${_preserve_managed_roles}${_preserve_managed_roles:+ }${network}"
+                            continue
+                        fi
+                        ;;
+                esac
+            fi
+            _ctx_idx_role_map="${_ctx_idx_role_map}${_ctx_idx_role_map:+ }${idx}=${network}"
+
             if [ -n "$ip_addr" ] || [ -n "$mask" ]; then
                 if ! pfctx_net_valid_ipv4 "$ip_addr"; then
                     XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
@@ -3097,6 +3383,7 @@ EOF
             esac
         fi
 
+        _ctx_alias_check_main_ip_conflicts
         _detached_midrun_roles=""
         # Apply runtime interface updates (skipping ifconfig completely when runtime already matches).
         if [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ]; then
@@ -3146,6 +3433,9 @@ EOF
                 esac
                 case " $_detached_midrun_roles " in
                     *" $_mr "*) _mr_keep=0 ;;
+                esac
+                case " $_alias_pinned_roles " in
+                    *" $_mr "*) _mr_keep=1 ;;
                 esac
                 if [ "$_mr_keep" -eq 0 ] && [ "${_ctx_early:-0}" -eq 1 ]; then
                     # Early mode never drops a configured role: a partial plan means the context
@@ -3264,6 +3554,9 @@ EOF
     # Handle BRIDGEn / saved bridges even when context.sh declared no ETHx_MAC.
     if [ "$_br_prepared" -eq 0 ] && [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ]; then
         _ctx_br_prepare
+    fi
+    if [ "$_alias_scanned" -eq 0 ] && [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ]; then
+        _ctx_alias_scan_xml
     fi
 fi
 pfctx_log "INFO" "ContextOnly" "OK" 0 "Total interfaces configured: $added_if_count"
@@ -5840,9 +6133,933 @@ _ctx_brf_live_apply() {
     return 0
 }
 
+# Format pfctx_vip_find_refs output lines ("type<TAB>path") into a compact log summary without values.
+# Args: $1 - raw refs output. Output: comma-separated "type:path" summary (capped to 6 entries).
+_ctx_alias_refs_summary() {
+    printf '%s\n' "$1" | awk -F '\t' 'NF>=2 { n++; if (n<=6) s=(s ? s ", " : "") $1 ":" $2 } END { if (n>6) s=s " (+" (n-6) " more)"; print s }'
+}
+
+# Generate a unique 13-hex VIP uniqid (checked against $_alp_all_uids) and an 8-hex descr id.
+# Args: none. Uses/Updates: _alp_all_uids. Sets: _agi_uid, _agi_id8. Returns: 0 on success, 1 on error.
+_ctx_alias_gen_ids() {
+    _agi_uid=""
+    _agi_id8=""
+    _agi_try=0
+    while [ "$_agi_try" -lt 8 ]; do
+        _agi_try=$((_agi_try + 1))
+        _agi_cand=$(php -r 'echo substr(bin2hex(random_bytes(7)), 0, 13);' 2>/dev/null || true)
+        case "$_agi_cand" in
+            [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f])
+                case "$_alp_all_uids" in
+                    *" ${_agi_cand} "*) ;;
+                    *) _agi_uid="$_agi_cand"; _alp_all_uids="${_alp_all_uids}${_agi_uid} "; break ;;
+                esac
+                ;;
+        esac
+    done
+    [ -n "$_agi_uid" ] || return 1
+    _agi_id8=$(php -r 'echo bin2hex(random_bytes(4));' 2>/dev/null || true)
+    case "$_agi_id8" in
+        [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) return 0 ;;
+    esac
+    _agi_uid=""; _agi_id8=""
+    return 1
+}
+
+# Handle an alias planning/staging error: if any role was unpinned in reliance on VIP removal,
+# or a promoted own VIP must be deleted alongside a new primary IPv4, cancel the network commit
+# (fail closed); otherwise log WARN and leave aliases unchanged.
+# Args: $1 - diagnostic message. Returns: 0.
+_ctx_alias_fail_if_unpinned() {
+    if [ -n "${_alias_unpinned_roles:-}" ] || [ -n "${_alias_promoted_uids:-}" ]; then
+        XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
+        pfctx_set_error_class "TRANSIENT" "alias_unpinned_removal_failed"
+        pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "$1 (unpinned roles: ${_alias_unpinned_roles:-none}; promoted VIPs: ${_alias_promoted_uids:-none}; cancelling network commit)"
+        return 0
+    fi
+    pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "$1; leaving aliases unchanged"
+    return 0
+}
+
+# Plan all ETHx_ALIASy_* VIP additions, updates, retags and removals against $backup_xml_file.
+# Runs when _alias_active=1, _alias_scan_ok=1, no prior network/XML error, and (NETWORK="YES" or promoted VIPs).
+# Sets: _alias_xml_actions (TAB-separated action lines for _ctx_alias_xml_apply). Returns: 0.
+_ctx_alias_plan() {
+    _alias_xml_actions=""
+    [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ] || return 0
+    [ "${NETWORK:-}" = "YES" ] || [ -n "${_alias_promoted_uids:-}" ] || return 0
+    [ "${_alias_active:-0}" -eq 1 ] && [ "${_alias_scan_ok:-0}" -eq 1 ] || return 0
+    _alp_tab=$(printf '\t')
+    _alp_nl='
+'
+    # Read current interface roles from $backup_xml_file using non-whitespace PFCTX_FS (empty fields safe).
+    _alp_if_cnt=""
+    if ! _alp_if_cnt=$(pfctx_xml_count '/pfsense/interfaces/*' "$backup_xml_file"); then
+        _ctx_alias_fail_if_unpinned "Failed counting interfaces in $backup_xml_file for alias planning"
+        return 0
+    fi
+    _alp_if_meta=""
+    if [ "$_alp_if_cnt" -gt 0 ]; then
+        if ! _alp_if_meta=$(xml sel -t -m '/pfsense/interfaces/*' \
+            -v 'local-name()' -o "$PFCTX_FS" \
+            -v 'normalize-space(if[1])' -o "$PFCTX_FS" \
+            -v 'normalize-space(spoofmac[1])' -o "$PFCTX_FS" \
+            -v 'normalize-space(ipaddr[1])' -o "$PFCTX_FS" \
+            -v 'normalize-space(subnet[1])' -o "$PFCTX_FS" \
+            -v 'normalize-space(ipaddrv6[1])' -o "$PFCTX_FS" \
+            -v 'normalize-space(subnetv6[1])' -o "${PFCTX_FS}END" -n \
+            "$backup_xml_file" 2>/dev/null); then
+            _ctx_alias_fail_if_unpinned "Failed reading interface metadata from $backup_xml_file for alias planning"
+            return 0
+        fi
+    fi
+
+    # Collect occupied IPv4 and IPv6 addresses globally (all interfaces + all foreign VIPs).
+    _alp_occ4=" "
+    _alp_occ6=" "
+    while IFS= read -r _al_ifl; do
+        [ -n "$_al_ifl" ] || continue
+        _al_ifl="${_al_ifl%"${PFCTX_FS}END"}"
+        _ir_r="${_al_ifl%%"$PFCTX_FS"*}"; _al_ifl="${_al_ifl#*"$PFCTX_FS"}"
+        _ir_if="${_al_ifl%%"$PFCTX_FS"*}"; _al_ifl="${_al_ifl#*"$PFCTX_FS"}"
+        _ir_mac="${_al_ifl%%"$PFCTX_FS"*}"; _al_ifl="${_al_ifl#*"$PFCTX_FS"}"
+        _ir_ip4="${_al_ifl%%"$PFCTX_FS"*}"; _al_ifl="${_al_ifl#*"$PFCTX_FS"}"
+        _ir_pf4="${_al_ifl%%"$PFCTX_FS"*}"; _al_ifl="${_al_ifl#*"$PFCTX_FS"}"
+        _ir_ip6="${_al_ifl%%"$PFCTX_FS"*}"; _ir_pf6="${_al_ifl#*"$PFCTX_FS"}"
+        [ -n "${_ir_r:-}" ] || continue
+        if pfctx_net_valid_ipv4 "$_ir_ip4"; then
+            _alp_occ4="${_alp_occ4}${_ir_ip4} "
+        fi
+        if [ -n "$_ir_ip6" ]; then
+            _ir_c6=$(pfctx_net_valid_alias_ipv6 "$_ir_ip6" "any" 2>/dev/null | cut -f2 || true)
+            [ -n "$_ir_c6" ] && _alp_occ6="${_alp_occ6}${_ir_c6} "
+        fi
+    done <<EOF_ALIF
+$_alp_if_meta
+EOF_ALIF
+
+    _alp_all_uids=" "
+    _alp_vip_cnt=""
+    if ! _alp_vip_cnt=$(pfctx_xml_count '/pfsense/virtualip/vip' "$backup_xml_file"); then
+        _ctx_alias_fail_if_unpinned "Failed counting VIPs in $backup_xml_file for alias planning"
+        return 0
+    fi
+    _alp_all_vips=""
+    if [ "$_alp_vip_cnt" -gt 0 ]; then
+        if ! _alp_all_vips=$(xml sel -t -m '/pfsense/virtualip/vip' \
+            -v 'normalize-space(uniqid[1])' -o "$PFCTX_FS" \
+            -v 'normalize-space(subnet[1])' -o "${PFCTX_FS}END" -n \
+            "$backup_xml_file" 2>/dev/null); then
+            _ctx_alias_fail_if_unpinned "Failed reading VIPs from $backup_xml_file for alias planning"
+            return 0
+        fi
+    fi
+    while IFS= read -r _al_vl; do
+        [ -n "$_al_vl" ] || continue
+        _al_vl="${_al_vl%"${PFCTX_FS}END"}"
+        _av_u="${_al_vl%%"$PFCTX_FS"*}"
+        _av_s="${_al_vl#*"$PFCTX_FS"}"
+        [ -n "${_av_u:-}" ] && _alp_all_uids="${_alp_all_uids}${_av_u} "
+        [ -n "${_av_s:-}" ] || continue
+        # Skip own VIPs from foreign-conflict set; only foreign VIPs block globally here.
+        if [ -n "$_av_u" ] && printf '%s\n' "$_alias_own_lines" | awk -F '\t' -v u="$_av_u" '$7==u {f=1} END{exit(f?0:1)}'; then
+            continue
+        fi
+        if pfctx_net_valid_ipv4 "$_av_s"; then
+            _alp_occ4="${_alp_occ4}${_av_s} "
+        else
+            _av_c6=$(pfctx_net_valid_alias_ipv6 "$_av_s" "any" 2>/dev/null | cut -f2 || true)
+            [ -n "$_av_c6" ] && _alp_occ6="${_alp_occ6}${_av_c6} "
+        fi
+    done <<EOF_ALV
+$_alp_all_vips
+EOF_ALV
+
+    # Step 1: Parse and validate all slots in $_alias_ctx_slots (only when NETWORK="YES").
+    _alp_planned=""
+    _alp_keep_slots=" "
+    _alp_ext_slots=" "
+    if [ "${NETWORK:-}" = "YES" ]; then
+    while read -r _sx _sy; do
+        [ -n "${_sx:-}" ] && [ -n "${_sy:-}" ] || continue
+        _s_det=$(get_ctx_var "$_sx" "ALIAS${_sy}_DETACH" | tr -d "\"'[:space:]")
+        [ -n "$_s_det" ] && continue
+        _s_ext=$(get_ctx_var "$_sx" "ALIAS${_sy}_EXTERNAL" | tr -d "\"'[:space:]" | tr '[:upper:]' '[:lower:]')
+        case "$_s_ext" in
+            yes|true|1)
+                _alp_ext_slots="${_alp_ext_slots}${_sx}:${_sy} "
+                continue
+                ;;
+        esac
+        # Bridge member check (D10-2).
+        _s_is_br=0
+        case " ${_br_accepted_indices:-} " in *" ${_sx} "*) _s_is_br=1 ;; esac
+        _s_role=""
+        for _rm_e in $_ctx_idx_role_map; do
+            if [ "${_rm_e%%=*}" = "$_sx" ]; then
+                _s_role="${_rm_e#*=}"
+                break
+            fi
+        done
+        if [ -n "$_s_role" ]; then
+            case " ${_br_reserved_roles:-} " in *" ${_s_role} "*) _s_is_br=1 ;; esac
+        fi
+        if [ "$_s_is_br" -eq 1 ]; then
+            pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "ETH${_sx}_ALIAS${_sy}: NIC/role is a bridge member (bridge_member); skipping"
+            _alp_keep_slots="${_alp_keep_slots}${_sx}:${_sy}:ipv4 ${_sx}:${_sy}:ipv6_global ${_sx}:${_sy}:ipv6_ula "
+            continue
+        fi
+        if [ -z "$_s_role" ]; then
+            pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "ETH${_sx}_ALIAS${_sy}: parent NIC ETH${_sx} has no assigned role; skipping"
+            _alp_keep_slots="${_alp_keep_slots}${_sx}:${_sy}:ipv4 ${_sx}:${_sy}:ipv6_global ${_sx}:${_sy}:ipv6_ula "
+            continue
+        fi
+        # Lookup parent role info from _alp_if_meta (PFCTX_FS-delimited).
+        _p_if=""; _p_ip4=""; _p_pf4=""; _p_ip6=""; _p_pf6=""
+        while IFS= read -r _al_ifl; do
+            [ -n "$_al_ifl" ] || continue
+            _al_ifl="${_al_ifl%"${PFCTX_FS}END"}"
+            _ir_r="${_al_ifl%%"$PFCTX_FS"*}"; _al_ifl="${_al_ifl#*"$PFCTX_FS"}"
+            [ "$_ir_r" = "$_s_role" ] || continue
+            _p_if="${_al_ifl%%"$PFCTX_FS"*}"; _al_ifl="${_al_ifl#*"$PFCTX_FS"}"
+            _al_ifl="${_al_ifl#*"$PFCTX_FS"}"
+            _p_ip4="${_al_ifl%%"$PFCTX_FS"*}"; _al_ifl="${_al_ifl#*"$PFCTX_FS"}"
+            _p_pf4="${_al_ifl%%"$PFCTX_FS"*}"; _al_ifl="${_al_ifl#*"$PFCTX_FS"}"
+            _p_ip6="${_al_ifl%%"$PFCTX_FS"*}"; _p_pf6="${_al_ifl#*"$PFCTX_FS"}"
+            break
+        done <<EOF_ALIF2
+$_alp_if_meta
+EOF_ALIF2
+        case "$_p_if" in
+            bridge*)
+                pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "ETH${_sx}_ALIAS${_sy}: target role ${_s_role} is a bridge (bridge_member); skipping"
+                _alp_keep_slots="${_alp_keep_slots}${_sx}:${_sy}:ipv4 ${_sx}:${_sy}:ipv6_global ${_sx}:${_sy}:ipv6_ula "
+                continue
+                ;;
+        esac
+
+        # --- IPv4 bucket ---
+        _raw_ip4=$(get_ctx_var "$_sx" "ALIAS${_sy}_IP" | tr -d "\"'[:space:]")
+        if [ -n "$_raw_ip4" ]; then
+            _v4_ok=1
+            if ! pfctx_net_valid_alias_ipv4 "$_raw_ip4"; then
+                pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "ETH${_sx}_ALIAS${_sy}: invalid IPv4 address; skipping"
+                _v4_ok=0
+            elif ! pfctx_net_valid_ipv4 "$_p_ip4" || [ -z "$_p_pf4" ]; then
+                pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "ETH${_sx}_ALIAS${_sy}: role ${_s_role} has no static IPv4 address (no_parent_ip); skipping"
+                _v4_ok=0
+            else
+                _raw_m4=$(get_ctx_var "$_sx" "ALIAS${_sy}_MASK" | tr -d "\"'[:space:]")
+                _b4=""
+                if [ -n "$_raw_m4" ]; then
+                    if ! _b4=$(pfctx_net_mask_to_prefix "$_raw_m4"); then
+                        pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "ETH${_sx}_ALIAS${_sy}: invalid IPv4 mask (invalid_alias_mask); skipping"
+                        _v4_ok=0
+                    fi
+                else
+                    if pfctx_net_ipv4_in_subnet "$_raw_ip4" "$_p_ip4" "$_p_pf4"; then
+                        _b4="$_p_pf4"
+                    else
+                        pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "ETH${_sx}_ALIAS${_sy}: IPv4 alias ${_raw_ip4} outside parent subnet without _MASK (invalid_alias_mask); skipping"
+                        _v4_ok=0
+                    fi
+                fi
+                if [ "$_v4_ok" -eq 1 ] && ! pfctx_net_ipv4_in_subnet "$_raw_ip4" "$_raw_ip4" "$_b4" host; then
+                    pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "ETH${_sx}_ALIAS${_sy}: IPv4 alias ${_raw_ip4}/${_b4} is network or broadcast address; skipping"
+                    _v4_ok=0
+                fi
+                if [ "$_v4_ok" -eq 1 ]; then
+                    _raw_net4=$(get_ctx_var "$_sx" "ALIAS${_sy}_NETWORK" | tr -d "\"'[:space:]")
+                    if [ -n "$_raw_net4" ]; then
+                        if ! pfctx_net_valid_ipv4 "$_raw_net4" || ! pfctx_net_ipv4_in_subnet "$_raw_ip4" "$_raw_net4" "$_b4"; then
+                            pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "ETH${_sx}_ALIAS${_sy}: IPv4 alias ${_raw_ip4}/${_b4} does not match _NETWORK; skipping"
+                            _v4_ok=0
+                        fi
+                    fi
+                fi
+                if [ "$_v4_ok" -eq 1 ]; then
+                    case "$_alp_occ4" in
+                        *" ${_raw_ip4} "*)
+                            pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "ETH${_sx}_ALIAS${_sy}: IPv4 alias ${_raw_ip4} conflicts with an existing address (alias_conflict); skipping"
+                            _v4_ok=0
+                            ;;
+                    esac
+                fi
+            fi
+            if [ "$_v4_ok" -eq 1 ]; then
+                _alp_occ4="${_alp_occ4}${_raw_ip4} "
+                _alp_planned="${_alp_planned}${_alp_planned:+$_alp_nl}${_sx}${_alp_tab}${_sy}${_alp_tab}ipv4${_alp_tab}${_s_role}${_alp_tab}${_raw_ip4}${_alp_tab}${_b4}"
+            else
+                _alp_keep_slots="${_alp_keep_slots}${_sx}:${_sy}:ipv4 "
+            fi
+        fi
+
+        # --- IPv6 buckets (_IP6/_IPV6 and _IP6_ULA) ---
+        _raw_ip6=$(get_ctx_var "$_sx" "ALIAS${_sy}_IP6" | tr -d "\"'[:space:]")
+        [ -n "$_raw_ip6" ] || _raw_ip6=$(get_ctx_var "$_sx" "ALIAS${_sy}_IPV6" | tr -d "\"'[:space:]")
+        _raw_ula=$(get_ctx_var "$_sx" "ALIAS${_sy}_IP6_ULA" | tr -d "\"'[:space:]")
+        _raw_pf6=$(get_ctx_var "$_sx" "ALIAS${_sy}_IP6_PREFIX_LENGTH" | tr -d "\"'[:space:]")
+        _pf6_valid=""
+        if [ -n "$_raw_pf6" ]; then
+            case "$_raw_pf6" in
+                0*|*[!0-9]*) _pf6_valid="BAD" ;;
+                *) [ "$_raw_pf6" -ge 1 ] && [ "$_raw_pf6" -le 128 ] && _pf6_valid="$_raw_pf6" || _pf6_valid="BAD" ;;
+            esac
+        fi
+        _s_ula_claimed=0
+        if [ -n "$_raw_ip6" ]; then
+            _v6_ok=1; _v6_bkt=""; _v6_can=""; _v6_bits=""
+            if _v6_out=$(pfctx_net_valid_alias_ipv6 "$_raw_ip6" "any"); then
+                _v6_bkt="${_v6_out%%"$_alp_tab"*}"
+                _v6_can="${_v6_out#*"$_alp_tab"}"
+            else
+                pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "ETH${_sx}_ALIAS${_sy}: invalid or disallowed IPv6 address; skipping"
+                _v6_ok=0
+            fi
+            if [ "$_v6_ok" -eq 1 ]; then
+                if [ -z "$_p_ip6" ] || [ -z "$_p_pf6" ] || ! pfctx_net_valid_alias_ipv6 "$_p_ip6" "any" >/dev/null 2>&1; then
+                    pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "ETH${_sx}_ALIAS${_sy}: role ${_s_role} has no static IPv6 address (no_parent_ip6); skipping"
+                    _v6_ok=0
+                elif [ "$_pf6_valid" = "BAD" ]; then
+                    pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "ETH${_sx}_ALIAS${_sy}: invalid _IP6_PREFIX_LENGTH (invalid_alias_mask); skipping"
+                    _v6_ok=0
+                elif [ -n "$_pf6_valid" ]; then
+                    _v6_bits="$_pf6_valid"
+                elif pfctx_net_valid_alias_ipv6 "$_v6_can" "any" "$_p_ip6" "$_p_pf6" >/dev/null 2>&1; then
+                    _v6_bits="$_p_pf6"
+                else
+                    pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "ETH${_sx}_ALIAS${_sy}: IPv6 alias ${_v6_can} outside parent subnet without _IP6_PREFIX_LENGTH (invalid_alias_mask); skipping"
+                    _v6_ok=0
+                fi
+            fi
+            if [ "$_v6_ok" -eq 1 ]; then
+                case "$_alp_occ6" in
+                    *" ${_v6_can} "*)
+                        pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "ETH${_sx}_ALIAS${_sy}: IPv6 alias ${_v6_can} conflicts with an existing address (alias_conflict); skipping"
+                        _v6_ok=0
+                        ;;
+                esac
+            fi
+            if [ "$_v6_ok" -eq 1 ]; then
+                _alp_occ6="${_alp_occ6}${_v6_can} "
+                [ "$_v6_bkt" = "ipv6_ula" ] && _s_ula_claimed=1
+                _alp_planned="${_alp_planned}${_alp_planned:+$_alp_nl}${_sx}${_alp_tab}${_sy}${_alp_tab}${_v6_bkt}${_alp_tab}${_s_role}${_alp_tab}${_v6_can}${_alp_tab}${_v6_bits}"
+            else
+                _alp_keep_slots="${_alp_keep_slots}${_sx}:${_sy}:ipv6_global "
+                [ -n "$_raw_ula" ] || _alp_keep_slots="${_alp_keep_slots}${_sx}:${_sy}:ipv6_ula "
+            fi
+        fi
+        if [ -n "$_raw_ula" ]; then
+            _vu_ok=1; _vu_can=""; _vu_bits=""
+            if [ "$_s_ula_claimed" -eq 1 ]; then
+                pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "ETH${_sx}_ALIAS${_sy}: _IP6_ULA conflicts with ULA already set in _IP6 (alias_conflict); skipping"
+                _vu_ok=0
+            elif _vu_out=$(pfctx_net_valid_alias_ipv6 "$_raw_ula" "ula"); then
+                _vu_can="${_vu_out#*"$_alp_tab"}"
+            else
+                pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "ETH${_sx}_ALIAS${_sy}: invalid or non-ULA _IP6_ULA address; skipping"
+                _vu_ok=0
+            fi
+            if [ "$_vu_ok" -eq 1 ]; then
+                if [ -z "$_p_ip6" ] || [ -z "$_p_pf6" ] || ! pfctx_net_valid_alias_ipv6 "$_p_ip6" "any" >/dev/null 2>&1; then
+                    pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "ETH${_sx}_ALIAS${_sy}: role ${_s_role} has no static IPv6 address (no_parent_ip6); skipping"
+                    _vu_ok=0
+                elif [ "$_pf6_valid" = "BAD" ]; then
+                    pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "ETH${_sx}_ALIAS${_sy}: invalid _IP6_PREFIX_LENGTH (invalid_alias_mask); skipping"
+                    _vu_ok=0
+                elif [ -n "$_pf6_valid" ]; then
+                    _vu_bits="$_pf6_valid"
+                elif pfctx_net_valid_alias_ipv6 "$_vu_can" "ula" "$_p_ip6" "$_p_pf6" >/dev/null 2>&1; then
+                    _vu_bits="$_p_pf6"
+                else
+                    pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "ETH${_sx}_ALIAS${_sy}: ULA alias ${_vu_can} outside parent subnet without _IP6_PREFIX_LENGTH (invalid_alias_mask); skipping"
+                    _vu_ok=0
+                fi
+            fi
+            if [ "$_vu_ok" -eq 1 ]; then
+                case "$_alp_occ6" in
+                    *" ${_vu_can} "*)
+                        pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "ETH${_sx}_ALIAS${_sy}: ULA alias ${_vu_can} conflicts with an existing address (alias_conflict); skipping"
+                        _vu_ok=0
+                        ;;
+                esac
+            fi
+            if [ "$_vu_ok" -eq 1 ]; then
+                _alp_occ6="${_alp_occ6}${_vu_can} "
+                _alp_planned="${_alp_planned}${_alp_planned:+$_alp_nl}${_sx}${_alp_tab}${_sy}${_alp_tab}ipv6_ula${_alp_tab}${_s_role}${_alp_tab}${_vu_can}${_alp_tab}${_vu_bits}"
+            else
+                _alp_keep_slots="${_alp_keep_slots}${_sx}:${_sy}:ipv6_ula "
+            fi
+        fi
+    done <<EOF_ALSL
+$_alias_ctx_slots
+EOF_ALSL
+    fi
+
+    # Step 2: Reconcile planned slots against existing own VIPs ($_alias_own_lines).
+    # First, mark any own VIP promoted to a primary IPv4 (contract_change_2 B) for DELETE immediately.
+    _alp_handled_uids=" "
+    if [ -n "${_alias_promoted_uids:-}" ]; then
+        while IFS="$_alp_tab" read -r _ox _oy _ob _or _oa _obits _ouid _oid8; do
+            [ -n "${_ouid:-}" ] || continue
+            case " ${_alias_promoted_uids} " in
+                *" ${_ouid} "*)
+                    _alp_handled_uids="${_alp_handled_uids}${_ouid} "
+                    pfctx_log "INFO" "ContextOnly" "OK" 0 "ETH${_ox}_ALIAS${_oy}: address ${_oa} became a primary interface IPv4; removing own VIP"
+                    _alias_xml_actions="${_alias_xml_actions}${_alias_xml_actions:+$_alp_nl}DELETE${_alp_tab}${_ox}${_alp_tab}${_oy}${_alp_tab}${_or}${_alp_tab}${_oa}${_alp_tab}${_obits}${_alp_tab}${_ouid}${_alp_tab}${_oid8}"
+                    ;;
+            esac
+        done <<EOF_ALPR
+$_alias_own_lines
+EOF_ALPR
+    fi
+    _alp_unmatched_plan=""
+    _alp_replacements=""
+    _alp_kept_addrs=" "
+    _alp_dup_slots=" "
+    _alp_kept_uid_slots=" "
+    # Detect pre-existing duplicate own VIPs in the same (x, y, bucket) slot: leave slot untouched with WARN.
+    for _ds in $(printf '%s\n' "$_alias_own_lines" | awk -F '\t' 'NF>=3 { k=$1":"$2":"$3; c[k]++ } END { for (k in c) if (c[k]>1) print k }'); do
+        _alp_dup_slots="${_alp_dup_slots}${_ds} "
+        _ds_x="${_ds%%:*}"; _ds_rest="${_ds#*:}"; _ds_y="${_ds_rest%%:*}"; _ds_b="${_ds_rest#*:}"
+        pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "ETH${_ds_x}_ALIAS${_ds_y} (${_ds_b}): multiple owned VIPs exist for the same slot in config.xml; leaving slot unchanged"
+    done
+    if [ "$_alp_dup_slots" != " " ]; then
+        while IFS="$_alp_tab" read -r _ox _oy _ob _or _oa _obits _ouid _oid8; do
+            [ -n "${_ouid:-}" ] || continue
+            case "$_alp_dup_slots" in
+                *" ${_ox}:${_oy}:${_ob} "*)
+                    _alp_handled_uids="${_alp_handled_uids}${_ouid} "
+                    _alp_kept_addrs="${_alp_kept_addrs}${_oa} "
+                    ;;
+            esac
+        done <<EOF_ALDS
+$_alias_own_lines
+EOF_ALDS
+    fi
+    if [ -n "${_alias_keep_uids:-}" ]; then
+        while IFS="$_alp_tab" read -r _ox _oy _ob _or _oa _obits _ouid _oid8; do
+            [ -n "${_ouid:-}" ] || continue
+            case " ${_alias_keep_uids} " in
+                *" ${_ouid} "*)
+                    _alp_handled_uids="${_alp_handled_uids}${_ouid} "
+                    _alp_kept_addrs="${_alp_kept_addrs}${_oa} "
+                    _alp_kept_uid_slots="${_alp_kept_uid_slots}${_ox}:${_oy}:${_ob} "
+                    ;;
+            esac
+        done <<EOF_ALKP
+$_alias_own_lines
+EOF_ALKP
+    fi
+    while IFS="$_alp_tab" read -r _px _py _pb _pr _pa _pbits; do
+        [ -n "${_pa:-}" ] || continue
+        case "$_alp_dup_slots" in
+            *" ${_px}:${_py}:${_pb} "*) continue ;;
+        esac
+        case "$_alp_kept_uid_slots" in
+            *" ${_px}:${_py}:${_pb} "*)
+                pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "ETH${_px}_ALIAS${_py}: cannot replace kept VIP in slot with ${_pa}; VIP is referenced (alias_referenced)"
+                continue
+                ;;
+        esac
+        # Find exact (x, y, bucket) match in $_alias_own_lines (skipping already-handled promoted VIPs).
+        _m_line=""
+        while IFS="$_alp_tab" read -r _ox _oy _ob _or _oa _obits _ouid _oid8; do
+            [ -n "${_ouid:-}" ] || continue
+            case "$_alp_handled_uids" in *" ${_ouid} "*) continue ;; esac
+            if [ "$_ox" = "$_px" ] && [ "$_oy" = "$_py" ] && [ "$_ob" = "$_pb" ]; then
+                _m_line="${_ox}${_alp_tab}${_oy}${_alp_tab}${_ob}${_alp_tab}${_or}${_alp_tab}${_oa}${_alp_tab}${_obits}${_alp_tab}${_ouid}${_alp_tab}${_oid8}"
+                break
+            fi
+        done <<EOF_ALO1
+$_alias_own_lines
+EOF_ALO1
+        if [ -z "$_m_line" ]; then
+            _alp_unmatched_plan="${_alp_unmatched_plan}${_alp_unmatched_plan:+$_alp_nl}${_px}${_alp_tab}${_py}${_alp_tab}${_pb}${_alp_tab}${_pr}${_alp_tab}${_pa}${_alp_tab}${_pbits}"
+            continue
+        fi
+        IFS="$_alp_tab" read -r _ox _oy _ob _or _oa _obits _ouid _oid8 <<EOF_ALM
+$_m_line
+EOF_ALM
+        _alp_handled_uids="${_alp_handled_uids}${_ouid} "
+        if [ "$_or" = "$_pr" ] && [ "$_oa" = "$_pa" ] && [ "$_obits" = "$_pbits" ]; then
+            continue
+        fi
+        if [ "$_or" = "$_pr" ] && [ "$_oa" = "$_pa" ]; then
+            _alias_xml_actions="${_alias_xml_actions}${_alias_xml_actions:+$_alp_nl}UPDATE_BITS${_alp_tab}${_px}${_alp_tab}${_py}${_alp_tab}${_pr}${_alp_tab}${_pa}${_alp_tab}${_pbits}${_alp_tab}${_ouid}${_alp_tab}${_oid8}"
+            continue
+        fi
+        # Address changed: check D10-4 references on old VIP; if referenced, block entire replacement.
+        _r_rc=0
+        _r_out=$(pfctx_vip_find_refs "$backup_xml_file" "$_ouid" "$_oa") || _r_rc=$?
+        if [ "$_r_rc" -ne 1 ]; then
+            _r_sum=$(_ctx_alias_refs_summary "$_r_out")
+            pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "ETH${_px}_ALIAS${_py}: cannot replace ${_oa} with ${_pa}; VIP is referenced (${_r_sum:-scan_error}) (alias_referenced)"
+            _alp_kept_addrs="${_alp_kept_addrs}${_oa} "
+            continue
+        fi
+        # Defer emitting DELETE until Step 5 verifies conflict-free ADD and generates new uniqid/id8.
+        _alp_replacements="${_alp_replacements}${_alp_replacements:+$_alp_nl}${_ox}${_alp_tab}${_oy}${_alp_tab}${_or}${_alp_tab}${_oa}${_alp_tab}${_obits}${_alp_tab}${_ouid}${_alp_tab}${_oid8}${_alp_tab}${_px}${_alp_tab}${_py}${_alp_tab}${_pr}${_alp_tab}${_pa}${_alp_tab}${_pbits}"
+    done <<EOF_ALP1
+$_alp_planned
+EOF_ALP1
+
+    # Step 3: Index-x change retag (unmatched planned alias vs absent old own VIP on same role+bucket+addr).
+    _alp_new_adds=""
+    while IFS="$_alp_tab" read -r _px _py _pb _pr _pa _pbits; do
+        [ -n "${_pa:-}" ] || continue
+        _rt_cnt=0; _rt_match=""
+        while IFS="$_alp_tab" read -r _ox _oy _ob _or _oa _obits _ouid _oid8; do
+            [ -n "${_ouid:-}" ] || continue
+            case "$_alp_handled_uids" in *" ${_ouid} "*) continue ;; esac
+            case "$_alp_keep_slots" in *" ${_ox}:${_oy}:${_ob} "*) continue ;; esac
+            if [ "$_or" = "$_pr" ] && [ "$_ob" = "$_pb" ] && [ "$_oa" = "$_pa" ]; then
+                _rt_cnt=$((_rt_cnt + 1))
+                _rt_match="${_ox}${_alp_tab}${_oy}${_alp_tab}${_ob}${_alp_tab}${_or}${_alp_tab}${_oa}${_alp_tab}${_obits}${_alp_tab}${_ouid}${_alp_tab}${_oid8}"
+            fi
+        done <<EOF_ALO2
+$_alias_own_lines
+EOF_ALO2
+        if [ "$_rt_cnt" -eq 1 ]; then
+            IFS="$_alp_tab" read -r _ox _oy _ob _or _oa _obits _ouid _oid8 <<EOF_ALRT
+$_rt_match
+EOF_ALRT
+            _alp_handled_uids="${_alp_handled_uids}${_ouid} "
+            _alias_xml_actions="${_alias_xml_actions}${_alias_xml_actions:+$_alp_nl}RETAG${_alp_tab}${_px}${_alp_tab}${_py}${_alp_tab}${_pr}${_alp_tab}${_pa}${_alp_tab}${_pbits}${_alp_tab}${_ouid}${_alp_tab}${_oid8}"
+        elif [ "$_rt_cnt" -gt 1 ]; then
+            pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "ETH${_px}_ALIAS${_py}: ambiguous index change for ${_pa} on ${_pr} (${_rt_cnt} matching old VIPs); leaving unchanged"
+            while IFS="$_alp_tab" read -r _ox _oy _ob _or _oa _obits _ouid _oid8; do
+                [ -n "${_ouid:-}" ] || continue
+                if [ "$_or" = "$_pr" ] && [ "$_ob" = "$_pb" ] && [ "$_oa" = "$_pa" ]; then
+                    _alp_handled_uids="${_alp_handled_uids}${_ouid} "
+                fi
+            done <<EOF_ALO3
+$_alias_own_lines
+EOF_ALO3
+        else
+            _alp_new_adds="${_alp_new_adds}${_alp_new_adds:+$_alp_nl}${_px}${_alp_tab}${_py}${_alp_tab}${_pb}${_alp_tab}${_pr}${_alp_tab}${_pa}${_alp_tab}${_pbits}"
+        fi
+    done <<EOF_ALP2
+$_alp_unmatched_plan
+EOF_ALP2
+
+    # Step 4: Remaining unmatched old own VIPs (only when NETWORK="YES") -> keep or DELETE.
+    if [ "${NETWORK:-}" = "YES" ]; then
+    while IFS="$_alp_tab" read -r _ox _oy _ob _or _oa _obits _ouid _oid8; do
+        [ -n "${_ouid:-}" ] || continue
+        case "$_alp_handled_uids" in *" ${_ouid} "*) continue ;; esac
+        case "$_alp_keep_slots" in
+            *" ${_ox}:${_oy}:${_ob} "*)
+                _alp_kept_addrs="${_alp_kept_addrs}${_oa} "
+                continue
+                ;;
+        esac
+        # Check parent NIC of _or: if absent on host, delete only if role met all 4 joint-removal conditions.
+        _o_joint_rm=0
+        case " ${_alias_absent_removable_roles:-} " in
+            *" ${_or} "*) _o_joint_rm=1 ;;
+        esac
+        _o_role_found=0
+        _o_if=""
+        if [ "$_o_joint_rm" -eq 0 ]; then
+            while IFS= read -r _al_ifl; do
+                [ -n "$_al_ifl" ] || continue
+                _al_ifl="${_al_ifl%"${PFCTX_FS}END"}"
+                _ir_r="${_al_ifl%%"$PFCTX_FS"*}"; _al_ifl="${_al_ifl#*"$PFCTX_FS"}"
+                if [ "$_ir_r" = "$_or" ]; then
+                    _o_role_found=1
+                    _o_if="${_al_ifl%%"$PFCTX_FS"*}"
+                    break
+                fi
+            done <<EOF_ALIF3
+$_alp_if_meta
+EOF_ALIF3
+            if [ "$_o_role_found" -eq 1 ] && [ -n "$_o_if" ] && ! pfctx_net_iface_exists "$_o_if"; then
+                pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "ETH${_ox}_ALIAS${_oy}: parent interface ${_o_if} (${_or}) is absent and removal conditions are not all met; keeping role and VIP ${_oa}"
+                _alp_kept_addrs="${_alp_kept_addrs}${_oa} "
+                continue
+            fi
+        fi
+        _r_rc=0
+        _r_out=$(pfctx_vip_find_refs "$backup_xml_file" "$_ouid" "$_oa") || _r_rc=$?
+        if [ "$_r_rc" -ne 1 ]; then
+            _r_sum=$(_ctx_alias_refs_summary "$_r_out")
+            case " ${_alias_unpinned_roles:-} " in
+                *" ${_or} "*)
+                    _ctx_alias_fail_if_unpinned "ETH${_ox}_ALIAS${_oy}: cannot remove ${_oa} on unpinned role ${_or} (${_r_sum:-scan_error})"
+                    return 0
+                    ;;
+            esac
+            pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "ETH${_ox}_ALIAS${_oy}: cannot remove ${_oa}; VIP is referenced (${_r_sum:-scan_error}) (alias_referenced)"
+            _alp_kept_addrs="${_alp_kept_addrs}${_oa} "
+            continue
+        fi
+        if [ "$_o_joint_rm" -eq 0 ] && [ "$_o_role_found" -eq 0 ]; then
+            pfctx_log "INFO" "ContextOnly" "OK" 0 "ETH${_ox}_ALIAS${_oy}: role ${_or} is missing from config.xml (dangling own VIP ${_oa}); removing unreferenced VIP"
+        fi
+        case "$_alp_ext_slots" in
+            *" ${_ox}:${_oy} "*)
+                pfctx_log "INFO" "ContextOnly" "OK" 0 "ETH${_ox}_ALIAS${_oy} marked EXTERNAL; removing own VIP ${_oa}"
+                ;;
+        esac
+        _alias_xml_actions="${_alias_xml_actions}${_alias_xml_actions:+$_alp_nl}DELETE${_alp_tab}${_ox}${_alp_tab}${_oy}${_alp_tab}${_or}${_alp_tab}${_oa}${_alp_tab}${_obits}${_alp_tab}${_ouid}${_alp_tab}${_oid8}"
+    done <<EOF_ALO4
+$_alias_own_lines
+EOF_ALO4
+    fi
+
+    # Step 5a: Atomic address replacements (emit DELETE + ADD together only after conflict check & id generation).
+    while IFS="$_alp_tab" read -r _ox _oy _or _oa _obits _ouid _oid8 _px _py _pr _pa _pbits; do
+        [ -n "${_ouid:-}" ] || continue
+        case "$_alp_kept_addrs" in
+            *" ${_pa} "*)
+                pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "ETH${_px}_ALIAS${_py}: replacement address ${_pa} conflicts with a kept VIP (alias_conflict); keeping ${_oa}"
+                _alp_kept_addrs="${_alp_kept_addrs}${_oa} "
+                continue
+                ;;
+        esac
+        if ! _ctx_alias_gen_ids; then
+            _alias_xml_actions=""
+            _ctx_alias_fail_if_unpinned "ETH${_px}_ALIAS${_py}: failed generating unique VIP id"
+            return 0
+        fi
+        _alias_xml_actions="${_alias_xml_actions}${_alias_xml_actions:+$_alp_nl}DELETE${_alp_tab}${_ox}${_alp_tab}${_oy}${_alp_tab}${_or}${_alp_tab}${_oa}${_alp_tab}${_obits}${_alp_tab}${_ouid}${_alp_tab}${_oid8}"
+        _alias_xml_actions="${_alias_xml_actions}${_alias_xml_actions:+$_alp_nl}ADD${_alp_tab}${_px}${_alp_tab}${_py}${_alp_tab}${_pr}${_alp_tab}${_pa}${_alp_tab}${_pbits}${_alp_tab}${_agi_uid}${_alp_tab}${_agi_id8}"
+    done <<EOF_ALREP
+$_alp_replacements
+EOF_ALREP
+
+    # Step 5b: Generate unique 13-hex uniqid and 8-hex id8 for new ADD actions.
+    while IFS="$_alp_tab" read -r _px _py _pb _pr _pa _pbits; do
+        [ -n "${_pa:-}" ] || continue
+        case "$_alp_kept_addrs" in
+            *" ${_pa} "*)
+                pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "ETH${_px}_ALIAS${_py}: address ${_pa} conflicts with a kept VIP (alias_conflict); skipping"
+                continue
+                ;;
+        esac
+        if ! _ctx_alias_gen_ids; then
+            _alias_xml_actions=""
+            _ctx_alias_fail_if_unpinned "ETH${_px}_ALIAS${_py}: failed generating unique VIP id"
+            return 0
+        fi
+        _alias_xml_actions="${_alias_xml_actions}${_alias_xml_actions:+$_alp_nl}ADD${_alp_tab}${_px}${_alp_tab}${_py}${_alp_tab}${_pr}${_alp_tab}${_pa}${_alp_tab}${_pbits}${_alp_tab}${_agi_uid}${_alp_tab}${_agi_id8}"
+    done <<EOF_ALP3
+$_alp_new_adds
+EOF_ALP3
+
+    # Preserve any own VIP scheduled for DELETE whose (role, address) is in $_alp_planned
+    # when no ADD/RETAG/UPDATE_BITS supplies it (e.g. blocked replacement or generator failure),
+    # excluding VIPs promoted to primary IPv4 ($_alias_promoted_uids).
+    if [ -n "${_alias_xml_actions:-}" ] && [ -n "${_alp_planned:-}" ]; then
+        _alp_plan_ra=" "
+        while IFS="$_alp_tab" read -r _px _py _pb _pr _pa _pbits; do
+            [ -n "${_pa:-}" ] && _alp_plan_ra="${_alp_plan_ra}${_pr}|${_pa} "
+        done <<EOF_ALPRA
+$_alp_planned
+EOF_ALPRA
+        _alp_add_ra=" "
+        while IFS="$_alp_tab" read -r _act _ax _ay _ar _aa _abits _auid _aid8; do
+            case "$_act" in
+                ADD|RETAG|UPDATE_BITS) _alp_add_ra="${_alp_add_ra}${_ar}|${_aa} " ;;
+            esac
+        done <<EOF_ALARA
+$_alias_xml_actions
+EOF_ALARA
+        _alp_filtered=""
+        while IFS="$_alp_tab" read -r _act _ax _ay _ar _aa _abits _auid _aid8; do
+            [ -n "${_act:-}" ] || continue
+            if [ "$_act" = "DELETE" ]; then
+                _is_prom=0
+                case " ${_alias_promoted_uids:-} " in *" ${_auid} "*) _is_prom=1 ;; esac
+                if [ "$_is_prom" -eq 0 ]; then
+                    case "$_alp_plan_ra" in
+                        *" ${_ar}|${_aa} "*)
+                            case "$_alp_add_ra" in
+                                *" ${_ar}|${_aa} "*) ;;
+                                *)
+                                    pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "ETH${_ax}_ALIAS${_ay}: keeping existing own VIP ${_aa} on ${_ar} because planned alias with same address was not added"
+                                    continue
+                                    ;;
+                            esac
+                            ;;
+                    esac
+                fi
+            fi
+            _alp_filtered="${_alp_filtered}${_alp_filtered:+$_alp_nl}${_act}${_alp_tab}${_ax}${_alp_tab}${_ay}${_alp_tab}${_ar}${_alp_tab}${_aa}${_alp_tab}${_abits}${_alp_tab}${_auid}${_alp_tab}${_aid8}"
+        done <<EOF_ALFIL
+$_alias_xml_actions
+EOF_ALFIL
+        _alias_xml_actions="$_alp_filtered"
+    fi
+
+    # Step 5c: Final duplicate-address guard (catches chain/partial-swap collisions where an ADD
+    # duplicates a surviving VIP or primary address); cancels alias actions cleanly.
+    if [ -n "${_alias_xml_actions:-}" ]; then
+        _alp_del_uids=" "
+        while IFS="$_alp_tab" read -r _act _ax _ay _ar _aa _abits _auid _aid8; do
+            [ "$_act" = "DELETE" ] && _alp_del_uids="${_alp_del_uids}${_auid} "
+        done <<EOF_ALDEL
+$_alias_xml_actions
+EOF_ALDEL
+        _alp_final_seen=" "
+        # All primary interface addresses (already in _alp_if_meta) + all foreign VIPs + surviving own VIPs.
+        while IFS= read -r _al_ifl; do
+            [ -n "$_al_ifl" ] || continue
+            _al_ifl="${_al_ifl%"${PFCTX_FS}END"}"
+            _al_ifl="${_al_ifl#*"$PFCTX_FS"}"
+            _al_ifl="${_al_ifl#*"$PFCTX_FS"}"
+            _al_ifl="${_al_ifl#*"$PFCTX_FS"}"
+            _f_ip4="${_al_ifl%%"$PFCTX_FS"*}"; _al_ifl="${_al_ifl#*"$PFCTX_FS"}"
+            _al_ifl="${_al_ifl#*"$PFCTX_FS"}"
+            _f_ip6="${_al_ifl%%"$PFCTX_FS"*}"
+            pfctx_net_valid_ipv4 "$_f_ip4" && _alp_final_seen="${_alp_final_seen}${_f_ip4} "
+            if [ -n "$_f_ip6" ]; then
+                _f_c6=$(pfctx_net_valid_alias_ipv6 "$_f_ip6" "any" 2>/dev/null | cut -f2 || true)
+                [ -n "$_f_c6" ] && _alp_final_seen="${_alp_final_seen}${_f_c6} "
+            fi
+        done <<EOF_ALFIF
+$_alp_if_meta
+EOF_ALFIF
+        while IFS= read -r _al_vl; do
+            [ -n "$_al_vl" ] || continue
+            _al_vl="${_al_vl%"${PFCTX_FS}END"}"
+            _fv_u="${_al_vl%%"$PFCTX_FS"*}"
+            _fv_s="${_al_vl#*"$PFCTX_FS"}"
+            [ -n "${_fv_s:-}" ] || continue
+            if [ -n "$_fv_u" ]; then
+                case "$_alp_del_uids" in *" ${_fv_u} "*) continue ;; esac
+            fi
+            if pfctx_net_valid_ipv4 "$_fv_s"; then
+                _alp_final_seen="${_alp_final_seen}${_fv_s} "
+            else
+                _fv_c6=$(pfctx_net_valid_alias_ipv6 "$_fv_s" "any" 2>/dev/null | cut -f2 || true)
+                [ -n "$_fv_c6" ] && _alp_final_seen="${_alp_final_seen}${_fv_c6} "
+            fi
+        done <<EOF_ALFV
+$_alp_all_vips
+EOF_ALFV
+        _alp_dup_addr=""
+        while IFS="$_alp_tab" read -r _act _ax _ay _ar _aa _abits _auid _aid8; do
+            [ "$_act" = "ADD" ] || continue
+            case "$_alp_final_seen" in
+                *" ${_aa} "*) _alp_dup_addr="$_aa"; break ;;
+                *) _alp_final_seen="${_alp_final_seen}${_aa} " ;;
+            esac
+        done <<EOF_ALFA
+$_alias_xml_actions
+EOF_ALFA
+        if [ -n "$_alp_dup_addr" ]; then
+            _alias_xml_actions=""
+            _ctx_alias_fail_if_unpinned "Planned alias actions would produce duplicate VIP address ${_alp_dup_addr}"
+            return 0
+        fi
+        # General slot-uniqueness invariant: at most one own VIP per (x, y, bucket) after all actions
+        # (excluding pre-existing duplicate slots in $_alp_dup_slots which are left untouched).
+        _alp_retag_uids=" "
+        while IFS="$_alp_tab" read -r _act _ax _ay _ar _aa _abits _auid _aid8; do
+            [ "$_act" = "RETAG" ] && _alp_retag_uids="${_alp_retag_uids}${_auid} "
+        done <<EOF_ALRTU
+$_alias_xml_actions
+EOF_ALRTU
+        _alp_final_slots=" "
+        while IFS="$_alp_tab" read -r _ox _oy _ob _or _oa _obits _ouid _oid8; do
+            [ -n "${_ouid:-}" ] || continue
+            case "$_alp_del_uids" in *" ${_ouid} "*) continue ;; esac
+            case "$_alp_retag_uids" in *" ${_ouid} "*) continue ;; esac
+            case "$_alp_dup_slots" in *" ${_ox}:${_oy}:${_ob} "*) continue ;; esac
+            _alp_final_slots="${_alp_final_slots}${_ox}:${_oy}:${_ob} "
+        done <<EOF_ALFSO
+$_alias_own_lines
+EOF_ALFSO
+        _alp_dup_slot=""
+        while IFS="$_alp_tab" read -r _act _ax _ay _ar _aa _abits _auid _aid8; do
+            [ "$_act" = "ADD" ] || [ "$_act" = "RETAG" ] || continue
+            case "$_aa" in
+                *:*) _fs_b=$(pfctx_net_valid_alias_ipv6 "$_aa" "any" 2>/dev/null | cut -f1 || echo "ipv6") ;;
+                *) _fs_b="ipv4" ;;
+            esac
+            _fs_k="${_ax}:${_ay}:${_fs_b}"
+            case "$_alp_final_slots" in
+                *" ${_fs_k} "*) _alp_dup_slot="$_fs_k"; break ;;
+                *) _alp_final_slots="${_alp_final_slots}${_fs_k} " ;;
+            esac
+        done <<EOF_ALFSA
+$_alias_xml_actions
+EOF_ALFSA
+        if [ -n "$_alp_dup_slot" ]; then
+            _alias_xml_actions=""
+            _ctx_alias_fail_if_unpinned "Planned alias actions would produce duplicate own VIP in slot ${_alp_dup_slot}"
+            return 0
+        fi
+    fi
+
+    # Step 6: Pre-write guard for unpinned roles: if an existing own VIP (not deleted; includes
+    # untouched, RETAG, UPDATE_BITS, excludes new ADD) remains on a role from _alias_unpinned_roles
+    # and that role moved to a different NIC (MAC comparison when both non-empty, else if) or was removed, refuse commit.
+    if [ -n "${_alias_unpinned_roles:-}" ]; then
+        _alp_del_uids=" "
+        while IFS="$_alp_tab" read -r _act _ax _ay _ar _aa _abits _auid _aid8; do
+            [ "$_act" = "DELETE" ] && _alp_del_uids="${_alp_del_uids}${_auid} "
+        done <<EOF_ALACT
+$_alias_xml_actions
+EOF_ALACT
+        _alp_rem_roles=" "
+        while IFS="$_alp_tab" read -r _ox _oy _ob _or _oa _obits _ouid _oid8; do
+            [ -n "${_ouid:-}" ] || continue
+            case "$_alp_del_uids" in
+                *" ${_ouid} "*) ;;
+                *) _alp_rem_roles="${_alp_rem_roles}${_or} " ;;
+            esac
+        done <<EOF_ALREM
+$_alias_own_lines
+EOF_ALREM
+        for _ur in $_alias_unpinned_roles; do
+            case "$_alp_rem_roles" in
+                *" ${_ur} "*) ;;
+                *) continue ;;
+            esac
+            _ur_oif=""; _ur_omac=""
+            if [ -n "${_xml_roles_meta:-}" ]; then
+                while IFS= read -r _url; do
+                    [ -n "$_url" ] || continue
+                    _url="${_url%"${PFCTX_FS}END"}"
+                    _urn="${_url%%"$PFCTX_FS"*}"; _urest="${_url#*"$PFCTX_FS"}"
+                    [ "$_urn" = "$_ur" ] || continue
+                    _ur_oif="${_urest%%"$PFCTX_FS"*}"
+                    _ur_omac=$(printf '%s' "${_urest#*"$PFCTX_FS"}" | tr -d "\"'[:space:]" | tr '[:upper:]' '[:lower:]')
+                    break
+                done <<EOF_UOM
+$_xml_roles_meta
+EOF_UOM
+            fi
+            _ur_cif=""; _ur_cmac=""; _ur_cfound=0
+            while IFS= read -r _al_ifl; do
+                [ -n "$_al_ifl" ] || continue
+                _al_ifl="${_al_ifl%"${PFCTX_FS}END"}"
+                _ir_r="${_al_ifl%%"$PFCTX_FS"*}"; _al_ifl="${_al_ifl#*"$PFCTX_FS"}"
+                [ "$_ir_r" = "$_ur" ] || continue
+                _ur_cfound=1
+                _ur_cif="${_al_ifl%%"$PFCTX_FS"*}"; _al_ifl="${_al_ifl#*"$PFCTX_FS"}"
+                _ur_cmac=$(printf '%s' "${_al_ifl%%"$PFCTX_FS"*}" | tr -d "\"'[:space:]" | tr '[:upper:]' '[:lower:]')
+                break
+            done <<EOF_UCM
+$_alp_if_meta
+EOF_UCM
+            _ur_moved=0
+            if [ "$_ur_cfound" -eq 0 ]; then
+                _ur_moved=1
+            elif [ -n "$_ur_omac" ] && [ -n "$_ur_cmac" ]; then
+                [ "$_ur_cmac" != "$_ur_omac" ] && _ur_moved=1
+            else
+                [ "$_ur_cif" != "$_ur_oif" ] && _ur_moved=1
+            fi
+            if [ "$_ur_moved" -eq 1 ]; then
+                _alias_xml_actions=""
+                _ctx_alias_fail_if_unpinned "Own VIP remains on unpinned role ${_ur} after role moved or was removed"
+                return 0
+            fi
+        done
+    fi
+    return 0
+}
+
+# Atomically stage all planned alias XML edits onto a temp copy of $backup_xml_file.
+# On any xml ed or validation failure, leaves $backup_xml_file untouched (no partial edits).
+# Uses: _alias_xml_actions, backup_xml_file. Returns: 0.
+_ctx_alias_xml_apply() {
+    [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ] || return 0
+    [ -n "${_alias_xml_actions:-}" ] || return 0
+    _axa_tab=$(printf '\t')
+    _axa_tmp=$(umask 077 && mktemp "${TMPDIR:-/tmp}/pfctx_alxml.XXXXXX" 2>/dev/null) || {
+        _ctx_alias_fail_if_unpinned "Failed creating temp file for alias XML staging"
+        return 0
+    }
+    if ! cp -p "$backup_xml_file" "$_axa_tmp" 2>/dev/null; then
+        rm -f "$_axa_tmp" 2>/dev/null || true
+        _ctx_alias_fail_if_unpinned "Failed copying $backup_xml_file for alias XML staging"
+        return 0
+    fi
+    _axa_ok=1
+    while IFS="$_axa_tab" read -r _act _ax _ay _ar _aa _abits _auid _aid8; do
+        [ -n "${_act:-}" ] || continue
+        case "$_act" in
+            DELETE)
+                if ! xml ed -L -d "/pfsense/virtualip/vip[uniqid='${_auid}']" "$_axa_tmp" >/dev/null 2>&1; then
+                    _axa_ok=0; break
+                fi
+                ;;
+            UPDATE_BITS)
+                if ! xml ed -L -u "/pfsense/virtualip/vip[uniqid='${_auid}']/subnet_bits" -v "$_abits" "$_axa_tmp" >/dev/null 2>&1; then
+                    _axa_ok=0; break
+                fi
+                ;;
+            RETAG)
+                if ! xml ed -L \
+                    -u "/pfsense/virtualip/vip[uniqid='${_auid}']/descr" -v "pfcontext ETH${_ax}_ALIAS${_ay} #${_aid8}" \
+                    -u "/pfsense/virtualip/vip[uniqid='${_auid}']/subnet_bits" -v "$_abits" \
+                    "$_axa_tmp" >/dev/null 2>&1; then
+                    _axa_ok=0; break
+                fi
+                ;;
+            ADD)
+                _axa_vc=$(pfctx_xml_count '/pfsense/virtualip' "$_axa_tmp") || { _axa_ok=0; break; }
+                if [ "$_axa_vc" -eq 0 ]; then
+                    if ! xml ed -L -s "/pfsense" -t elem -n "virtualip" -v "" "$_axa_tmp" >/dev/null 2>&1; then
+                        _axa_ok=0; break
+                    fi
+                fi
+                if ! xml ed -L \
+                    -s "/pfsense/virtualip" -t elem -n "vip" -v "" \
+                    -s "/pfsense/virtualip/vip[last()]" -t elem -n "mode" -v "ipalias" \
+                    -s "/pfsense/virtualip/vip[last()]" -t elem -n "interface" -v "$_ar" \
+                    -s "/pfsense/virtualip/vip[last()]" -t elem -n "uniqid" -v "$_auid" \
+                    -s "/pfsense/virtualip/vip[last()]" -t elem -n "descr" -v "pfcontext ETH${_ax}_ALIAS${_ay} #${_aid8}" \
+                    -s "/pfsense/virtualip/vip[last()]" -t elem -n "type" -v "single" \
+                    -s "/pfsense/virtualip/vip[last()]" -t elem -n "subnet_bits" -v "$_abits" \
+                    -s "/pfsense/virtualip/vip[last()]" -t elem -n "subnet" -v "$_aa" \
+                    "$_axa_tmp" >/dev/null 2>&1; then
+                    _axa_ok=0; break
+                fi
+                ;;
+        esac
+    done <<EOF_AXA
+$_alias_xml_actions
+EOF_AXA
+    if [ "$_axa_ok" -eq 1 ]; then
+        if ! pfctx_validate_xml "$_axa_tmp" || ! pfctx_own_vips "$_axa_tmp" >/dev/null; then
+            _axa_ok=0
+        fi
+    fi
+    if [ "$_axa_ok" -ne 1 ]; then
+        rm -f "$_axa_tmp" 2>/dev/null || true
+        _ctx_alias_fail_if_unpinned "Failed staging alias XML edits"
+        return 0
+    fi
+    if ! mv -f "$_axa_tmp" "$backup_xml_file" 2>/dev/null; then
+        rm -f "$_axa_tmp" 2>/dev/null || true
+        _ctx_alias_fail_if_unpinned "Failed replacing $backup_xml_file with staged alias XML"
+        return 0
+    fi
+    while IFS="$_axa_tab" read -r _act _ax _ay _ar _aa _abits _auid _aid8; do
+        [ -n "${_act:-}" ] || continue
+        case "$_act" in
+            ADD) _al_verb="added" ;;
+            DELETE) _al_verb="removed" ;;
+            *) _al_verb="updated" ;;
+        esac
+        pfctx_log "INFO" "ContextOnly" "CHANGED" 0 "Alias ETH${_ax}_ALIAS${_ay} (${_aa}/${_abits} on ${_ar}): ${_al_verb} in config.xml (applied on next reboot or interface reload)"
+    done <<EOF_AXL
+$_alias_xml_actions
+EOF_AXL
+    return 0
+}
+
 _ctx_br_xml_apply
 _ctx_br_rm_xml_apply
 _ctx_brf_xml_apply
+_ctx_alias_plan
+_ctx_alias_xml_apply
 # Early mode: the gateway that the WAN will really use (also an inherited one) must be enabled
 # and on-link for the planned WAN address; otherwise nothing is written.
 if [ "${_ctx_early:-0}" -eq 1 ] && [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ] \

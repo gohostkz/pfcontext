@@ -1489,3 +1489,332 @@ pfctx_resize_enqueue_event() {
         "$_prq_type" "$_prq_pid" "$_prq_reason" "$_prq_now")
     _pfctx_event_unique_write "$_prq_dir" "resize.ev" "$_prq_body"
 }
+
+# List pfcontext-owned IP Alias VIPs from a pfSense config.xml file.
+# A /pfsense/virtualip/vip element is owned iff all five conditions hold:
+#   1. <descr> matches "pfcontext ETH<x>_ALIAS<y> #<8hex>" (x in 0..50, y in 0..63, no leading zeros);
+#   2. <mode> is "ipalias" and <type> is "single";
+#   3. <uniqid> is 13 lowercase hex characters;
+#   4. <interface>, <subnet> (valid IPv4 or global/ULA IPv6), and <subnet_bits> are non-empty;
+#   5. child elements are strictly the 7 allowed leaf tags with no duplicates, extra tags, or control chars.
+# Args: $1 - path to config.xml (regular non-symlink file).
+# Output: one TAB-separated line per owned VIP on stdout:
+#   x<TAB>y<TAB>bucket(ipv4|ipv6_global|ipv6_ula)<TAB>role<TAB>address<TAB>bits<TAB>uniqid<TAB>id8
+# Returns: 0 if XML was read and parsed (output may be empty); 1 on missing xml/php/file or invalid XML.
+pfctx_own_vips() {
+    _pov_xml="${1:-}"
+    [ -n "$_pov_xml" ] && [ -f "$_pov_xml" ] && [ ! -L "$_pov_xml" ] && [ -r "$_pov_xml" ] || return 1
+    command -v xml >/dev/null 2>&1 || return 1
+    command -v php >/dev/null 2>&1 || return 1
+    _pov_pyx=$(xml pyx "$_pov_xml" 2>/dev/null) || return 1
+    _pov_rc=0
+    # shellcheck disable=SC2016 # Fixed PHP program; PYX stream is passed via stdin; exit 42 confirms full parse.
+    printf '%s\n' "$_pov_pyx" | php -r '
+        $unesc = function (string $s): string {
+            return preg_replace_callback("/\\\\(.)/", function ($m) {
+                if ($m[1] === "n") return "\n";
+                if ($m[1] === "t") return "\t";
+                if ($m[1] === "r") return "\r";
+                return $m[1];
+            }, $s);
+        };
+        $allowed = ["mode" => true, "interface" => true, "uniqid" => true, "descr" => true, "type" => true, "subnet" => true, "subnet_bits" => true];
+        $stack = [];
+        $rootSeen = false;
+        $inVip = false;
+        $vipOk = false;
+        $fields = [];
+        $curField = null;
+        $rawUid = "";
+        $inRawUid = false;
+        $uidCounts = [];
+        $cands = [];
+        while (($line = fgets(STDIN)) !== false) {
+            $line = rtrim($line, "\r\n");
+            if ($line === "") { continue; }
+            $kind = $line[0];
+            $rest = substr($line, 1);
+            if ($kind === "(") {
+                if (count($stack) === 0) {
+                    if ($rootSeen || $rest !== "pfsense") { exit(1); }
+                    $rootSeen = true;
+                }
+                $stack[] = $rest;
+                $d = count($stack);
+                if ($d === 3 && $stack[0] === "pfsense" && $stack[1] === "virtualip" && $stack[2] === "vip") {
+                    $inVip = true;
+                    $vipOk = true;
+                    $fields = [];
+                    $curField = null;
+                    $rawUid = "";
+                    $inRawUid = false;
+                } elseif ($inVip && $d === 4) {
+                    if ($rest === "uniqid") { $inRawUid = true; }
+                    if (!isset($allowed[$rest]) || isset($fields[$rest])) {
+                        $vipOk = false;
+                        $curField = null;
+                    } else {
+                        $fields[$rest] = "";
+                        $curField = $rest;
+                    }
+                } elseif ($inVip && $d > 4) {
+                    $vipOk = false;
+                }
+            } elseif ($kind === ")") {
+                $d = count($stack);
+                if ($d === 0) { exit(1); }
+                if ($inVip && $d === 4) {
+                    $curField = null;
+                    $inRawUid = false;
+                } elseif ($inVip && $d === 3) {
+                    $inVip = false;
+                    if ($rawUid !== "") {
+                        $uidCounts[$rawUid] = ($uidCounts[$rawUid] ?? 0) + 1;
+                    }
+                    if ($vipOk && count($fields) === 7) {
+                        $badCtrl = false;
+                        foreach ($fields as $v) {
+                            if (preg_match("/[\x00-\x1f\x7f]/", $v)) { $badCtrl = true; break; }
+                        }
+                        if (!$badCtrl && $fields["mode"] === "ipalias" && $fields["type"] === "single"
+                            && preg_match("/^[0-9a-f]{13}$/", $fields["uniqid"])
+                            && preg_match("/^pfcontext ETH(0|[1-9][0-9]*)_ALIAS(0|[1-9][0-9]*) #([0-9a-f]{8})$/", $fields["descr"], $m)
+                            && preg_match("/^[a-z][a-z0-9_]*$/", $fields["interface"])
+                            && preg_match("/^(0|[1-9][0-9]*)$/", $fields["subnet_bits"])) {
+                            $x = (int)$m[1];
+                            $y = (int)$m[2];
+                            $id8 = $m[3];
+                            $bi = (int)$fields["subnet_bits"];
+                            $bin = @inet_pton($fields["subnet"]);
+                            if ($x <= 50 && $y <= 63 && $bin !== false) {
+                                $canon = inet_ntop($bin);
+                                $bucket = "";
+                                if (strlen($bin) === 4 && $bi >= 1 && $bi <= 32) {
+                                    $bucket = "ipv4";
+                                } elseif (strlen($bin) === 16 && $bi >= 1 && $bi <= 128) {
+                                    $b0 = ord($bin[0]);
+                                    if (($b0 & 0xe0) === 0x20) {
+                                        $bucket = "ipv6_global";
+                                    } elseif (($b0 & 0xfe) === 0xfc) {
+                                        $bucket = "ipv6_ula";
+                                    }
+                                }
+                                if ($bucket !== "" && $canon !== false) {
+                                    $cands[] = [$fields["uniqid"], $x . "\t" . $y . "\t" . $bucket . "\t" . $fields["interface"] . "\t" . $canon . "\t" . $bi . "\t" . $fields["uniqid"] . "\t" . $id8];
+                                }
+                            }
+                        }
+                    }
+                }
+                array_pop($stack);
+            } elseif ($inVip && ($kind === "-" || $kind === "[")) {
+                $val = $unesc($rest);
+                $d = count($stack);
+                if ($d === 3) {
+                    if (trim($val) !== "") { $vipOk = false; }
+                } elseif ($d === 4) {
+                    if ($inRawUid) { $rawUid .= $val; }
+                    if ($curField !== null) { $fields[$curField] .= $val; }
+                }
+            }
+        }
+        if (!$rootSeen || count($stack) !== 0) { exit(1); }
+        foreach ($cands as $c) {
+            if (($uidCounts[$c[0]] ?? 0) === 1) {
+                echo $c[1] . "\n";
+            }
+        }
+        exit(42);
+    ' 2>/dev/null || _pov_rc=$?
+    [ "$_pov_rc" -eq 42 ]
+}
+
+# Scan config.xml (excluding the target <vip> and non-reference metadata/text elements) for
+# references to a VIP by object key (_vip<uniqid>) or canonical IPv4/IPv6 address.
+# Decodes base64-encoded custom_options/advanced nodes (e.g. pfSense unbound/custom_options),
+# splits on all characters invalid in IP/CIDR/port tokens (including ranges "-"), and refuses
+# to hide duplicate-<uniqid> VIPs. Never outputs XML content or node values, only type and path.
+# Args: $1 - path to config.xml, $2 - target VIP uniqid (13 hex), $3 - target VIP IP address.
+# Output: one TAB-separated line per matching path on stdout: "<uniqid|address><TAB><xpath>".
+# Returns: 0 if references exist; 1 if no references exist; 2 on error (caller must treat as referenced).
+pfctx_vip_find_refs() {
+    _pvr_xml="${1:-}"
+    _pvr_uid="${2:-}"
+    _pvr_addr="${3:-}"
+    [ -n "$_pvr_xml" ] && [ -f "$_pvr_xml" ] && [ ! -L "$_pvr_xml" ] && [ -r "$_pvr_xml" ] || return 2
+    [ -n "$_pvr_uid" ] && [ -n "$_pvr_addr" ] || return 2
+    command -v xml >/dev/null 2>&1 || return 2
+    command -v php >/dev/null 2>&1 || return 2
+    _pvr_pyx=$(xml pyx "$_pvr_xml" 2>/dev/null) || return 2
+    _pvr_rc=0
+    # shellcheck disable=SC2016 # Fixed PHP program; PYX on stdin, target args via --; exit 40=refs, 41=none.
+    printf '%s\n' "$_pvr_pyx" | php -r '
+        $uid = $argv[1] ?? "";
+        $addr = $argv[2] ?? "";
+        if (!preg_match("/^[0-9a-f]{13}$/", $uid)) { exit(2); }
+        $tbin = @inet_pton($addr);
+        if ($tbin === false) { exit(2); }
+        $isV4 = (strlen($tbin) === 4);
+        $unesc = function (string $s): string {
+            return preg_replace_callback("/\\\\(.)/", function ($m) {
+                if ($m[1] === "n") return "\n";
+                if ($m[1] === "t") return "\t";
+                if ($m[1] === "r") return "\r";
+                return $m[1];
+            }, $s);
+        };
+        $skip = [
+            "descr" => true, "revision" => true, "rrddata" => true,
+            "cert" => true, "ca" => true, "prv" => true, "crt" => true,
+            "sshdata" => true, "authorizedkeys" => true, "bcrypt-hash" => true,
+            "password" => true, "md5-hash" => true, "nt-hash" => true,
+            "time" => true, "lastchange" => true,
+        ];
+        $b64Tags = ["custom_options" => true, "advanced" => true];
+        $uidPat = "/(?:^|[^A-Za-z0-9_])_vip" . $uid . "(?=$|[^A-Za-z0-9_])/";
+        $hits = [];
+        $vipBuf = [];
+        $selfMatches = [];
+        $inVip = false;
+        $vipUidVal = "";
+        $inVipUid = false;
+        $scanPlain = function (string $text, string $xpath) use ($uidPat, $tbin, $isV4, &$hits, &$vipBuf, &$inVip) {
+            if ($text === "") { return; }
+            $dst = &$hits;
+            if ($inVip) { $dst = &$vipBuf; }
+            if (preg_match($uidPat, $text)) {
+                $dst["uniqid\t" . $xpath] = true;
+            }
+            $tokens = preg_split("/[^0-9A-Fa-f.:\/]+/", $text, -1, PREG_SPLIT_NO_EMPTY);
+            if ($tokens === false) { return; }
+            foreach ($tokens as $tok) {
+                $cand = trim($tok, ".");
+                if ($cand === "") { continue; }
+                $cand = preg_replace("/\/[0-9]{1,3}$/", "", $cand);
+                if ($isV4) {
+                    $cand = preg_replace("/:[0-9]{1,5}$/", "", $cand);
+                    $cand = rtrim($cand, ":");
+                } else {
+                    if (substr($cand, -1) === ":" && substr($cand, -2) !== "::") {
+                        $cand = substr($cand, 0, -1);
+                    }
+                }
+                if ($cand === "") { continue; }
+                $bin = @inet_pton($cand);
+                if ($bin !== false && $bin === $tbin) {
+                    $dst["address\t" . $xpath] = true;
+                    break;
+                }
+            }
+        };
+        $checkText = function (string $text, string $xpath, string $tag) use ($scanPlain, $b64Tags) {
+            if ($text === "") { return; }
+            $scanPlain($text, $xpath);
+            if (isset($b64Tags[$tag])) {
+                $compact = preg_replace("/\s+/", "", $text);
+                if ($compact !== "" && strlen($compact) % 4 === 0) {
+                    $dec = base64_decode($compact, true);
+                    if ($dec !== false && $dec !== "") {
+                        $scanPlain($dec, $xpath);
+                    }
+                }
+            }
+        };
+        $stack = [];
+        $paths = [];
+        $childCounts = [[]];
+        $skipDepth = 0;
+        $rootSeen = false;
+        $curText = "";
+        while (($line = fgets(STDIN)) !== false) {
+            $line = rtrim($line, "\r\n");
+            if ($line === "") { continue; }
+            $kind = $line[0];
+            $rest = substr($line, 1);
+            if ($kind === "(") {
+                $d = count($stack);
+                if ($skipDepth === 0 && $curText !== "" && $d > 0) {
+                    $checkText($curText, $paths[$d - 1], $stack[$d - 1]);
+                }
+                $curText = "";
+                if ($d === 0) {
+                    if ($rootSeen || $rest !== "pfsense") { exit(2); }
+                    $rootSeen = true;
+                }
+                $childCounts[$d][$rest] = ($childCounts[$d][$rest] ?? 0) + 1;
+                $idx = $childCounts[$d][$rest];
+                $parentPath = ($d === 0) ? "" : $paths[$d - 1];
+                $seg = ($d === 0) ? $rest : ($rest . "[" . $idx . "]");
+                $stack[] = $rest;
+                $paths[] = $parentPath . "/" . $seg;
+                $childCounts[] = [];
+                if ($skipDepth > 0 || isset($skip[$rest])) {
+                    $skipDepth++;
+                } elseif ($d === 2 && $stack[0] === "pfsense" && $stack[1] === "virtualip" && $rest === "vip") {
+                    $inVip = true;
+                    $vipBuf = [];
+                    $vipUidVal = "";
+                    $inVipUid = false;
+                } elseif ($inVip && $d === 3 && $rest === "uniqid") {
+                    $inVipUid = true;
+                    $vipUidVal = "";
+                }
+            } elseif ($kind === ")") {
+                $d = count($stack);
+                if ($d === 0) { exit(2); }
+                if ($skipDepth === 0 && $curText !== "") {
+                    $checkText($curText, $paths[$d - 1], $stack[$d - 1]);
+                }
+                $curText = "";
+                if ($skipDepth > 0) {
+                    $skipDepth--;
+                } elseif ($inVip && $d === 4 && $inVipUid) {
+                    $inVipUid = false;
+                } elseif ($inVip && $d === 3) {
+                    if ($vipUidVal === $uid) {
+                        $selfMatches[] = $vipBuf;
+                    } else {
+                        foreach ($vipBuf as $k => $v) { $hits[$k] = true; }
+                    }
+                    $inVip = false;
+                    $vipBuf = [];
+                }
+                array_pop($stack);
+                array_pop($paths);
+                array_pop($childCounts);
+            } elseif ($kind === "A") {
+                $d = count($stack);
+                if ($skipDepth === 0 && $d > 0) {
+                    $sp = strpos($rest, " ");
+                    if ($sp !== false) {
+                        $aname = substr($rest, 0, $sp);
+                        $aval = $unesc(substr($rest, $sp + 1));
+                        $checkText($aval, $paths[$d - 1] . "/@" . $aname, "");
+                    }
+                }
+            } elseif ($kind === "-" || $kind === "[") {
+                if ($skipDepth === 0) {
+                    $val = $unesc($rest);
+                    $curText .= $val;
+                    if ($inVipUid) { $vipUidVal .= $val; }
+                }
+            }
+        }
+        if (!$rootSeen || count($stack) !== 0) { exit(2); }
+        if (count($selfMatches) > 1) {
+            foreach ($selfMatches as $buf) {
+                foreach ($buf as $k => $v) { $hits[$k] = true; }
+            }
+        }
+        if (empty($hits)) { exit(41); }
+        foreach (array_keys($hits) as $line) {
+            echo $line . "\n";
+        }
+        exit(40);
+    ' -- "$_pvr_uid" "$_pvr_addr" 2>/dev/null || _pvr_rc=$?
+    case "$_pvr_rc" in
+        40) return 0 ;;
+        41) return 1 ;;
+        *) return 2 ;;
+    esac
+}

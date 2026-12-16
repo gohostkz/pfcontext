@@ -2,7 +2,11 @@
 
 Short history of pfcontext. Versions 0.4.02–0.4.26 were experimental development builds without customer installations; upgrade compatibility is guaranteed only starting from the first published stable release.
 
-## [Unreleased]
+## [0.8.0] - 2026-12-16
+- New context variables `ETHx_ALIASy_*` (OpenNebula NIC aliases, IPv4 and IPv6 global/ULA) write pfSense IP Alias virtual IPs into `config.xml`, in the early step and in the normal run. pfcontext does not configure them live: they work after a reboot, or earlier if pfSense itself reloads the interface. An alias belongs to the NIC with the index `x`; without a mask it takes the mask of the main address if it is in that subnet, otherwise it is refused. An invalid value keeps the previous address; an alias that left the context (or has `EXTERNAL` or `DETACH`) is removed. Nothing is replaced or removed while `config.xml` refers to the alias (one exception: an alias whose address becomes the main address of a NIC is removed, and only a reference to the virtual IP itself refuses that change), virtual IPs of the administrator are never changed, and a role with an alias does not move to another NIC (`CONTEXT.md` 3.7).
+- `iface-remap.sh` keeps the `optN` role of a missing NIC while it has an alias of pfcontext, on a device name that no NIC has; the next normal run removes the role together with its aliases when neither the NIC nor the aliases are in the context.
+- `pfcontext-golden-image --all` removes the aliases of pfcontext before the admin password and refuses on other virtual IPs and on aliases that `config.xml` refers to.
+- Documented what a `PASSWORD` over 72 bytes does: the early step still writes the network, the normal run stops before the password, SSH keys and `SSH_ENABLE`.
 - A short read of `context.sh` (fewer bytes than its size) is now unreadable: nothing from the context is applied and the run is retried. The same happens when the verified copy of `context.sh` is lost before it is sourced.
 
 ## [0.7.1] - 2026-12-14

@@ -1965,3 +1965,122 @@ pfctx_dns_verify_applied() {
     pfctx_log "ERROR" "net-state.sh" "ERROR" 1 "Post-reload DNS verification failed: $_pva_res does not match saved $_pva_xml"
     return 1
 }
+
+# List sorted unique (x y) alias slots declared across ETHx_ALIASy_* and ETHERNETx_ALIASy_*
+# variables in the current shell environment. Preserves gaps in y (OpenNebula ALIAS_ID);
+# ignores leading zeros and out-of-range indices (x in 0..50, y in 0..63).
+# Args: none. Output: one "<x> <y>" line per slot on stdout. Returns: 0.
+pfctx_ctx_alias_slots() {
+    set | awk -F= '
+        /^(ETH|ETHERNET)(0|[1-9][0-9]*)_ALIAS(0|[1-9][0-9]*)_[A-Za-z0-9_]+=/ {
+            k = $1
+            sub(/^(ETH|ETHERNET)/, "", k)
+            split(k, a, "_ALIAS")
+            x = a[1] + 0
+            sub(/_.*/, "", a[2])
+            y = a[2] + 0
+            if (x >= 0 && x <= 50 && y >= 0 && y <= 63) {
+                print x, y
+            }
+        }
+    ' | sort -n -k1,1 -k2,2 -u
+}
+
+# Validate that a string is a usable unicast IPv4 address for an interface alias.
+# Rejects 0.0.0.0/8, 127.0.0.0/8 (loopback), 169.254.0.0/16 (link-local),
+# 224.0.0.0/4 (multicast), 240.0.0.0/4 (reserved), and 255.255.255.255/32.
+# Args: $1 - candidate IPv4 address. Returns: 0 if valid, 1 otherwise.
+pfctx_net_valid_alias_ipv4() {
+    _pv4_ip="${1:-}"
+    pfctx_net_valid_ipv4 "$_pv4_ip" || return 1
+    _pv4_o1="${_pv4_ip%%.*}"
+    _pv4_rest="${_pv4_ip#*.}"
+    _pv4_o2="${_pv4_rest%%.*}"
+    [ "$_pv4_o1" -eq 0 ] && return 1
+    [ "$_pv4_o1" -eq 127 ] && return 1
+    [ "$_pv4_o1" -eq 169 ] && [ "$_pv4_o2" -eq 254 ] && return 1
+    [ "$_pv4_o1" -ge 224 ] && return 1
+    return 0
+}
+
+# Check whether IPv4 address $1 lies in the subnet defined by $2/$3 (prefix 1..32).
+# When $4 is "host" and prefix <= 30, also rejects the network and broadcast addresses.
+# Args: $1 - candidate IPv4, $2 - network or peer IPv4, $3 - prefix (1..32), $4 - optional "host".
+# Returns: 0 if inside subnet (and usable host when requested), 1 otherwise.
+pfctx_net_ipv4_in_subnet() {
+    _pns_ip="${1:-}"
+    _pns_net="${2:-}"
+    _pns_pf="${3:-}"
+    _pns_mode="${4:-}"
+    pfctx_net_valid_ipv4 "$_pns_ip" || return 1
+    pfctx_net_valid_ipv4 "$_pns_net" || return 1
+    case "$_pns_pf" in
+        ''|0*|*[!0-9]*) return 1 ;;
+    esac
+    [ "$_pns_pf" -ge 1 ] && [ "$_pns_pf" -le 32 ] || return 1
+    _pns_res=$(awk -v a="$_pns_ip" -v b="$_pns_net" -v p="$_pns_pf" -v m="$_pns_mode" 'BEGIN {
+        split(a, x, "."); split(b, y, ".")
+        sz = 2 ^ (32 - p)
+        ai = ((x[1] * 256 + x[2]) * 256 + x[3]) * 256 + x[4]
+        bi = ((y[1] * 256 + y[2]) * 256 + y[3]) * 256 + y[4]
+        net = int(bi / sz) * sz
+        bcast = net + sz - 1
+        if (int(ai / sz) != int(bi / sz)) { print 0; exit }
+        if (m == "host" && p <= 30 && (ai == net || ai == bcast)) { print 0; exit }
+        print 1
+    }')
+    [ "$_pns_res" = "1" ]
+}
+
+# Validate and canonicalize an IPv6 alias address (global 2000::/3 and ULA fc00::/7 only),
+# with optional scope filter ("any"|"global"|"ula") and optional parent subnet containment check.
+# Args: $1 - candidate IPv6, $2 - scope filter (default "any"),
+#   $3 - optional parent IPv6, $4 - optional parent prefix (1..128).
+# Output: "<bucket><TAB><canonical_ip6>" on stdout when rc=0 (bucket: ipv6_global|ipv6_ula).
+# Returns: 0 if valid, 1 if invalid/disallowed scope/outside parent subnet, 2 if php is unavailable.
+pfctx_net_valid_alias_ipv6() {
+    _pv6_ip="${1:-}"
+    _pv6_scope="${2:-any}"
+    _pv6_par="${3:-}"
+    _pv6_ppf="${4:-}"
+    command -v php >/dev/null 2>&1 || return 2
+    [ -n "$_pv6_ip" ] || return 1
+    # shellcheck disable=SC2016 # Fixed PHP program; data is passed via argv after --.
+    php -r '
+        $ip = $argv[1] ?? "";
+        $scope = $argv[2] ?? "any";
+        $par = $argv[3] ?? "";
+        $ppf = $argv[4] ?? "";
+        if ($ip === "" || strpos($ip, ":") === false) { exit(1); }
+        $bin = @inet_pton($ip);
+        if ($bin === false || strlen($bin) !== 16) { exit(1); }
+        $b0 = ord($bin[0]);
+        if (($b0 & 0xe0) === 0x20) {
+            $bucket = "ipv6_global";
+        } elseif (($b0 & 0xfe) === 0xfc) {
+            $bucket = "ipv6_ula";
+        } else {
+            exit(1);
+        }
+        if ($scope === "global" && $bucket !== "ipv6_global") { exit(1); }
+        if ($scope === "ula" && $bucket !== "ipv6_ula") { exit(1); }
+        if ($scope !== "any" && $scope !== "global" && $scope !== "ula") { exit(1); }
+        if ($par !== "" || $ppf !== "") {
+            if ($par === "" || !preg_match("/^(?:[1-9]|[1-9][0-9]|1[01][0-9]|12[0-8])$/", $ppf)) { exit(1); }
+            $pbin = @inet_pton($par);
+            if ($pbin === false || strlen($pbin) !== 16) { exit(1); }
+            $bits = (int)$ppf;
+            $full = intdiv($bits, 8);
+            $rem = $bits % 8;
+            if ($full > 0 && substr($bin, 0, $full) !== substr($pbin, 0, $full)) { exit(1); }
+            if ($rem > 0) {
+                $mask = (0xff << (8 - $rem)) & 0xff;
+                if ((ord($bin[$full]) & $mask) !== (ord($pbin[$full]) & $mask)) { exit(1); }
+            }
+        }
+        $canon = inet_ntop($bin);
+        if ($canon === false) { exit(1); }
+        echo $bucket . "\t" . $canon . "\n";
+        exit(0);
+    ' -- "$_pv6_ip" "$_pv6_scope" "$_pv6_par" "$_pv6_ppf" 2>/dev/null
+}

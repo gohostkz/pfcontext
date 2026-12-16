@@ -3647,6 +3647,217 @@ run_case 79 "libxml2 2.15: управляющий символ в выводе x
 run_case 80 "Мосты: холодная загрузка без карты участника - LAN и прочие роли по MAC, роль участника не занимает чужую карту" t80
 run_case 81 "Мосты: ручной участник без spoofmac остаётся как есть и не отменяет перенос LAN" t81
 
+# ---------------------------------------------------------------- 82-84: own VIP on a removed optN (stage 10)
+t82_xml() {
+    cat > "$xml_file" <<EOF
+<?xml version="1.0"?>
+<pfsense>
+  <system><hostname>pfsense-test</hostname><domain>localdomain</domain></system>
+  <interfaces>
+    <wan><descr>WAN</descr><enable/><if>vtnet0</if><spoofmac>02:00:00:00:00:11</spoofmac></wan>
+    <lan><descr>LAN</descr><enable/><if>vtnet1</if><spoofmac>02:00:00:00:00:22</spoofmac></lan>
+    <opt2><descr>OPT2</descr><enable/><if>re2</if><spoofmac>02:00:00:00:00:15</spoofmac></opt2>
+  </interfaces>
+  ${1:-}
+</pfsense>
+EOF
+}
+
+t82_own_vip() {
+    cat <<'EOF'
+  <virtualip>
+    <vip>
+      <mode>ipalias</mode>
+      <interface>opt2</interface>
+      <uniqid>abcdef0123456</uniqid>
+      <descr>pfcontext ETH3_ALIAS0 #0123abcd</descr>
+      <type>single</type>
+      <subnet>192.0.2.10</subnet>
+      <subnet_bits>24</subnet_bits>
+    </vip>
+  </virtualip>
+EOF
+}
+
+t82_foreign_vip() {
+    cat <<'EOF'
+  <virtualip>
+    <vip>
+      <mode>carp</mode>
+      <interface>opt2</interface>
+      <uniqid>abcdef0123456</uniqid>
+      <descr>pfcontext ETH3_ALIAS0 #0123abcd</descr>
+      <type>single</type>
+      <subnet>192.0.2.10</subnet>
+      <subnet_bits>24</subnet_bits>
+    </vip>
+  </virtualip>
+EOF
+}
+
+t82_nics() {
+    setup_sandbox "$1"
+    add_iface vtnet0 "02:00:00:00:00:11" UP "" "" ""
+    add_iface vtnet1 "02:00:00:00:00:22" UP "" "" ""
+    t40_ctx 11 22
+}
+
+# A vanished optN with an own VIP is kept and the skip is logged.
+t82() {
+    t82_nics t82 || return 1
+    t82_xml "$(t82_own_vip)"
+    _before=$(file_md5 "$xml_file")
+    t38_run || return 1
+    [ "$(file_md5 "$xml_file")" = "$_before" ] \
+        && [ "$(xcount '//interfaces/opt2' "$xml_file")" -eq 1 ] \
+        && [ "$(xcount '//virtualip/vip' "$xml_file")" -eq 1 ] \
+        && grep -q '\[WARN\].*\[iface-remap\].*own VIP.*opt2.*not removed' "$LOG"
+}
+
+# A foreign VIP and no VIP keep the previous removal behaviour.
+t83() {
+    t82_nics t83f || return 1
+    t82_xml "$(t82_foreign_vip)"
+    t38_run || return 1
+    [ "$(xcount '//interfaces/opt2' "$xml_file")" -eq 0 ] \
+        && [ "$(xcount '//virtualip/vip' "$xml_file")" -eq 1 ] \
+        && grep -q 'removed opt2' "$LOG" || return 1
+    t82_nics t83n || return 1
+    t82_xml ""
+    t38_run || return 1
+    [ "$(xcount '//interfaces/opt2' "$xml_file")" -eq 0 ] \
+        && grep -q 'removed opt2' "$LOG"
+}
+
+# An unreadable own VIP list (rc=1 or missing function) removes no role.
+t84() {
+    t82_nics t84rc || return 1
+    t82_xml "$(t82_own_vip)"
+    printf 'pfctx_own_vips() { return 1; }\n' >> "$d/modules/lock.sh"
+    t38_run || return 1
+    [ "$(xcount '//interfaces/opt2' "$xml_file")" -eq 1 ] \
+        && grep -q '\[WARN\].*\[iface-remap\].*cannot read own VIPs.*opt2.*not removed' "$LOG" || return 1
+    t82_nics t84missing || return 1
+    t82_xml "$(t82_own_vip)"
+    printf 'unset -f pfctx_own_vips 2>/dev/null || true\n' >> "$d/modules/lock.sh"
+    t38_run || return 1
+    [ "$(xcount '//interfaces/opt2' "$xml_file")" -eq 1 ] \
+        && grep -q '\[WARN\].*\[iface-remap\].*cannot read own VIPs.*opt2.*not removed' "$LOG"
+}
+
+run_case 82 "VIP: optN со своим VIP не удаляется при пропаже NIC, пропуск пишется в журнал" t82
+run_case 83 "VIP: чужой VIP и отсутствие VIP не меняют прежнее удаление optN" t83
+run_case 84 "VIP: ошибка чтения своих VIP не удаляет роли" t84
+
+# ---------------------------------------------------------------- 85-89: parked own-VIP roles (r2)
+t85_custom() {
+    cat > "$xml_file" <<EOF
+<?xml version="1.0"?>
+<pfsense>
+  <system><hostname>pfsense-test</hostname><domain>localdomain</domain></system>
+  <interfaces>
+$1
+  </interfaces>
+  ${2:-}
+</pfsense>
+EOF
+}
+
+t85_vip_on() {
+    cat <<EOF
+  <virtualip>
+    <vip>
+      <mode>ipalias</mode>
+      <interface>${1:-opt2}</interface>
+      <uniqid>abcdef0123456</uniqid>
+      <descr>pfcontext ETH3_ALIAS0 #0123abcd</descr>
+      <type>single</type>
+      <subnet>192.0.2.10</subnet>
+      <subnet_bits>24</subnet_bits>
+    </vip>
+  </virtualip>
+EOF
+}
+
+# (a) own VIP role (opt1, old vtnet1) parked; opt2 follows its MAC from vtnet2 to vtnet1.
+t85() {
+    setup_sandbox t85
+    add_iface vtnet0 "02:00:00:00:00:11" UP "" "" ""
+    add_iface vtnet1 "02:00:00:00:00:13" UP "" "" ""
+    t40_ctx 11 13
+    t85_custom '    <wan><descr>WAN</descr><enable/><if>vtnet0</if><spoofmac>02:00:00:00:00:11</spoofmac></wan>
+    <opt1><descr>OPT1</descr><enable/><if>vtnet1</if><spoofmac>02:00:00:00:00:12</spoofmac></opt1>
+    <opt2><descr>OPT2</descr><enable/><if>vtnet2</if><spoofmac>02:00:00:00:00:13</spoofmac></opt2>' "$(t85_vip_on opt1)"
+    t38_run || return 1
+    [ "$(t40_roles)" = "wan=vtnet0 opt1=vtnet2 opt2=vtnet1 " ] \
+        && [ "$(xcount '//virtualip/vip' "$xml_file")" -eq 1 ] \
+        && grep -q '\[WARN\].*\[iface-remap\].*own VIP.*opt1.*vtnet2' "$LOG"
+}
+
+# (b) own VIP role (opt1, old vtnet1) parked; LAN takes vtnet1, opt2 follows to vtnet2, opt1 to vtnet3.
+t86() {
+    setup_sandbox t86
+    add_iface vtnet0 "02:00:00:00:00:11" UP "" "" ""
+    add_iface vtnet1 "02:00:00:00:00:22" UP "" "" ""
+    add_iface vtnet2 "02:00:00:00:00:13" UP "" "" ""
+    t40_ctx 11 22 13
+    t85_custom '    <wan><descr>WAN</descr><enable/><if>vtnet0</if><spoofmac>02:00:00:00:00:11</spoofmac></wan>
+    <opt1><descr>OPT1</descr><enable/><if>vtnet1</if><spoofmac>02:00:00:00:00:12</spoofmac></opt1>
+    <lan><descr>LAN</descr><enable/><if>vtnet2</if><spoofmac>02:00:00:00:00:22</spoofmac></lan>
+    <opt2><descr>OPT2</descr><enable/><if>vtnet3</if><spoofmac>02:00:00:00:00:13</spoofmac></opt2>' "$(t85_vip_on opt1)"
+    t38_run || return 1
+    [ "$(t40_roles)" = "wan=vtnet0 opt1=vtnet3 lan=vtnet1 opt2=vtnet2 " ] \
+        && [ "$(xcount '//virtualip/vip' "$xml_file")" -eq 1 ] \
+        && grep -q '\[WARN\].*\[iface-remap\].*own VIP.*opt1.*vtnet3' "$LOG"
+}
+
+# (c) old device name is used by a NIC without a role: own VIP role moves to a free name.
+t87() {
+    setup_sandbox t87
+    add_iface vtnet0 "02:00:00:00:00:11" UP "" "" ""
+    add_iface vtnet1 "02:00:00:00:00:99" UP "" "" ""
+    t40_ctx 11 99
+    t85_custom '    <wan><descr>WAN</descr><enable/><if>vtnet0</if><spoofmac>02:00:00:00:00:11</spoofmac></wan>
+    <opt1><descr>OPT1</descr><enable/><if>vtnet1</if><spoofmac>02:00:00:00:00:12</spoofmac></opt1>' "$(t85_vip_on opt1)"
+    t38_run || return 1
+    [ "$(t40_roles)" = "wan=vtnet0 opt1=vtnet2 " ] \
+        && [ "$(xcount '//virtualip/vip' "$xml_file")" -eq 1 ] \
+        && grep -q '\[WARN\].*\[iface-remap\].*own VIP.*opt1.*vtnet2' "$LOG"
+}
+
+# No VIP: pfctx_own_vips is never called, so a broken/missing function does not block optN removal.
+t88() {
+    t82_nics t88 || return 1
+    t82_xml ""
+    printf 'unset -f pfctx_own_vips 2>/dev/null || true\n' >> "$d/modules/lock.sh"
+    t38_run || return 1
+    [ "$(xcount '//interfaces/opt2' "$xml_file")" -eq 0 ] \
+        && grep -q 'removed opt2' "$LOG" \
+        && ! grep -q 'cannot read own VIPs' "$LOG"
+}
+
+# VIP present + own VIP read error: the role is parked, other roles are repaired.
+t89() {
+    setup_sandbox t89
+    add_iface vtnet0 "02:00:00:00:00:11" UP "" "" ""
+    add_iface vtnet1 "02:00:00:00:00:13" UP "" "" ""
+    t40_ctx 11 13
+    t85_custom '    <wan><descr>WAN</descr><enable/><if>vtnet0</if><spoofmac>02:00:00:00:00:11</spoofmac></wan>
+    <opt1><descr>OPT1</descr><enable/><if>vtnet1</if><spoofmac>02:00:00:00:00:12</spoofmac></opt1>
+    <opt2><descr>OPT2</descr><enable/><if>vtnet2</if><spoofmac>02:00:00:00:00:13</spoofmac></opt2>' "$(t85_vip_on opt1)"
+    printf 'pfctx_own_vips() { return 1; }\n' >> "$d/modules/lock.sh"
+    t38_run || return 1
+    [ "$(t40_roles)" = "wan=vtnet0 opt1=vtnet2 opt2=vtnet1 " ] \
+        && [ "$(xcount '//virtualip/vip' "$xml_file")" -eq 1 ] \
+        && grep -q '\[WARN\].*\[iface-remap\].*cannot read own VIPs.*opt1.*vtnet2' "$LOG"
+}
+
+run_case 85 "VIP: opt1 со своим VIP пропал, opt2 vtnet2->vtnet1; opt1 паркуется на свободное имя" t85
+run_case 86 "VIP: тот же сдвиг с LAN; LAN занимает vtnet1, opt2 vtnet2, opt1 vtnet3" t86
+run_case 87 "VIP: старое имя opt1 занято NIC без роли; opt1 паркуется на свободное имя" t87
+run_case 88 "VIP: без VIP и без pfctx_own_vips optN удаляется как раньше" t88
+run_case 89 "VIP: есть VIP и ошибка чтения; opt1 паркуется, opt2 чинится" t89
+
 run_cases_wait
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]

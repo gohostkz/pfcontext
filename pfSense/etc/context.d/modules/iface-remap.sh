@@ -8,7 +8,9 @@
 #      role's <spoofmac>;
 #   2. removes an optN role of a NIC removed while the VM was off. Required: a physical
 #      device, descr "OPTN" (as written by pfcontext), and a <spoofmac> found neither on
-#      a NIC nor in the context disk, which must describe at least one present NIC.
+#      a NIC nor in the context disk, which must describe at least one present NIC. An optN
+#      with an own pfcontext VIP is never removed; if own VIPs cannot be read, no role is
+#      removed (a warning is logged in both cases).
 #   3. keeps a bridge member role whose NIC is missing (never removed: its bridge would keep a
 #      dangling member) and never puts it on a NIC with another MAC: it keeps its old device
 #      name while no device has it, otherwise it gets the first free name of the same driver.
@@ -30,6 +32,7 @@
 #   sync-conf.sh, xml (xmlstarlet), ifconfig.
 # Modified system files: /cf/conf/config.xml (atomic, under /tmp/config.lock),
 #   /cf/conf/backup/config.xml.*, /tmp/config.cache (removed), /var/log/context.log.
+#   Own VIPs are read through the shared pfctx_own_vips helper from lock.sh.
 # Side effects: no network or service changes.
 # =============================================================================
 
@@ -85,6 +88,29 @@ fi
 command -v xml >/dev/null 2>&1 || _ir_skip "xmlstarlet is not available"
 _ir_hash=$(pfctx_file_hash "$xml_file") || _ir_skip "cannot read $xml_file"
 pfctx_validate_xml "$xml_file" || _ir_skip "$xml_file is not a valid pfSense configuration"
+# Own VIPs protect their role from removal. First a cheap xml-only check: with no VIP at all the
+# helper is never called, so early boot does not depend on PHP for ordinary VMs. With VIPs a
+# helper failure leaves every role deletion disabled (fail closed); other roles are still repaired.
+_ir_own_vips_ok=0
+_ir_own_vip_roles=""
+_ir_vip_count=$(xml sel -t -v 'count(/pfsense/virtualip/vip)' "$xml_file" 2>/dev/null) || _ir_vip_count=""
+case "$_ir_vip_count" in
+    0)
+        _ir_own_vips_ok=1
+        ;;
+    ''|*[!0-9]*)
+        _ir_own_vips_ok=0
+        ;;
+    *)
+        if command -v pfctx_own_vips >/dev/null 2>&1; then
+            _ir_own_vips_raw=""
+            if _ir_own_vips_raw=$(pfctx_own_vips "$xml_file" 2>/dev/null); then
+                _ir_own_vips_ok=1
+                _ir_own_vip_roles=$(printf '%s\n' "$_ir_own_vips_raw" | awk -F '\t' 'NF >= 7 && $4 != "" { print $4 }')
+            fi
+        fi
+        ;;
+esac
 
 # Inventory "mac device" of physical NICs. "hwaddr" is printed when the current address
 # differs from the hardware one, so it takes precedence over "ether".
@@ -149,8 +175,9 @@ _ir_is_removable_role() {
 set --
 _ir_targets=""
 _ir_msg=""
-# Bridge members placed after all other roles, "role old mac" lines: mac is the MAC of a member
-# whose NIC is missing, or "-" for a member without spoofmac (its NIC is unknown).
+# Roles placed after all other roles, "role old mac reason" lines: mac is the MAC of a role
+# whose NIC is missing, or "-" for a bridge member without spoofmac (its NIC is unknown);
+# reason is empty for bridge members, "own_vip" or "read_error" for protected optN roles.
 _ir_parked=""
 for _ir_role in $_ir_roles; do
     _ir_old=$(xml sel -t -v "/pfsense/interfaces/${_ir_role}/if" "$xml_file" 2>/dev/null) || continue
@@ -176,12 +203,22 @@ for _ir_role in $_ir_roles; do
     fi
     if [ -n "$_ir_mac" ] && [ -z "$_ir_new" ] && _ir_is_removable_role "$_ir_role" \
         && _ir_gone_from_context "$_ir_mac"; then
-        if printf '%s\n' "$_ir_refs" | grep -qx "$_ir_old"; then
-            _ir_skip "$_ir_old of $_ir_role is also used by a VLAN, QinQ, LAGG or PPP entry"
+        if [ "$_ir_own_vips_ok" -ne 1 ]; then
+            _ir_parked="${_ir_parked}${_ir_role} ${_ir_old} ${_ir_mac} read_error
+"
+            continue
+        elif printf '%s\n' "$_ir_own_vip_roles" | grep -Fxq -- "$_ir_role"; then
+            _ir_parked="${_ir_parked}${_ir_role} ${_ir_old} ${_ir_mac} own_vip
+"
+            continue
+        else
+            if printf '%s\n' "$_ir_refs" | grep -qx "$_ir_old"; then
+                _ir_skip "$_ir_old of $_ir_role is also used by a VLAN, QinQ, LAGG or PPP entry"
+            fi
+            set -- "$@" -d "/pfsense/interfaces/${_ir_role}"
+            _ir_msg="${_ir_msg} removed ${_ir_role} (${_ir_old}, ${_ir_mac});"
+            continue
         fi
-        set -- "$@" -d "/pfsense/interfaces/${_ir_role}"
-        _ir_msg="${_ir_msg} removed ${_ir_role} (${_ir_old}, ${_ir_mac});"
-        continue
     fi
     _ir_targets="${_ir_targets}${_ir_new:-$_ir_old}
 "
@@ -193,14 +230,20 @@ for _ir_role in $_ir_roles; do
         _ir_msg="${_ir_msg} ${_ir_role}:${_ir_old}->${_ir_new}"
     fi
 done
-# Deferred bridge members. One whose NIC is missing keeps its device name unless a device or a
-# role has it now; one without spoofmac keeps it unless a role moved by MAC takes it. Otherwise
-# the member gets the first free name of the same driver (no device, no role, no VLAN/QinQ/LAGG/
-# PPP entry; units 0..63), so it is never bound to another NIC; without one, nothing is changed.
+# Deferred protected roles and bridge members. One whose NIC is missing keeps its device name
+# unless a device or a role has it now; one without spoofmac keeps it unless a role moved by MAC
+# takes it. Otherwise it gets the first free name of the same driver (no device, no role, no
+# VLAN/QinQ/LAGG/PPP entry; units 0..63), so it is never bound to another NIC; without one,
+# nothing is changed. Bridge member messages are kept exactly as before.
 _ir_all_ifs=""
 [ -z "$_ir_parked" ] || _ir_all_ifs=" $(ifconfig -l 2>/dev/null) "
-while read -r _ir_role _ir_old _ir_mac; do
+while read -r _ir_role _ir_old _ir_mac _ir_reason; do
     [ -n "$_ir_role" ] || continue
+    _ir_reason_txt=""
+    case "${_ir_reason:-}" in
+        own_vip) _ir_reason_txt="own VIP" ;;
+        read_error) _ir_reason_txt="cannot read own VIPs" ;;
+    esac
     _ir_to="$_ir_old"
     _ir_move=0
     if printf '%s' "$_ir_targets" | grep -qx "$_ir_old"; then
@@ -222,7 +265,11 @@ while read -r _ir_role _ir_old _ir_mac; do
             _ir_to="$_ir_c"
             break
         done
-        [ -n "$_ir_to" ] || _ir_skip "no free device name for bridge member ${_ir_role} (its name ${_ir_old} is taken)"
+        if [ -n "$_ir_reason_txt" ]; then
+            [ -n "$_ir_to" ] || _ir_skip "no free device name for ${_ir_reason_txt} role ${_ir_role} (its name ${_ir_old} is taken)"
+        else
+            [ -n "$_ir_to" ] || _ir_skip "no free device name for bridge member ${_ir_role} (its name ${_ir_old} is taken)"
+        fi
         if printf '%s\n' "$_ir_refs" | grep -qx "$_ir_old"; then
             _ir_skip "$_ir_old of $_ir_role is also used by a VLAN, QinQ, LAGG or PPP entry"
         fi
@@ -230,7 +277,14 @@ while read -r _ir_role _ir_old _ir_mac; do
     fi
     _ir_targets="${_ir_targets}${_ir_to}
 "
-    if [ "$_ir_mac" = "-" ]; then
+    if [ -n "$_ir_reason_txt" ]; then
+        if [ "$_ir_move" -eq 1 ]; then
+            _ir_msg="${_ir_msg} ${_ir_role}:${_ir_old}->${_ir_to} (${_ir_reason_txt})"
+            pfctx_log "WARN" "iface-remap" "CHANGED" 0 "${_ir_reason_txt}: ${_ir_role} (${_ir_old}, MAC ${_ir_mac}) is not removed; ${_ir_old} is now used by another role or device, so ${_ir_role} is moved to ${_ir_to}, which no NIC has (pfSense may ask to assign interfaces at the console)"
+        else
+            pfctx_log "WARN" "iface-remap" "SKIPPED" 0 "${_ir_reason_txt}: ${_ir_role} (${_ir_old}, MAC ${_ir_mac}) is not removed; the role is kept on ${_ir_old}, which no NIC has (pfSense may ask to assign interfaces at the console)"
+        fi
+    elif [ "$_ir_mac" = "-" ]; then
         if [ "$_ir_move" -eq 1 ]; then
             _ir_msg="${_ir_msg} ${_ir_role}:${_ir_old}->${_ir_to} (bridge member without spoofmac)"
             pfctx_log "WARN" "iface-remap" "CHANGED" 0 "Bridge member ${_ir_role} has no spoofmac, so its NIC is unknown; ${_ir_old} now belongs to a role moved by MAC, so ${_ir_role} is moved to ${_ir_to}, which no NIC has (pfSense may ask to assign interfaces at the console)"

@@ -28,7 +28,9 @@
 #   history, the logs of /var/log, pkg cache, pfcontext one-time state files,
 #   /etc/context.d/golden-image.manifest, the lines of removed own bridges in /etc/context.d/bridges
 #   and (--clean-backups) /cf/conf/backup/*. The own bridges BRIDGEn (pfcontext label and a
-#   confirmed record) are removed first, before the admin password; their member roles stay.
+#   confirmed record) and the own IP Alias VIPs of pfcontext are removed first, before the admin
+#   password; the bridge member roles and VIP roles stay. Foreign VIPs and own VIPs referenced in
+#   config.xml refuse --all before any change.
 #   The own bridge filtering tunables (sysctl items "pfcontext bridge filtering") go in the same
 #   write, also without an own bridge; the live sysctl values are not changed.
 # Never touched: webgui.cert.installed, sshkeys.installed, pfcontext.cert.hold,
@@ -98,8 +100,10 @@ Usage:
   pfcontext-golden-image --check          read-only readiness report
   pfcontext-golden-image --all [options]  FULL preparation, then power off:
         - first removes the own bridges BRIDGEn of pfcontext (refuses, changing
-          nothing, while the bridge or its role is referenced in config.xml)
-          and the own bridge filtering tunables of pfcontext in the same write
+          nothing, while the bridge or its role is referenced in config.xml),
+          the own bridge filtering tunables of pfcontext in the same write and
+          the own IP Alias VIPs of pfcontext (refuses on foreign VIPs or
+          references to an own VIP), before the admin password
         - replaces the admin password with an unstored random one (irreversible)
         - clears admin SSH keys, anonymizes the config revision, resets a
           disabled SNMP community, removes addresses, spoofmac, gateways,
@@ -275,7 +279,6 @@ gi_check_network() {
         "/pfsense/interfaces/*[ipaddr='pppoe' or ipaddr='pptp' or ipaddr='l2tp' or ipaddr='ppp' or starts-with(if,'pppoe') or starts-with(if,'ppp') or starts-with(if,'pptp') or starts-with(if,'l2tp')]|an interface uses a PPP-type connection (/pfsense/interfaces/*/ipaddr)" \
         "/pfsense/gateways/gateway_group|gateway groups refer to the gateways that are removed (/pfsense/gateways/gateway_group)" \
         "/pfsense/filter/rule[normalize-space(gateway)!='']|a firewall rule selects a gateway (/pfsense/filter/rule/gateway)" \
-        "/pfsense/virtualip/vip|virtual IPs keep addresses (/pfsense/virtualip/vip)" \
         "/pfsense/dhcpd/*[enable]|an enabled DHCP server depends on an interface address (/pfsense/dhcpd)" \
         "/pfsense/dhcpdv6/*[enable or (normalize-space(ramode)!='' and ramode!='disabled')]|an enabled DHCPv6 server or Router Advertisements depend on an interface address (/pfsense/dhcpdv6)"; do
         _gcn_xp="${_gcn_x%%|*}"
@@ -580,6 +583,129 @@ EOF_GRB
     return 0
 }
 
+# Report own IP Alias VIPs in an XML file and collect those that can be removed. Own VIPs without
+# references are removable; foreign VIPs and own VIPs with references refuse --all.
+# Args: $1 - XML file. Sets _gi_vip_own (TAB-separated rows from pfctx_own_vips), _gi_vip_names
+#   (" ETHx_ALIASy" labels), _gi_vip_cnt (removable own VIPs) and _gi_vip_fail (problems).
+# Output: gi_res lines. Returns: 0.
+gi_alias_scan() {
+    _gas_x="$1"
+    _gi_vip_own=""
+    _gi_vip_names=""
+    _gi_vip_cnt=0
+    _gi_vip_fail=0
+    _gas_total=""
+    if ! _gas_total=$(pfctx_xml_count '/pfsense/virtualip/vip' "$_gas_x"); then
+        gi_res FAIL "cannot read virtual IPs of $_gas_x"
+        _gi_vip_fail=$((_gi_vip_fail + 1))
+        return 0
+    fi
+    case "$_gas_total" in
+        ''|*[!0-9]*)
+            gi_res FAIL "cannot read virtual IPs of $_gas_x"
+            _gi_vip_fail=$((_gi_vip_fail + 1))
+            return 0 ;;
+    esac
+    if ! command -v pfctx_own_vips >/dev/null 2>&1; then
+        gi_res FAIL "cannot read virtual IPs of $_gas_x"
+        _gi_vip_fail=$((_gi_vip_fail + 1))
+        return 0
+    fi
+    _gas_own=""
+    if ! _gas_own=$(pfctx_own_vips "$_gas_x" 2>/dev/null); then
+        gi_res FAIL "cannot read virtual IPs of $_gas_x"
+        _gi_vip_fail=$((_gi_vip_fail + 1))
+        return 0
+    fi
+    _gas_own_n=$(printf '%s\n' "$_gas_own" | awk 'NF {n++} END {print n+0}')
+    if [ "$_gas_total" -gt "$_gas_own_n" ]; then
+        _gas_foreign=$((_gas_total - _gas_own_n))
+        gi_res FAIL "virtual IPs keep addresses (/pfsense/virtualip/vip): ${_gas_foreign}; it is not removed automatically, handle it first"
+        _gi_vip_fail=$((_gi_vip_fail + 1))
+    fi
+    while IFS="$(printf '\t')" read -r _gas_xn _gas_yn _gas_bucket _gas_role _gas_addr _gas_bits _gas_uid _gas_id8; do
+        [ -n "${_gas_uid:-}" ] || continue
+        _gas_label="ETH${_gas_xn}_ALIAS${_gas_yn}"
+        _gas_rrc=0
+        _gas_refs=$(pfctx_vip_find_refs "$_gas_x" "$_gas_uid" "$_gas_addr" 2>/dev/null) || _gas_rrc=$?
+        if [ "$_gas_rrc" -eq 1 ]; then
+            _gi_vip_cnt=$((_gi_vip_cnt + 1))
+            _gi_vip_own="${_gi_vip_own}${_gas_xn}	${_gas_yn}	${_gas_bucket}	${_gas_role}	${_gas_addr}	${_gas_bits}	${_gas_uid}	${_gas_id8}
+"
+            _gi_vip_names="${_gi_vip_names} ${_gas_label}"
+            gi_res INFO "own virtual IP ${_gas_label} (${_gas_bucket}, role ${_gas_role}) will be removed by --all before the admin password; the role and other settings stay"
+        elif [ "$_gas_rrc" -eq 0 ]; then
+            _gas_paths=$(printf '%s\n' "$_gas_refs" | awk -F '\t' 'NF >= 2 && $2 != "" {print $2}' \
+                | awk 'NF && !seen[$0]++' | paste -sd ',' - | sed 's/,/, /g')
+            if [ -z "$_gas_paths" ]; then
+                gi_res FAIL "cannot check references to own virtual IP ${_gas_label} in $_gas_x"
+            else
+                gi_res FAIL "own virtual IP ${_gas_label} (${_gas_bucket}, role ${_gas_role}) is still referenced in config.xml: ${_gas_paths}; remove the references first"
+            fi
+            _gi_vip_fail=$((_gi_vip_fail + 1))
+        else
+            gi_res FAIL "cannot check references to own virtual IP ${_gas_label} in $_gas_x"
+            _gi_vip_fail=$((_gi_vip_fail + 1))
+        fi
+    done <<EOF_GAS
+$_gas_own
+EOF_GAS
+    return 0
+}
+
+# Refuse --all before any change. Args: $1 - message. Never returns (exit 1).
+gi_alias_refuse() {
+    gi_err "$1; nothing was changed, the admin password is unchanged"
+    gi_log "ERROR" "golden-image" "ERROR" 1 "Own virtual IPs not removed: $1"
+    gi_cleanup
+    exit 1
+}
+
+# --all, before the admin password: remove the own IP Alias VIPs from a copy of config.xml
+# checked on the same generation that is committed. Only own uniqids are deleted (never a generic
+# //virtualip/vip XPath), then the edited XML is validated and committed atomically.
+# Args: none. Returns: 0 (removed or nothing to do); refuses or dies otherwise.
+gi_remove_aliases() {
+    [ "${_gi_vip_cnt:-0}" -gt 0 ] || return 0
+    _gra_work="${_gi_tmp_dir}/aliases.xml"
+    _gra_base=$(pfctx_file_hash "$xml_file") || gi_alias_refuse "cannot checksum $xml_file"
+    cp "$xml_file" "$_gra_work" 2>/dev/null || gi_alias_refuse "cannot copy $xml_file"
+    [ "$(pfctx_file_hash "$_gra_work")" = "$_gra_base" ] || gi_alias_refuse "config.xml changed while it was read"
+    _gra_scan="${_gi_tmp_dir}/aliases.scan"
+    gi_alias_scan "$_gra_work" > "$_gra_scan"
+    if [ "$_gi_vip_fail" -ne 0 ]; then
+        grep '^\[FAIL\]' "$_gra_scan"
+        gi_alias_refuse "the own virtual IPs cannot be removed (see above)"
+    fi
+    if [ "$_gi_vip_cnt" -eq 0 ]; then
+        rm -f "$_gra_work" "$_gra_scan"
+        return 0
+    fi
+    set --
+    while IFS="$(printf '\t')" read -r _gra_x _gra_y _gra_b _gra_role _gra_addr _gra_bits _gra_u _gra_id8; do
+        [ -n "${_gra_u:-}" ] || continue
+        set -- "$@" -d "/pfsense/virtualip/vip[uniqid='${_gra_u}']"
+    done <<EOF_GRA
+$_gi_vip_own
+EOF_GRA
+    xml ed -L "$@" "$_gra_work" 2>/dev/null || gi_alias_refuse "xml ed failed while removing the own virtual IPs"
+    pfctx_validate_xml "$_gra_work" || gi_alias_refuse "the edited configuration is not valid"
+    gi_hash_valid "$(gi_admin_hash "$_gra_work")" || gi_alias_refuse "the admin bcrypt-hash is missing or invalid"
+    _gra_after=$(pfctx_xml_count '/pfsense/virtualip/vip' "$_gra_work") || _gra_after=""
+    [ "$_gra_after" = "0" ] || gi_alias_refuse "post-write verification failed while removing the own virtual IPs"
+    _gra_rc=0
+    _cfg_commit_file "$_gra_work" "$_gra_base" || _gra_rc=$?
+    rm -f "$_gra_work" "$_gra_scan"
+    case "$_gra_rc" in
+        0) ;;
+        1) gi_alias_refuse "config.xml changed or could not be saved before the own virtual IPs were removed (commit state: ${XML_COMMIT_STATE:-unknown})" ;;
+        *) gi_die "the own virtual IPs were written but config.xml could not be verified (commit state: ${XML_COMMIT_STATE:-unknown}); the admin password is unchanged; run --check" ;;
+    esac
+    gi_res OK "removed ${_gi_vip_cnt} own virtual IP(s) from config.xml"
+    gi_log "INFO" "golden-image" "CHANGED" 0 "Own virtual IPs removed:${_gi_vip_names}"
+    return 0
+}
+
 # Decide which config.xml edits are pending. Sets _gi_do_ak, _gi_do_rev, _gi_do_snmp, _gi_do_net (0/1).
 gi_plan_xml() {
     _gi_do_ak=0
@@ -668,6 +794,7 @@ gi_checks() {
     gi_check_install_state
     gi_check_secrets
     gi_check_network
+    gi_alias_scan "$xml_file"
     gi_bridge_scan "$xml_file"
     gi_brf_scan "$xml_file"
     gi_check_clean_paths
@@ -1022,6 +1149,7 @@ gi_run_all() {
     fi
     [ -z "$_gi_br_names" ] || echo "Plan: first remove the own bridges${_gi_br_names} (bridge, bridge role and record line; the member roles stay), before the admin password"
     [ "${_gi_brf_cnt:-0}" = "0" ] || echo "Plan: remove the own bridge filtering tunables ('${_GI_BRF_DESCR}') in the same config.xml write; tunables of the admin stay"
+    [ "${_gi_vip_cnt:-0}" = "0" ] || echo "Plan: remove the own virtual IPs${_gi_vip_names} before the admin password"
     echo "Plan: remove addresses, spoofmac, gateways, static routes and DNS servers of physical roles; clear pfcontext one-time state, root history, pkg cache and admin SSH keys; anonymize the config revision; write the manifest; empty the logs of ${_gi_log_dir} and the context log"
     if [ "$K_BK" -eq 1 ]; then
         echo "Plan: delete the configuration backups next to config.xml (--clean-backups)"
@@ -1073,8 +1201,9 @@ gi_run_all() {
     fi
     gi_log "INFO" "golden-image" "OK" 0 "Preparation started (keep_admin_password=${K_PASS})"
 
-    # The first changing step: the own bridges, checked again on the generation that is written.
+    # The first changing steps: own bridges and own VIPs, checked again on the written generation.
     gi_remove_bridges
+    gi_remove_aliases
     if [ "$K_PASS" -eq 0 ]; then
         gi_reset_admin_password || gi_die "admin password replacement failed; config.xml was not changed"
     fi

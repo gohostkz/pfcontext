@@ -104,6 +104,7 @@ esac
 [ -n "$pw" ] || exit 1
 xml sel -t -v "count(//bridges/bridged)" "$PFCTX_XML_FILE" > "$MOCK_DIR/cp.bridges"
 xml sel -t -v "count(//sysctl/item)" "$PFCTX_XML_FILE" > "$MOCK_DIR/cp.items"
+xml sel -t -v "count(//virtualip/vip)" "$PFCTX_XML_FILE" > "$MOCK_DIR/cp.vips"
 cp "$PFCTX_XML_FILE" "$(dirname "$PFCTX_XML_FILE")/backup/config-cp.xml"
 xml ed -L -u "//user[name='admin']/bcrypt-hash" -v '$2y$10$ZZZZZZZZZZZZZZZZZZZZZuK5Rr4mAmKQmTfBu1eQXqJ0nYKPyU2eO' "$PFCTX_XML_FILE" || exit 1
 xml ed -L -u "/pfsense/revision/username" -v "(system)" -u "/pfsense/revision/description" -v "password changed" "$PFCTX_XML_FILE" || exit 1
@@ -552,37 +553,50 @@ t15() {
 
 # ---------------------------------------------------------------- 16
 # Busy run lock, resize lock or package transaction: exit 75/1 and nothing is changed.
-t16() {
-    mk_sandbox t16
+# The holder stays locked until the test kills it (upper bound 120 s); exec sleep leaves no
+# child sleep holding the lock descriptor after the kill.
+t16_hp=""
+t16_cleanup() {
+    if [ -n "${t16_hp:-}" ]; then
+        kill "$t16_hp" 2>/dev/null || true
+        wait "$t16_hp" 2>/dev/null || true
+        t16_hp=""
+    fi
+}
+t16_start_holder() {
+    # Args: lock file, fd, ready marker. Returns: 0 once the lock is held.
     ( . "$MODULES/lock.sh"
-      pfctx_flock_acquire "$S/run/l1" 0 9 _hold 0644 || exit 1
-      : > "$S/mock/held"
-      sleep 4 ) &
-    _hp=$!
+      pfctx_flock_acquire "$1" 0 "$2" _hold 0644 || exit 1
+      : > "$3"
+      exec sleep 120 ) &
+    t16_hp=$!
     _w=0
-    while [ ! -e "$S/mock/held" ] && [ "$_w" -lt 100 ]; do _w=$((_w + 1)); sleep 0.1 2>/dev/null || sleep 1; done
+    while [ ! -e "$3" ] && [ "$_w" -lt 100 ]; do _w=$((_w + 1)); sleep 0.1 2>/dev/null || sleep 1; done
+    [ -e "$3" ]
+}
+t16_stop_holder() {
+    t16_cleanup
+}
+t16() {
+    trap 't16_cleanup' EXIT
+    mk_sandbox t16
+    t16_start_holder "$S/run/l1" 9 "$S/mock/held" || return 1
     # Taken after the holder created its lock file: only what the refused run itself changes counts.
     _before=$(tree_sum)
     gi --all --yes --keep-admin-password
     _rc_run=$RC
     _after=$(tree_sum)
-    kill "$_hp" 2>/dev/null; wait "$_hp" 2>/dev/null
+    t16_stop_holder
     [ "$_rc_run" -eq 75 ] && grep -q 'run lock' "$OUT" && [ "$_before" = "$_after" ] || return 1
     mk_sandbox t16b
-    ( . "$MODULES/lock.sh"
-      pfctx_flock_acquire "$S/run/l2" 0 7 _hold 0644 || exit 1
-      : > "$S/mock/held"
-      sleep 4 ) &
-    _hp=$!
-    _w=0
-    while [ ! -e "$S/mock/held" ] && [ "$_w" -lt 100 ]; do _w=$((_w + 1)); sleep 0.1 2>/dev/null || sleep 1; done
+    t16_start_holder "$S/run/l2" 7 "$S/mock/held" || return 1
     # The refused run takes and releases the run lock first, which creates its (empty) file: not a state change.
     : > "$S/run/l1"
     _before=$(tree_sum)
     gi --all --yes --keep-admin-password
     _rc_rs=$RC
     _after=$(tree_sum)
-    kill "$_hp" 2>/dev/null; wait "$_hp" 2>/dev/null
+    t16_stop_holder
     [ "$_rc_rs" -eq 75 ] && grep -q 'resize lock' "$OUT" && [ -e "$S/state/firstboot" ] && [ "$(admin_hash)" = "$OLD_HASH" ] \
         && [ "$_before" = "$_after" ] || return 1
     # the run lock taken first was released again
@@ -1300,6 +1314,155 @@ t36() {
     done
 }
 
+# ---------------------------------------------------------------- 37-40: own virtual IPs (stage 10)
+V_OWN_DESCR='pfcontext ETH1_ALIAS0 #0123abcd'
+V_OWN_UNIQ='abcdef0123456'
+vip_count() { xml sel -t -v "count(//virtualip/vip)" "$S/conf/config.xml"; }
+vip_add_own() {
+    # Args: interface descr uniqid address subnet_bits (defaults: literal own IPv4 VIP).
+    _v_if="${1:-lan}"; _v_d="${2:-$V_OWN_DESCR}"; _v_u="${3:-$V_OWN_UNIQ}"
+    _v_ip="${4:-192.0.2.10}"; _v_b="${5:-24}"
+    [ "$(xml sel -t -v "count(/pfsense/virtualip)" "$S/conf/config.xml")" != 0 ] \
+        || xml ed -L -s /pfsense -t elem -n virtualip -v "" "$S/conf/config.xml"
+    xml ed -L -s /pfsense/virtualip -t elem -n vip -v "" \
+        -s '/pfsense/virtualip/vip[last()]' -t elem -n mode -v ipalias \
+        -s '/pfsense/virtualip/vip[last()]' -t elem -n interface -v "$_v_if" \
+        -s '/pfsense/virtualip/vip[last()]' -t elem -n uniqid -v "$_v_u" \
+        -s '/pfsense/virtualip/vip[last()]' -t elem -n descr -v "$_v_d" \
+        -s '/pfsense/virtualip/vip[last()]' -t elem -n type -v single \
+        -s '/pfsense/virtualip/vip[last()]' -t elem -n subnet -v "$_v_ip" \
+        -s '/pfsense/virtualip/vip[last()]' -t elem -n subnet_bits -v "$_v_b" "$S/conf/config.xml"
+}
+vip_add_foreign() {
+    # Args: variant: carp (wrong mode) or extra (own label but an extra <vhid> child).
+    [ "$(xml sel -t -v "count(/pfsense/virtualip)" "$S/conf/config.xml")" != 0 ] \
+        || xml ed -L -s /pfsense -t elem -n virtualip -v "" "$S/conf/config.xml"
+    _v_mode=ipalias; _v_descr=$V_OWN_DESCR; _v_uniq=$V_OWN_UNIQ; _v_extra=""
+    [ "${1:-carp}" = carp ] && { _v_mode=carp; _v_descr='my VIP'; }
+    if [ "${1:-carp}" = extra ]; then
+        _v_extra="-s /pfsense/virtualip/vip[last()] -t elem -n vhid -v 1"
+    fi
+    # shellcheck disable=SC2086 # _v_extra is an empty or fixed xml ed argument list.
+    xml ed -L -s /pfsense/virtualip -t elem -n vip -v "" \
+        -s '/pfsense/virtualip/vip[last()]' -t elem -n mode -v "$_v_mode" \
+        -s '/pfsense/virtualip/vip[last()]' -t elem -n interface -v lan \
+        -s '/pfsense/virtualip/vip[last()]' -t elem -n uniqid -v "$_v_uniq" \
+        -s '/pfsense/virtualip/vip[last()]' -t elem -n descr -v "$_v_descr" \
+        -s '/pfsense/virtualip/vip[last()]' -t elem -n type -v single \
+        -s '/pfsense/virtualip/vip[last()]' -t elem -n subnet -v 192.0.2.10 \
+        -s '/pfsense/virtualip/vip[last()]' -t elem -n subnet_bits -v 24 \
+        $_v_extra "$S/conf/config.xml"
+}
+vip_add_ref() {
+    case "$1" in
+        uniqid)
+            [ "$(xml sel -t -v "count(/pfsense/gateways)" "$S/conf/config.xml")" != 0 ] \
+                || xml ed -L -s /pfsense -t elem -n gateways -v "" "$S/conf/config.xml"
+            xml ed -L -s /pfsense/gateways -t elem -n gateway_group -v "" \
+                -s '/pfsense/gateways/gateway_group[last()]' -t elem -n item -v "gw|1|_vip$V_OWN_UNIQ" "$S/conf/config.xml" ;;
+        address)
+            [ "$(xml sel -t -v "count(/pfsense/filter)" "$S/conf/config.xml")" != 0 ] \
+                || xml ed -L -s /pfsense -t elem -n filter -v "" "$S/conf/config.xml"
+            xml ed -L -s /pfsense/filter -t elem -n rule -v "" \
+                -s '/pfsense/filter/rule[last()]' -t elem -n destination -v "" \
+                -s '/pfsense/filter/rule[last()]/destination' -t elem -n network -v 192.0.2.10 "$S/conf/config.xml" ;;
+    esac
+}
+
+# 37: own VIPs (IPv4 and IPv6) are reported as removable by --check and removed before the password.
+t37() {
+    mk_sandbox t37
+    vip_add_own lan "$V_OWN_DESCR" "$V_OWN_UNIQ" 192.0.2.10 24
+    vip_add_own wan 'pfcontext ETH2_ALIAS5 #89abcdef' 123456789abcd 2001:db8::10 64
+    _before=$(tree_sum)
+    gi --check
+    [ "$RC" -eq 0 ] && [ "$(grep -c 'own virtual IP' "$OUT")" = 2 ] \
+        && grep -q 'own virtual IP ETH1_ALIAS0.*will be removed' "$OUT" \
+        && grep -q 'own virtual IP ETH2_ALIAS5.*will be removed' "$OUT" \
+        && [ "$_before" = "$(tree_sum)" ] || { echo "check"; return 1; }
+    gi --all --yes --dry-run
+    [ "$RC" -eq 0 ] && grep -q 'Plan: remove the own virtual IP' "$OUT" \
+        && [ "$_before" = "$(tree_sum)" ] || { echo "dry"; return 1; }
+    gi --all --yes --no-poweroff
+    [ "$RC" -eq 0 ] || { echo "all rc=$RC"; cat "$OUT"; return 1; }
+    [ "$(vip_count)" = 0 ] && [ "$(cat "$S/mock/cp.vips")" = 0 ] \
+        && [ "$(xml sel -t -v "count(//interfaces/wan)" "$S/conf/config.xml")" = 1 ] \
+        && [ "$(admin_hash)" != "$OLD_HASH" ] \
+        && grep -q 'removed 2 own virtual IP' "$OUT" || { echo "removed"; return 1; }
+    gi --all --yes --no-poweroff --keep-admin-password
+    [ "$RC" -eq 0 ] && ! grep -q 'own virtual IP' "$OUT" && [ "$(vip_count)" = 0 ] || return 1
+}
+
+# 38: a foreign VIP (alone or next to an own VIP) refuses --check and --all before any change.
+t38() {
+    for _t38_c in carp extra mixed; do
+        mk_sandbox "t38_$_t38_c"
+        if [ "$_t38_c" = mixed ]; then
+            vip_add_own
+            vip_add_foreign carp
+        else
+            vip_add_foreign "$_t38_c"
+        fi
+        _before=$(tree_sum)
+        gi --check
+        [ "$RC" -eq 1 ] && grep -q 'handle it first' "$OUT" && [ "$_before" = "$(tree_sum)" ] || { echo "check: $_t38_c"; return 1; }
+        gi --all --yes --no-poweroff
+        [ "$RC" -eq 1 ] && grep -q 'handle it first' "$OUT" && [ "$_before" = "$(tree_sum)" ] \
+            && [ ! -e "$S/mock/cp.pwlen" ] && [ "$(admin_hash)" = "$OLD_HASH" ] || { echo "all: $_t38_c"; return 1; }
+    done
+}
+
+# 39: an own VIP with a uniqid or address reference refuses with paths and changes nothing.
+t39() {
+    for _t39_c in uniqid address; do
+        mk_sandbox "t39_$_t39_c"
+        vip_add_own
+        vip_add_ref "$_t39_c"
+        _before=$(tree_sum)
+        gi --check
+        [ "$RC" -eq 1 ] && grep -q 'own virtual IP ETH1_ALIAS0' "$OUT" \
+            && grep -q 'still referenced' "$OUT" && [ "$_before" = "$(tree_sum)" ] || { echo "check: $_t39_c"; return 1; }
+        case "$_t39_c" in
+            uniqid) grep -q 'gateway_group' "$OUT" || { echo "path: $_t39_c"; return 1; } ;;
+            address) grep -q 'destination.*network' "$OUT" || { echo "path: $_t39_c"; return 1; } ;;
+        esac
+        gi --all --yes --no-poweroff
+        [ "$RC" -eq 1 ] && grep -q 'still referenced' "$OUT" && [ "$_before" = "$(tree_sum)" ] \
+            && [ "$(vip_count)" = 1 ] && [ ! -e "$S/mock/cp.pwlen" ] \
+            && [ "$(admin_hash)" = "$OLD_HASH" ] || { echo "all: $_t39_c"; return 1; }
+    done
+}
+
+# 40: an error or a missing shared VIP function refuses --check and --all before any change.
+t40() {
+    for _t40_c in own_error refs_error missing_func; do
+        mk_sandbox "t40_$_t40_c"
+        mkdir -p "$S/modules"
+        cp "$MODULES/lock.sh" "$MODULES/sync-conf.sh" "$S/modules/"
+        case "$_t40_c" in
+            own_error)
+                printf 'pfctx_own_vips() { return 1; }\n' >> "$S/modules/lock.sh" ;;
+            refs_error)
+                vip_add_own
+                printf 'pfctx_vip_find_refs() { return 2; }\n' >> "$S/modules/lock.sh" ;;
+            missing_func)
+                printf 'unset -f pfctx_own_vips 2>/dev/null || true\n' >> "$S/modules/lock.sh" ;;
+        esac
+        export PFCTX_MODULES_DIR="$S/modules"
+        _before=$(tree_sum)
+        gi --check
+        [ "$RC" -eq 1 ] && [ "$_before" = "$(tree_sum)" ] || { echo "check: $_t40_c"; return 1; }
+        if [ "$_t40_c" = refs_error ]; then
+            grep -q 'cannot check references' "$OUT" || { echo "msg: $_t40_c"; return 1; }
+        else
+            grep -q 'cannot read virtual IPs' "$OUT" || { echo "msg: $_t40_c"; return 1; }
+        fi
+        gi --all --yes --no-poweroff
+        [ "$RC" -eq 1 ] && [ "$_before" = "$(tree_sum)" ] \
+            && [ ! -e "$S/mock/cp.pwlen" ] && [ "$(admin_hash)" = "$OLD_HASH" ] || { echo "all: $_t40_c"; return 1; }
+    done
+}
+
 run_case 1  "Без параметров и -h/--help: справка, код 0, ничего не меняется" t1
 run_case 2  "Неизвестные и конфликтующие параметры, модификаторы без --all: код 2" t2
 run_case 3  "--check на готовом шаблоне: код 0, только чтение, без секретов в выводе" t3
@@ -1336,6 +1499,10 @@ run_case 33 "Фильтрация моста: свои tunables удаляютс
 run_case 34 "Фильтрация моста: сироты без своего моста удаляются; только чужие - тишина; отказ по мосту ничего не меняет" t34
 run_case 35 "Фильтрация моста: строка descr одинакова в ContextOnly и pfcontext-golden-image" t35
 run_case 36 "Мосты: строка removing (удаление не закончено) или transit (замена карты не закончена) - отказ, запустить pfcontext один раз" t36
+run_case 37 "VIP: свои VIP удаляются до смены пароля; --check и dry-run показывают удаление, повтор идемпотентен" t37
+run_case 38 "VIP: чужой VIP (в том числе вместе со своим) - отказ, ничего не изменено" t38
+run_case 39 "VIP: свой VIP со ссылкой (uniqid или адрес) - отказ со списком путей, ничего не изменено" t39
+run_case 40 "VIP: ошибка или отсутствие общих функций - отказ, ничего не изменено" t40
 
 run_cases_wait
 
