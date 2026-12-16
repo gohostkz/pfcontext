@@ -70,7 +70,7 @@ Take the image after the power-off.
 1. Checks, summary and confirmation (type `RESET`, or `YES` with `--keep-admin-password`), then the run and resize locks.
 2. Removes the own bridges `BRIDGEn` of pfcontext (the bridge, its interface role, its record line and the bridge filtering tunables that pfcontext wrote; the member roles and tunables of the administrator stay; [CONTEXT.md](CONTEXT.md#36-bridges-bridgen)), then removes the own IP Alias VIPs of pfcontext (foreign VIPs and own VIPs still referenced in `config.xml` refuse before any change; [CONTEXT.md](CONTEXT.md#37-interface-aliases-ethx_aliasy_)), then replaces the `admin` password with an unstored random one (unless `--keep-admin-password`).
 3. One atomic `config.xml` commit: clears the `admin` SSH keys, anonymizes `revision/username` and `revision/description`, resets a disabled SNMP community to `public`, and removes what a clone gets from the context: on physical WAN/LAN/OPT roles the IPv4/IPv6 addresses, gateways (also `dhcp`/`dhcp6`) and `spoofmac`, all `gateways/gateway_item`, `defaultgw4/6`, `staticroutes/route` and `system/dnsserver`. The roles keep `if`, `descr` and `enable` (pfSense treats them as "None").
-4. Removes `/root/.ssh/authorized_keys`, the pfcontext one-time state (`firstboot`, `net.pid`, the apply and DNS pending markers, the event queue, the saved log level `/etc/context.d/loglevel`), the root shell history and the pkg cache.
+4. Removes `/root/.ssh/authorized_keys`, the pfcontext one-time state (`firstboot`, `net.pid`, the apply and DNS pending markers, the event queue, the saved log level `/etc/context.d/loglevel`), the cached addresses of physical roles (`/var/db/<if>_ip`, `_cacheip`, `_ipv6`, `_cacheipv6`; virtual interfaces and unrelated files stay) and `/cf/conf/rules.debug.old` (regular files only; symlinks are skipped with a warning), the root shell history and the pkg cache.
 5. Writes `/etc/context.d/golden-image.manifest` (`0600`: version, date, SHA-256 of the certificate and SSH public keys, `admin_password_reset`).
 6. Deletes the configuration backups (with `--clean-backups`), then empties the logs.
 7. Releases the locks and runs `shutdown -p now`.
@@ -81,7 +81,7 @@ Take the image after the power-off.
 - **Refused in step 2, nothing changed** (`--check` reports it too): `config.xml` references an own bridge `BRIDGEn` or its interface (rules, NAT, VLAN parent, groups, another bridge), LAN or WAN sits on a bridge device, or `config.xml` changes during the step. A bridge with the label but without a matching record is not removed (warning); one with an unconfirmed record stops the run until pfcontext has run once.
 - **Warned only:** NAT rules, aliases, static maps, host overrides and VLAN/bridge/LAGG entries that can hold addresses; configuration backups left in `/cf/conf/backup/`.
 - **Refused before the first change** (`--check` reports it too): `/var/log`, `/var/log/nginx` or the directory of `context.log` is a symlink; `context.log` has several hard links; `/cf/conf/backup` is a symlink or holds a symlink or a file with several hard links (also without `--clean-backups`).
-- A failed log emptying, rotated-copy removal or `--clean-backups` removal stops the run with an error and the VM is **not** powered off (a failed removal in step 4 and a failed `pkg clean` only warn).
+- A failed log emptying, rotated-copy removal, `--clean-backups` removal or removal of a non-regular/undeletable `/etc/context.d/loglevel` stops the run with an error and the VM is **not** powered off (other failed removals in step 4 and a failed `pkg clean` only warn).
 
 ### Clone requirements
 
@@ -91,7 +91,7 @@ Take the image after the power-off.
 
 ### Logs
 
-- **Logs are emptied (truncated, not deleted) as the last step:** `/var/log/context.log`, every `/var/log/*.log`, `/var/log/nginx/*.log`, `userlog`, `utx.log` and `utx.lastlogin`; rotated copies (`name.N`, `name.NN`, `name.NNN` with an optional `.bz2`, `.gz`, `.xz` or `.zst`) of these logs are deleted, also when the log itself is missing; other names stay. Other logs and rotated copies that are symlinks or have several hard links (and a symlinked `context.log`) are skipped with a warning. `dmesg.boot` is not touched.
+- **Logs are emptied (truncated, not deleted) as the last step:** `/var/log/context.log`, every `/var/log/*.log`, `/var/log/nginx/*.log`, `userlog`, `utx.log` and `utx.lastlogin`. Rotated copies (`name.N`, `name.NN`, `name.NNN` with an optional `.bz2`, `.gz`, `.xz` or `.zst`) of all of them are deleted, also when the log itself is missing. Other names stay. Other logs and rotated copies that are symlinks or have several hard links (and a symlinked `context.log`) are skipped with a warning. `dmesg.boot` is not touched.
 
 ### Exit codes and checking a clone
 

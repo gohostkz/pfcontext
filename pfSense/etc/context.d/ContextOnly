@@ -262,6 +262,7 @@ PFCTX_ERROR_CLASS="${PFCTX_ERROR_CLASS:-}"
 PFCTX_ERROR_REASON="${PFCTX_ERROR_REASON:-}"
 PFCTX_FIRSTBOOT_FLAG="${PFCTX_FIRSTBOOT_FLAG:-/etc/context.d/firstboot}"
 FIRSTBOOT_FLAG="$PFCTX_FIRSTBOOT_FLAG"
+PFCTX_GOLDEN_MANIFEST="${PFCTX_GOLDEN_MANIFEST:-$(dirname -- "$PFCTX_FIRSTBOOT_FLAG")/golden-image.manifest}"
 PFCTX_PKG_BUSY_FILE="${PFCTX_PKG_BUSY_FILE:-/var/run/pfcontext.pkg.busy}"
 PFCTX_RESIZE_LOCK="${PFCTX_RESIZE_LOCK:-/var/run/pfcontext.resize.lock}"
 # Present while pfSense boots (created by /etc/pfSense-rc, removed by rc.bootup).
@@ -1015,7 +1016,7 @@ readonly _pfctx_ctl_vars="
   PATH TMPDIR CONTEXT_MOUNT CONTEXT_DEV CONTEXT_FILE xml_file backup_xml_file XML_BASELINE_FILE
   XML_BASELINE_HASH XML_BASELINE_TRACKED PASSWORD_SYNC_FAILED XML_SYNC_FAILED CONTEXT_ERROR XML_COMMIT_STATE
   LOG PFCTX_LOG PFCTX_LOG_DEBUG PFCTX_LOGLEVEL_FILE PFCTX_BRIDGES_FILE PFCTX_IFCONFIG_BIN PID PFCTX_CONFIG_LOCK PFCTX_LOCK_TIMEOUT PFCTX_CONFIG_CACHE PFCTX_FORCE_CHOWN
-  AUTHORIZED_KEYS_FILE PFCTX_PF_PID_FILE PFCTX_SSHD_PID PFCTX_FIRSTBOOT_FLAG FIRSTBOOT_FLAG PFCTX_BOOT_ID
+  AUTHORIZED_KEYS_FILE PFCTX_PF_PID_FILE PFCTX_SSHD_PID PFCTX_FIRSTBOOT_FLAG FIRSTBOOT_FLAG PFCTX_GOLDEN_MANIFEST PFCTX_BOOT_ID
   PFCTX_PKG_BUSY_FILE PFCTX_BOOTING_FILE PFCTX_RESIZE_LOCK PFCTX_RESOLV_CONF PFCTX_VAR_ETC_DIR
   PFCTX_MAX_DNS_SERVERS PFCTX_PFSENSE_INC_DIR PFCTX_DNS_RELOAD_CMD PFCTX_DNS_PHP_BIN PFCTX_DNS_PENDING_FILE
   PFCTX_APPLY_PENDING_FILE PFCTX_BACKUP_KEEP PFCTX_REQUIRE_DNS_RELOAD RC_RELOAD_DNS PFCTX_DNS_LIST
@@ -1508,6 +1509,7 @@ _alias_ctx_slots=""
 _alias_pinned_roles=""
 _alias_pinned_meta=""
 _alias_absent_removable_roles=""
+_alias_absent_keep_reasons=""
 _alias_unpinned_roles=""
 _alias_promoted_uids=""
 _alias_keep_uids=""
@@ -2678,6 +2680,7 @@ _ctx_alias_scan_xml() {
     _alias_pinned_roles=""
     _alias_pinned_meta=""
     _alias_absent_removable_roles=""
+    _alias_absent_keep_reasons=""
     _alias_unpinned_roles=""
     _alias_promoted_uids=""
     _alias_keep_uids=""
@@ -2732,15 +2735,23 @@ EOF_ARMETA
         fi
         # Check if all own VIPs on $_ar are in State 1 (absent) with no references.
         _ar_all_rm=1
+        _ar_rm_reason=""
         while IFS="$_asx_tab" read -r _ax _ay _ab _ar2 _aa _abits _auid _aid8; do
             [ "$_ar2" = "$_ar" ] || continue
             case "$_asx_dup_slots" in
-                *" ${_ax}:${_ay}:${_ab} "*) _ar_all_rm=0; break ;;
+                *" ${_ax}:${_ay}:${_ab} "*) _ar_all_rm=0; _ar_rm_reason="duplicate_slot"; break ;;
             esac
             if _ctx_alias_slot_is_absent "$_ax" "$_ay" "$_ab"; then
                 _asx_rrc=0
                 pfctx_vip_find_refs "$backup_xml_file" "$_auid" "$_aa" >/dev/null || _asx_rrc=$?
                 [ "$_asx_rrc" -eq 1 ] && continue
+                if [ "$_asx_rrc" -eq 0 ]; then
+                    _ar_rm_reason="vip_referenced"
+                else
+                    _ar_rm_reason="vip_ref_scan_error"
+                fi
+            else
+                _ar_rm_reason="vip_in_context"
             fi
             _ar_all_rm=0
             break
@@ -2748,32 +2759,38 @@ EOF_ARMETA
 $_alias_own_lines
 EOF_ASX
         if [ -n "$_ar_if" ] && ! pfctx_net_iface_exists "$_ar_if"; then
-            # Contract clarification 1: when NIC is absent on host, remove optN and its own VIP(s)
-            # together ONLY if all 4 conditions hold: (1) NETWORK=YES, (2) optN MAC absent from
-            # host and context, (3) all own VIPs on role in State 1 without refs, (4) no foreign VIP on role.
-            _ar_joint_ok=1
-            # In --early mode, keep the role and VIP intact so WAN/LAN still apply cleanly;
-            # the subsequent normal run performs the joint optN + VIP removal.
-            [ "${_ctx_early:-0}" -eq 0 ] && [ "${NETWORK:-}" = "YES" ] && [ "$_ar_all_rm" -eq 1 ] || _ar_joint_ok=0
-            if [ "$_ar_joint_ok" -eq 1 ]; then
-                if ! _ctx_is_opt_role "$_ar" || [ -z "$_ar_mac" ]; then
-                    _ar_joint_ok=0
-                else
-                    case " ${_ctx_all_macs:-} " in
-                        *" $_ar_mac "*) _ar_joint_ok=0 ;;
-                    esac
-                fi
+            # Contract clarification 1 + issue #5: when NIC is absent on host, remove optN or lan
+            # (never wan) and its own VIP(s) together ONLY if all 4 conditions hold: (1) NETWORK=YES,
+            # (2) role MAC absent from host and context, (3) all own VIPs on role in State 1 without
+            # refs, (4) no foreign VIP on role. In --early mode nothing is removed.
+            _ar_keep_reason=""
+            if [ "${_ctx_early:-0}" -ne 0 ]; then
+                _ar_keep_reason="early_mode"
+            elif [ "$_ar" != "lan" ] && ! _ctx_is_opt_role "$_ar"; then
+                _ar_keep_reason="role_not_removable"
+            elif [ "${NETWORK:-}" != "YES" ]; then
+                _ar_keep_reason="network_disabled"
+            elif [ -z "$_ar_mac" ]; then
+                _ar_keep_reason="empty_spoofmac"
+            else
+                case " ${_ctx_all_macs:-} " in
+                    *" $_ar_mac "*) _ar_keep_reason="mac_in_context" ;;
+                esac
             fi
-            if [ "$_ar_joint_ok" -eq 1 ]; then
+            if [ -z "$_ar_keep_reason" ] && [ "$_ar_all_rm" -ne 1 ]; then
+                _ar_keep_reason="${_ar_rm_reason:-vip_not_removable}"
+            fi
+            if [ -z "$_ar_keep_reason" ]; then
                 _ar_tot_v=$(pfctx_xml_count "/pfsense/virtualip/vip[interface='${_ar}']" "$backup_xml_file" || echo 999)
                 _ar_own_v=$(printf '%s\n' "$_alias_own_lines" | awk -F '\t' -v r="$_ar" '$4==r {c++} END{print c+0}')
-                [ "$_ar_tot_v" -eq "$_ar_own_v" ] || _ar_joint_ok=0
+                [ "$_ar_tot_v" -eq "$_ar_own_v" ] || _ar_keep_reason="foreign_vip_present"
             fi
-            if [ "$_ar_joint_ok" -eq 1 ]; then
+            if [ -z "$_ar_keep_reason" ]; then
                 _alias_absent_removable_roles="${_alias_absent_removable_roles}${_alias_absent_removable_roles:+ }${_ar}"
                 _alias_unpinned_roles="${_alias_unpinned_roles}${_alias_unpinned_roles:+ }${_ar}"
             else
                 _ctx_alias_pin_role "$_ar"
+                _alias_absent_keep_reasons="${_alias_absent_keep_reasons}${_alias_absent_keep_reasons:+ }${_ar}|${_ar_keep_reason}"
             fi
         else
             if [ "$_ar_all_rm" -eq 1 ]; then
@@ -2988,6 +3005,8 @@ EOF
         _ctx_alias_scan_xml
         _managed_xml_roles=""
         _unmanaged_roles=""
+        _orphaned_roles=""
+        _orphaned_roles_meta=""
         _orig_wan_mac=""
         _orig_wan_if=""
         _orig_lan_mac=""
@@ -3034,7 +3053,25 @@ EOF
                             ;;
                     esac
                 else
-                    _unmanaged_roles="${_unmanaged_roles}${_unmanaged_roles:+ }${_xr}"
+                    _xr_orph=0
+                    if [ "$_xr_br_res" -eq 0 ] && [ -n "$_xr_if" ] && [ -z "$_xr_mac" ] \
+                        && ! pfctx_net_is_virtual_iface "$_xr_if" && ! pfctx_net_iface_exists "$_xr_if"; then
+                        case "$_xr" in
+                            wan|lan) _xr_orph=1 ;;
+                            *) _ctx_is_opt_role "$_xr" && _xr_orph=1 ;;
+                        esac
+                        if [ "$_xr_orph" -eq 1 ]; then
+                            case " ${_alias_pinned_roles:-} " in
+                                *" $_xr "*) _xr_orph=0 ;;
+                            esac
+                        fi
+                    fi
+                    if [ "$_xr_orph" -eq 1 ]; then
+                        _orphaned_roles="${_orphaned_roles}${_orphaned_roles:+ }${_xr}"
+                        _orphaned_roles_meta="${_orphaned_roles_meta}${_orphaned_roles_meta:+ }${_xr}|${_xr_if}"
+                    else
+                        _unmanaged_roles="${_unmanaged_roles}${_unmanaged_roles:+ }${_xr}"
+                    fi
                 fi
             done <<EOF
 $_xml_roles_meta
@@ -3111,13 +3148,21 @@ EOF
         # Reserve pinned optN roles in _ctx_kept_roles (not _ctx_reserved_opts) so _ctx_alloc_opt
         # still lets the owner NIC keep its own previous optN from _ctx_kept_opts when TYPE is omitted,
         # while automatic allocation for any other NIC skips every pinned optN.
-        for _apr_r in $_alias_pinned_roles; do
+        for _apr_r in $_alias_pinned_roles $_orphaned_roles; do
             if _ctx_is_opt_role "$_apr_r"; then
                 _ctx_kept_roles="${_ctx_kept_roles}${_ctx_kept_roles:+ }${_apr_r}"
             fi
         done
+        _ctx_explicit_claimed_roles=""
+        if [ -n "$_ctx_wan_if_idx" ]; then _ctx_explicit_claimed_roles="wan"; fi
+        if [ -n "$_ctx_lan_if_idx" ]; then _ctx_explicit_claimed_roles="${_ctx_explicit_claimed_roles}${_ctx_explicit_claimed_roles:+ }lan"; fi
+        _free_ctx_idxs=""
+        _free_ctx_cnt=0
         while IFS='|' read -r _ps_if _ps_mac _ps_idx; do
             [ -n "${_ps_if:-}" ] || continue
+            _ps_is_br=0
+            case " $_br_accepted_indices " in *" $_ps_idx "*) _ps_is_br=1 ;; esac
+            case " $_br_reserved_macs " in *" $_ps_mac "*) _ps_is_br=1 ;; esac
             # A NIC chosen by WAN_IF / LAN_IF takes its role from there: its TYPE and old OPT role count for nothing.
             if { [ -n "$_ctx_wan_if_idx" ] && [ "$_ps_idx" = "$_ctx_wan_if_idx" ]; } \
                 || { [ -n "$_ctx_lan_if_idx" ] && [ "$_ps_idx" = "$_ctx_lan_if_idx" ]; }; then
@@ -3129,16 +3174,39 @@ EOF
                 _ps_t=""
             fi
             case "$_ps_t" in
-                wan) _ctx_explicit_wan=1 ;;
-                lan) _ctx_explicit_lan=1 ;;
+                wan)
+                    _ctx_explicit_wan=1
+                    [ "$_ps_is_br" -eq 0 ] && _ctx_explicit_claimed_roles="${_ctx_explicit_claimed_roles}${_ctx_explicit_claimed_roles:+ }wan"
+                    ;;
+                lan)
+                    _ctx_explicit_lan=1
+                    [ "$_ps_is_br" -eq 0 ] && _ctx_explicit_claimed_roles="${_ctx_explicit_claimed_roles}${_ctx_explicit_claimed_roles:+ }lan"
+                    ;;
                 *)
                     if _ctx_is_opt_role "$_ps_t"; then
                         _ctx_reserved_opts="${_ctx_reserved_opts}${_ctx_reserved_opts:+ }${_ps_t}"
+                        [ "$_ps_is_br" -eq 0 ] && _ctx_explicit_claimed_roles="${_ctx_explicit_claimed_roles}${_ctx_explicit_claimed_roles:+ }${_ps_t}"
                     else
                         _ps_prev=$(_ctx_previous_opt "$_ps_mac" "$_ps_if")
                         if [ -n "$_ps_prev" ]; then
                             _ctx_kept_opts="${_ctx_kept_opts}${_ctx_kept_opts:+ }${_ps_if}=${_ps_prev}"
                             _ctx_kept_roles="${_ctx_kept_roles}${_ctx_kept_roles:+ }${_ps_prev}"
+                        elif [ "$_ps_is_br" -eq 0 ]; then
+                            _ps_owns_wl=0
+                            if { [ -n "$_orig_wan_mac" ] && [ "$_ps_mac" = "$_orig_wan_mac" ]; } \
+                                || { [ -z "$_orig_wan_mac" ] && [ -n "$_orig_wan_if" ] && [ "$_ps_if" = "$_orig_wan_if" ]; } \
+                                || { [ -n "$_orig_lan_mac" ] && [ "$_ps_mac" = "$_orig_lan_mac" ]; } \
+                                || { [ -z "$_orig_lan_mac" ] && [ -n "$_orig_lan_if" ] && [ "$_ps_if" = "$_orig_lan_if" ]; }; then
+                                _ps_owns_wl=1
+                            fi
+                            if [ "$_ps_owns_wl" -eq 0 ]; then
+                                _ps_ip=$(get_ctx_var "$_ps_idx" "IP" | tr -d "\"'[:space:]")
+                                _ps_mask=$(get_ctx_var "$_ps_idx" "MASK" | tr -d "\"'[:space:]")
+                                if [ -n "$_ps_ip" ] || [ -n "$_ps_mask" ]; then
+                                    _free_ctx_idxs="${_free_ctx_idxs}${_free_ctx_idxs:+ }${_ps_idx}"
+                                    _free_ctx_cnt=$((_free_ctx_cnt + 1))
+                                fi
+                            fi
                         fi
                     fi
                     ;;
@@ -3146,6 +3214,57 @@ EOF
         done <<EOF
 $_matched_pairs
 EOF
+        # Orphaned physical roles without an explicit WAN_IF/LAN_IF/TYPE request:
+        # auto-adopt ONLY on a prepared golden image before first apply (manifest present, firstboot absent)
+        # when there is exactly 1 unclaimed orphaned role (not reserved by a bridge member TYPE) and 1 free context NIC;
+        # otherwise keep unchanged with WARN.
+        _ctx_adopt_idx=""
+        _ctx_adopt_role=""
+        if [ -n "$_orphaned_roles" ]; then
+            _rem_orphaned_roles=""
+            _rem_orph_cnt=0
+            for _or_r in $_orphaned_roles; do
+                case " $_ctx_explicit_claimed_roles " in
+                    *" $_or_r "*) continue ;;
+                esac
+                _rem_orphaned_roles="${_rem_orphaned_roles}${_rem_orphaned_roles:+ }${_or_r}"
+                _rem_orph_cnt=$((_rem_orph_cnt + 1))
+            done
+            _ctx_prepared_first=0
+            if [ -f "$PFCTX_GOLDEN_MANIFEST" ] && [ ! -L "$PFCTX_GOLDEN_MANIFEST" ] \
+                && [ ! -e "$FIRSTBOOT_FLAG" ] && [ ! -L "$FIRSTBOOT_FLAG" ]; then
+                _ctx_prepared_first=1
+            fi
+            _ctx_adopt_ok=0
+            if [ "$_ctx_prepared_first" -eq 1 ] && [ "$_rem_orph_cnt" -eq 1 ] && [ "$_free_ctx_cnt" -eq 1 ]; then
+                _ctx_adopt_ok=1
+                case " $_ctx_reserved_opts " in
+                    *" $_rem_orphaned_roles "*) _ctx_adopt_ok=0 ;;
+                esac
+            fi
+            if [ "$_ctx_adopt_ok" -eq 1 ]; then
+                _ctx_adopt_idx="$_free_ctx_idxs"
+                _ctx_adopt_role="$_rem_orphaned_roles"
+                _ad_if=""
+                for _om in $_orphaned_roles_meta; do
+                    [ "${_om%%|*}" = "$_ctx_adopt_role" ] && { _ad_if="${_om#*|}"; break; }
+                done
+                pfctx_log "INFO" "ContextOnly" "OK" 0 "Prepared image: moving orphaned role ${_ctx_adopt_role} (missing ${_ad_if}) to ETH${_ctx_adopt_idx}"
+            else
+                for _or_r in $_rem_orphaned_roles; do
+                    _or_if=""
+                    for _om in $_orphaned_roles_meta; do
+                        [ "${_om%%|*}" = "$_or_r" ] && { _or_if="${_om#*|}"; break; }
+                    done
+                    used_networks="${used_networks}${used_networks:+ }${_or_r}"
+                    case "$_or_r" in
+                        wan) wan_assigned=true ;;
+                        lan) lan_assigned=true ;;
+                    esac
+                    pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "Orphaned role ${_or_r} references missing device ${_or_if} (empty spoofmac) and was left unchanged; set WAN_IF/LAN_IF (or ETHx_TYPE=${_or_r}) to assign it"
+                done
+            fi
+        fi
 
         # Build desired interface plan and validate IP/netmask BEFORE mutating any runtime NIC.
         while IFS='|' read -r iface sys_mac idx; do
@@ -3189,6 +3308,11 @@ EOF
                 network="$_forced_role"
                 desc=$(printf '%s' "$network" | tr '[:lower:]' '[:upper:]')
                 if [ "$network" = "wan" ]; then wan_assigned=true; else lan_assigned=true; fi
+                used_networks="${used_networks}${used_networks:+ }${network}"
+            elif [ -n "$_ctx_adopt_idx" ] && [ "$idx" = "$_ctx_adopt_idx" ]; then
+                network="$_ctx_adopt_role"
+                desc=$(printf '%s' "$network" | tr '[:lower:]' '[:upper:]')
+                if [ "$network" = "wan" ]; then wan_assigned=true; elif [ "$network" = "lan" ]; then lan_assigned=true; fi
                 used_networks="${used_networks}${used_networks:+ }${network}"
             elif [ -n "$iface_type" ]; then
                 lower_type=$(printf '%s' "$iface_type" | tr '[:upper:]' '[:lower:]')
@@ -3380,7 +3504,7 @@ EOF
         # No-WAN mode is decided before the first live ifconfig mutation: active only when
         # config.xml roles were read cleanly and neither original config.xml nor the plan has wan.
         if [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ] && [ "${_ctx_xr_rc:-1}" -eq 0 ]; then
-            case " $_managed_xml_roles $_unmanaged_roles $_plan_roles $_preserve_managed_roles " in
+            case " $_managed_xml_roles $_unmanaged_roles $_orphaned_roles $_plan_roles $_preserve_managed_roles " in
                 *" wan "*) _ctx_no_wan=0 ;;
                 *) _ctx_no_wan=1 ;;
             esac
@@ -6678,7 +6802,11 @@ EOF_ALP2
 $_alp_if_meta
 EOF_ALIF3
             if [ "$_o_role_found" -eq 1 ] && [ -n "$_o_if" ] && ! pfctx_net_iface_exists "$_o_if"; then
-                pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "ETH${_ox}_ALIAS${_oy}: parent interface ${_o_if} (${_or}) is absent and removal conditions are not all met; keeping role and VIP ${_oa}"
+                _o_reason="removal_conditions_not_met"
+                for _akr in ${_alias_absent_keep_reasons:-}; do
+                    [ "${_akr%%|*}" = "$_or" ] && { _o_reason="${_akr#*|}"; break; }
+                done
+                pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "ETH${_ox}_ALIAS${_oy}: parent interface ${_o_if} (${_or}) is absent (${_o_reason}); keeping role and VIP ${_oa}"
                 _alp_kept_addrs="${_alp_kept_addrs}${_oa} "
                 continue
             fi

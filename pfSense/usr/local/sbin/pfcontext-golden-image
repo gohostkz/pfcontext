@@ -60,6 +60,9 @@ _gi_ssh_dir="${PFCTX_SSH_DIR:-/etc/ssh}"
 _gi_root_home="${PFCTX_ROOT_HOME:-/root}"
 _gi_log_dir="${PFCTX_LOG_DIR:-/var/log}"
 while [ "${_gi_log_dir%/}" != "$_gi_log_dir" ] && [ "$_gi_log_dir" != "/" ]; do _gi_log_dir="${_gi_log_dir%/}"; done
+_gi_vardb_dir="${PFCTX_VARDB_DIR:-/var/db}"
+while [ "${_gi_vardb_dir%/}" != "$_gi_vardb_dir" ] && [ "$_gi_vardb_dir" != "/" ]; do _gi_vardb_dir="${_gi_vardb_dir%/}"; done
+_gi_rules_debug_old="${PFCTX_RULES_DEBUG_OLD:-$(dirname -- "$xml_file")/rules.debug.old}"
 _gi_changepass="${PFCTX_CHANGEPASS:-/etc/phpshellsessions/ChangePassTool}"
 PFCTX_RUN_LOCK="${PFCTX_RUN_LOCK:-/var/run/pfcontext.lock}"
 PFCTX_RESIZE_LOCK="${PFCTX_RESIZE_LOCK:-/var/run/pfcontext.resize.lock}"
@@ -960,6 +963,22 @@ gi_clean_state() {
     for _gcs_h in .history .sh_history .bash_history; do
         gi_rm_file "${_gi_root_home}/${_gcs_h}"
     done
+    # Remove cached template interface addresses (/var/db/<if>_{ip,cacheip,ipv6,cacheipv6}) for physical
+    # roles whose addresses --all clears, plus /cf/conf/rules.debug.old. Regular files only; never follow symlinks.
+    if [ -L "$_gi_vardb_dir" ]; then
+        gi_res WARN "skipped symlink $_gi_vardb_dir"
+    elif [ -d "$_gi_vardb_dir" ]; then
+        _gcs_phys_ifs=$(xml sel -t -m "${_GI_PHYS}/if" -v 'normalize-space(.)' -n "$xml_file" 2>/dev/null | sort -u) || _gcs_phys_ifs=""
+        for _gcs_if in $_gcs_phys_ifs; do
+            case "$_gcs_if" in
+                ''|*/*|.|..) continue ;;
+            esac
+            for _gcs_sfx in _ip _cacheip _ipv6 _cacheipv6; do
+                gi_rm_file "${_gi_vardb_dir}/${_gcs_if}${_gcs_sfx}"
+            done
+        done
+    fi
+    gi_rm_file "$_gi_rules_debug_old"
     if pkg clean -a -y >/dev/null 2>&1; then
         gi_res OK "pkg cache cleaned"
     else
@@ -1051,6 +1070,7 @@ gi_clean_logs() {
         gi_clear_rotations "$_gi_log_dir" "*.log"
         gi_clear_rotations "$_gi_log_dir" "userlog"
         gi_clear_rotations "$_gi_log_dir" "utx.log"
+        gi_clear_rotations "$_gi_log_dir" "utx.lastlogin"
         if [ -L "$_gi_log_dir/nginx" ] || [ -d "$_gi_log_dir/nginx" ]; then
             if gi_log_dir_ok "$_gi_log_dir/nginx"; then
                 for _gcl_f in "$_gi_log_dir/nginx"/*.log; do

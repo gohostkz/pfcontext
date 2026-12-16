@@ -2076,6 +2076,469 @@ run_case 30 "ContextOnly (r6): pre-existing duplicate own VIPs in same slot left
 run_case 31 "ContextOnly (r7): index-shift does not lose planned alias B when slot replacement of A is blocked" t31
 run_case 32 "ContextOnly (r8): _ctx_alias_gen_ids failure cancels all alias actions (no partial DELETE/ADD)" t32
 run_case 33 "ContextOnly (fix081): pinned optN/wan owner without TYPE keeps role and updates primary IPv4" t33
+
+# ---------------------------------------------------------------- 34
+# issue #5: joint removal of lan + its own VIP(s) when NIC is detached (1 alias and multiple aliases),
+# --early keeps both, normal run removes lan + VIPs leaving dhcpd/LANGW untouched, repeat is UNCHANGED.
+t34() {
+    # (a) lan with 2 own VIPs (IPv4 + IPv6), plus dhcpd/lan and LANGW in config.xml.
+    alias_sandbox t34 || return 1
+    "$REAL_XMLSTARLET" ed -L \
+        -r "//interfaces/opt1" -v "lan" \
+        -u "//interfaces/lan/descr" -v "LAN" \
+        -s "/pfsense" -t elem -n "dhcpd" -v "" \
+        -s "/pfsense/dhcpd" -t elem -n "lan" -v "" \
+        -s "/pfsense/dhcpd/lan" -t elem -n "enable" -v "" \
+        -s "/pfsense" -t elem -n "gateways" -v "" \
+        -s "/pfsense/gateways" -t elem -n "gateway_item" -v "" \
+        -s "/pfsense/gateways/gateway_item[last()]" -t elem -n "interface" -v "lan" \
+        -s "/pfsense/gateways/gateway_item[last()]" -t elem -n "name" -v "LANGW" \
+        -s "/pfsense/gateways/gateway_item[last()]" -t elem -n "gateway" -v "198.51.100.1" \
+        "$xml_file" || return 1
+    cat > "$d/mnt/context.sh" <<'EOF'
+PF_CONTEXT='YES'
+NETWORK='YES'
+ETH0_MAC='02:00:00:00:00:10'
+ETH0_IP='192.0.2.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='wan'
+ETH1_MAC='02:00:00:00:00:20'
+ETH1_IP='198.51.100.10'
+ETH1_MASK='255.255.255.0'
+ETH1_TYPE='lan'
+ETH1_ALIAS0_IP='198.51.100.20'
+ETH1_ALIAS1_IP='198.51.100.21'
+EOF
+    run_ctx >/dev/null 2>&1 || { echo "t34 seed failed"; return 1; }
+    [ "$(pfctx_own_vips "$xml_file" | wc -l | awk '{print $1}')" -eq 2 ] \
+        || { echo "t34 seed did not create 2 VIPs on lan"; return 1; }
+
+    # Detach vtnet1 (lan) from host and remove ETH1 + its aliases from context.
+    rm -rf "$d/net/ifaces/vtnet1"
+    sed -i '/^vtnet1$/d' "$d/net/if_order" 2>/dev/null || true
+    cat > "$d/mnt/context.sh" <<'EOF'
+PF_CONTEXT='YES'
+NETWORK='YES'
+ETH0_MAC='02:00:00:00:00:10'
+ETH0_IP='192.0.2.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='wan'
+EOF
+    # --early must NOT delete lan or its VIPs.
+    _md5_pre=$(file_md5 "$xml_file")
+    sh "$d/ContextOnly" --early >/dev/null 2>&1 || true
+    [ "$(xsel 'count(//interfaces/lan)' "$xml_file")" -eq 1 ] \
+        && [ "$(pfctx_own_vips "$xml_file" | wc -l | awk '{print $1}')" -eq 2 ] \
+        && [ "$(file_md5 "$xml_file")" = "$_md5_pre" ] \
+        || { echo "t34 --early modified lan or VIPs"; return 1; }
+
+    # Normal run removes lan and both own VIPs together; dhcpd/lan and LANGW stay (same as lan removal without VIP).
+    : > "$LOG"
+    run_ctx >/dev/null 2>&1 || { echo "t34 normal run failed"; return 1; }
+    [ "$(xsel 'count(//interfaces/lan)' "$xml_file")" -eq 0 ] \
+        && [ "$(xsel 'count(//virtualip/vip)' "$xml_file")" -eq 0 ] \
+        && [ "$(xsel 'count(//dhcpd/lan)' "$xml_file")" -eq 1 ] \
+        && [ "$(xsel "count(//gateways/gateway_item[name='LANGW'])" "$xml_file")" -eq 1 ] \
+        || { echo "t34 lan or VIPs not removed cleanly: lan=$(xsel 'count(//interfaces/lan)' "$xml_file") vip=$(xsel 'count(//virtualip/vip)' "$xml_file")"; return 1; }
+
+    # Repeat run is strictly UNCHANGED.
+    _md5_post=$(file_md5 "$xml_file")
+    run_ctx >/dev/null 2>&1 || { echo "t34 repeat failed"; return 1; }
+    [ "$(file_md5 "$xml_file")" = "$_md5_post" ] || { echo "t34 repeat changed config.xml"; return 1; }
+
+    # (b) Single alias on lan detached -> removed cleanly too.
+    alias_sandbox t34b || return 1
+    "$REAL_XMLSTARLET" ed -L -r "//interfaces/opt1" -v "lan" -u "//interfaces/lan/descr" -v "LAN" "$xml_file" || return 1
+    cat > "$d/mnt/context.sh" <<'EOF'
+PF_CONTEXT='YES'
+NETWORK='YES'
+ETH0_MAC='02:00:00:00:00:10'
+ETH0_IP='192.0.2.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='wan'
+ETH1_MAC='02:00:00:00:00:20'
+ETH1_IP='198.51.100.10'
+ETH1_MASK='255.255.255.0'
+ETH1_TYPE='lan'
+ETH1_ALIAS0_IP='198.51.100.21'
+EOF
+    run_ctx >/dev/null 2>&1 || return 1
+    rm -rf "$d/net/ifaces/vtnet1"
+    sed -i '/^vtnet1$/d' "$d/net/if_order" 2>/dev/null || true
+    cat > "$d/mnt/context.sh" <<'EOF'
+PF_CONTEXT='YES'
+NETWORK='YES'
+ETH0_MAC='02:00:00:00:00:10'
+ETH0_IP='192.0.2.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='wan'
+EOF
+    run_ctx >/dev/null 2>&1 || return 1
+    [ "$(xsel 'count(//interfaces/lan)' "$xml_file")" -eq 0 ] \
+        && [ "$(xsel 'count(//virtualip/vip)' "$xml_file")" -eq 0 ]
+}
+
+# ---------------------------------------------------------------- 35
+# issue #5: guard conditions for absent lan/wan with own VIPs + concrete WARN reason per condition.
+t35() {
+    # Helper to seed wan+lan with 1 own VIP on lan and detach vtnet1.
+    _t35_seed_lan() {
+        alias_sandbox "$1" || return 1
+        "$REAL_XMLSTARLET" ed -L -r "//interfaces/opt1" -v "lan" -u "//interfaces/lan/descr" -v "LAN" "$xml_file" || return 1
+        cat > "$d/mnt/context.sh" <<'EOF'
+PF_CONTEXT='YES'
+NETWORK='YES'
+ETH0_MAC='02:00:00:00:00:10'
+ETH0_IP='192.0.2.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='wan'
+ETH1_MAC='02:00:00:00:00:20'
+ETH1_IP='198.51.100.10'
+ETH1_MASK='255.255.255.0'
+ETH1_TYPE='lan'
+ETH1_ALIAS0_IP='198.51.100.20'
+EOF
+        run_ctx >/dev/null 2>&1 || return 1
+        rm -rf "$d/net/ifaces/vtnet1"
+    sed -i '/^vtnet1$/d' "$d/net/if_order" 2>/dev/null || true
+    }
+
+    # (a) wan is NEVER jointly removed; WARN names role_not_removable.
+    alias_sandbox t35a || return 1
+    write_ctx "ETH0_ALIAS0_IP='192.0.2.20'"
+    run_ctx >/dev/null 2>&1 || return 1
+    rm -rf "$d/net/ifaces/vtnet0"
+    sed -i '/^vtnet0$/d' "$d/net/if_order" 2>/dev/null || true
+    cat > "$d/mnt/context.sh" <<'EOF'
+PF_CONTEXT='YES'
+NETWORK='YES'
+ETH1_MAC='02:00:00:00:00:20'
+ETH1_IP='198.51.100.10'
+ETH1_MASK='255.255.255.0'
+ETH1_TYPE='opt1'
+EOF
+    : > "$LOG"
+    run_ctx >/dev/null 2>&1 || return 1
+    [ "$(xsel 'count(//interfaces/wan)' "$xml_file")" -eq 1 ] \
+        && [ "$(xsel 'count(//virtualip/vip)' "$xml_file")" -eq 1 ] \
+        && grep -q '\[WARN\].*role_not_removable' "$LOG" \
+        || { echo "t35a wan removed or missing role_not_removable WARN"; return 1; }
+
+    # (b) NETWORK=NO: lan and VIP kept.
+    _t35_seed_lan t35b || return 1
+    cat > "$d/mnt/context.sh" <<'EOF'
+PF_CONTEXT='YES'
+NETWORK='NO'
+ETH0_MAC='02:00:00:00:00:10'
+ETH0_IP='192.0.2.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='wan'
+EOF
+    run_ctx >/dev/null 2>&1 || return 1
+    [ "$(xsel 'count(//interfaces/lan)' "$xml_file")" -eq 1 ] \
+        && [ "$(xsel 'count(//virtualip/vip)' "$xml_file")" -eq 1 ] \
+        || { echo "t35b NETWORK=NO removed lan/VIP"; return 1; }
+
+    # (c) MAC still in context -> kept, WARN names mac_in_context.
+    _t35_seed_lan t35c || return 1
+    cat > "$d/mnt/context.sh" <<'EOF'
+PF_CONTEXT='YES'
+NETWORK='YES'
+ETH0_MAC='02:00:00:00:00:10'
+ETH0_IP='192.0.2.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='wan'
+ETH1_MAC='02:00:00:00:00:20'
+ETH1_IP='198.51.100.10'
+ETH1_MASK='255.255.255.0'
+EOF
+    : > "$LOG"
+    run_ctx >/dev/null 2>&1 || return 1
+    [ "$(xsel 'count(//interfaces/lan)' "$xml_file")" -eq 1 ] \
+        && [ "$(xsel 'count(//virtualip/vip)' "$xml_file")" -eq 1 ] \
+        && grep -q '\[WARN\].*mac_in_context' "$LOG" \
+        || { echo "t35c mac_in_context not enforced or missing WARN"; return 1; }
+
+    # (d) Foreign VIP on lan -> kept, WARN names foreign_vip_present.
+    _t35_seed_lan t35d || return 1
+    "$REAL_XMLSTARLET" ed -L \
+        -s "/pfsense/virtualip" -t elem -n "vip" -v "" \
+        -s "/pfsense/virtualip/vip[last()]" -t elem -n "mode" -v "ipalias" \
+        -s "/pfsense/virtualip/vip[last()]" -t elem -n "interface" -v "lan" \
+        -s "/pfsense/virtualip/vip[last()]" -t elem -n "uniqid" -v "foreignlan001" \
+        -s "/pfsense/virtualip/vip[last()]" -t elem -n "descr" -v "manual admin vip" \
+        -s "/pfsense/virtualip/vip[last()]" -t elem -n "type" -v "single" \
+        -s "/pfsense/virtualip/vip[last()]" -t elem -n "subnet_bits" -v "24" \
+        -s "/pfsense/virtualip/vip[last()]" -t elem -n "subnet" -v "198.51.100.99" \
+        "$xml_file" || return 1
+    cat > "$d/mnt/context.sh" <<'EOF'
+PF_CONTEXT='YES'
+NETWORK='YES'
+ETH0_MAC='02:00:00:00:00:10'
+ETH0_IP='192.0.2.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='wan'
+EOF
+    : > "$LOG"
+    run_ctx >/dev/null 2>&1 || return 1
+    [ "$(xsel 'count(//interfaces/lan)' "$xml_file")" -eq 1 ] \
+        && [ "$(xsel 'count(//virtualip/vip)' "$xml_file")" -eq 2 ] \
+        && grep -q '\[WARN\].*foreign_vip_present' "$LOG" \
+        || { echo "t35d foreign_vip_present not enforced or missing WARN"; return 1; }
+
+    # (e) Own VIP referenced -> kept, WARN names vip_referenced.
+    _t35_seed_lan t35e || return 1
+    "$REAL_XMLSTARLET" ed -L \
+        -s "/pfsense" -t elem -n "aliases" -v "" \
+        -s "/pfsense/aliases" -t elem -n "alias" -v "" \
+        -s "/pfsense/aliases/alias" -t elem -n "address" -v "198.51.100.20" \
+        "$xml_file" || return 1
+    cat > "$d/mnt/context.sh" <<'EOF'
+PF_CONTEXT='YES'
+NETWORK='YES'
+ETH0_MAC='02:00:00:00:00:10'
+ETH0_IP='192.0.2.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='wan'
+EOF
+    : > "$LOG"
+    run_ctx >/dev/null 2>&1 || return 1
+    [ "$(xsel 'count(//interfaces/lan)' "$xml_file")" -eq 1 ] \
+        && [ "$(xsel 'count(//virtualip/vip)' "$xml_file")" -eq 1 ] \
+        && grep -q '\[WARN\].*vip_referenced' "$LOG" \
+        || { echo "t35e vip_referenced not enforced or missing WARN"; return 1; }
+
+    # (f) Invalid LAN_IF -> ignored_lan_if_conflict refuses commit, keeping lan and VIP.
+    _t35_seed_lan t35f || return 1
+    cat > "$d/mnt/context.sh" <<'EOF'
+PF_CONTEXT='YES'
+NETWORK='YES'
+LAN_IF='BADVAL'
+ETH0_MAC='02:00:00:00:00:10'
+ETH0_IP='192.0.2.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='wan'
+EOF
+    : > "$LOG"
+    _rc=0
+    run_ctx >/dev/null 2>&1 || _rc=$?
+    [ "$_rc" -ne 0 ] \
+        && [ "$(xsel 'count(//interfaces/lan)' "$xml_file")" -eq 1 ] \
+        && [ "$(xsel 'count(//virtualip/vip)' "$xml_file")" -eq 1 ] \
+        && grep -q 'lan variable is ignored' "$LOG" \
+        || { echo "t35f invalid LAN_IF did not protect lan+VIP: rc=$_rc"; return 1; }
+    return 0
+}
+
+run_case 34 "ContextOnly (issue #5): lan с 1 и 2 алиасами при удалённой карте удаляется вместе с VIP (--early сохраняет)" t34
+run_case 35 "ContextOnly (issue #5): условия защиты lan/wan с VIP и конкретная причина в WARN" t35
+
+# ---------------------------------------------------------------- 36
+# fix082 r2 (Dushnila review #2): valid LAN_IF moving lan to another present NIC when old lan NIC
+# is detached and had an own VIP:
+# (a) no alias on new NIC -> lan moves to new NIC, old VIP removed in one commit, repeat UNCHANGED;
+# (b) new NIC has its own alias -> old VIP removed, new VIP added without duplicates;
+# (c) old VIP is referenced -> lan and VIP stay unchanged, reason logged;
+# (d) --early in (a) and (b) -> VIP not deleted, lan does not move with foreign VIP, WAN applies,
+#     next normal run completes the move + VIP cleanup cleanly.
+t36() {
+    _t36_seed() {
+        alias_sandbox "$1" || return 1
+        "$REAL_XMLSTARLET" ed -L -r "//interfaces/opt1" -v "lan" -u "//interfaces/lan/descr" -v "LAN" "$xml_file" || return 1
+        netmock_add_iface "$d/net" vtnet2 "02:00:00:00:00:30" UP "" "" ""
+        cat > "$d/mnt/context.sh" <<'EOF'
+PF_CONTEXT='YES'
+NETWORK='YES'
+ETH0_MAC='02:00:00:00:00:10'
+ETH0_IP='192.0.2.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='wan'
+ETH1_MAC='02:00:00:00:00:20'
+ETH1_IP='198.51.100.10'
+ETH1_MASK='255.255.255.0'
+ETH1_TYPE='lan'
+ETH1_ALIAS0_IP='198.51.100.20'
+EOF
+        run_ctx >/dev/null 2>&1 || return 1
+        rm -rf "$d/net/ifaces/vtnet1"
+        sed -i '/^vtnet1$/d' "$d/net/if_order" 2>/dev/null || true
+    }
+
+    # (a) Detached old lan NIC + valid LAN_IF=ETH1 pointing to vtnet2 (no alias on new NIC).
+    _t36_seed t36a || return 1
+    cat > "$d/mnt/context.sh" <<'EOF'
+PF_CONTEXT='YES'
+NETWORK='YES'
+LAN_IF='ETH1'
+ETH0_MAC='02:00:00:00:00:10'
+ETH0_IP='192.0.2.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='wan'
+ETH1_MAC='02:00:00:00:00:30'
+ETH1_IP='10.20.30.10'
+ETH1_MASK='255.255.255.0'
+EOF
+    run_ctx >/dev/null 2>&1 || { echo "t36a run_ctx failed"; return 1; }
+    [ "$(xsel '//interfaces/lan/if' "$xml_file")" = "vtnet2" ] \
+        && [ "$(xsel '//interfaces/lan/ipaddr' "$xml_file")" = "10.20.30.10" ] \
+        && [ "$(xsel 'count(//virtualip/vip)' "$xml_file")" -eq 0 ] \
+        || { echo "t36a lan=$(xsel '//interfaces/lan/if' "$xml_file") vips=$(xsel 'count(//virtualip/vip)' "$xml_file")"; return 1; }
+    _md5=$(file_md5 "$xml_file")
+    run_ctx >/dev/null 2>&1 || return 1
+    [ "$(file_md5 "$xml_file")" = "$_md5" ] || { echo "t36a repeat changed config.xml"; return 1; }
+
+    # (b) Same, with new NIC having its own alias (test both different slot ETH1_ALIAS1 and same slot ETH1_ALIAS0).
+    _t36_seed t36b1 || return 1
+    cat > "$d/mnt/context.sh" <<'EOF'
+PF_CONTEXT='YES'
+NETWORK='YES'
+LAN_IF='ETH1'
+ETH0_MAC='02:00:00:00:00:10'
+ETH0_IP='192.0.2.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='wan'
+ETH1_MAC='02:00:00:00:00:30'
+ETH1_IP='10.20.30.10'
+ETH1_MASK='255.255.255.0'
+ETH1_ALIAS1_IP='10.20.30.20'
+EOF
+    run_ctx >/dev/null 2>&1 || { echo "t36b1 run_ctx failed"; return 1; }
+    _own=$(pfctx_own_vips "$xml_file")
+    [ "$(xsel '//interfaces/lan/if' "$xml_file")" = "vtnet2" ] \
+        && [ "$(xsel 'count(//virtualip/vip)' "$xml_file")" -eq 1 ] \
+        && printf '%s\n' "$_own" | grep -q '^1	1	ipv4	lan	10\.20\.30\.20	24	' \
+        || { echo "t36b1 failed: lan=$(xsel '//interfaces/lan/if' "$xml_file") own=[$_own]"; return 1; }
+
+    # (b2) New NIC at ETH2 (LAN_IF=ETH2) with its own ETH2_ALIAS0 -> old ETH1_ALIAS0 removed, new ETH2_ALIAS0 added.
+    _t36_seed t36b2 || return 1
+    cat > "$d/mnt/context.sh" <<'EOF'
+PF_CONTEXT='YES'
+NETWORK='YES'
+LAN_IF='ETH2'
+ETH0_MAC='02:00:00:00:00:10'
+ETH0_IP='192.0.2.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='wan'
+ETH2_MAC='02:00:00:00:00:30'
+ETH2_IP='10.20.30.10'
+ETH2_MASK='255.255.255.0'
+ETH2_ALIAS0_IP='10.20.30.21'
+EOF
+    run_ctx >/dev/null 2>&1 || { echo "t36b2 run_ctx failed"; return 1; }
+    _own=$(pfctx_own_vips "$xml_file")
+    [ "$(xsel '//interfaces/lan/if' "$xml_file")" = "vtnet2" ] \
+        && [ "$(xsel 'count(//virtualip/vip)' "$xml_file")" -eq 1 ] \
+        && printf '%s\n' "$_own" | grep -q '^2	0	ipv4	lan	10\.20\.30\.21	24	' \
+        || { echo "t36b2 (ETH2_ALIAS0) failed: lan=$(xsel '//interfaces/lan/if' "$xml_file") own=[$_own]"; return 1; }
+
+    # (c1) Old slot ETH1_ALIAS0 still in context -> lan stays on vtnet1, old VIP stays, refused with alias_holds_role.
+    _t36_seed t36c1 || return 1
+    cat > "$d/mnt/context.sh" <<'EOF'
+PF_CONTEXT='YES'
+NETWORK='YES'
+LAN_IF='ETH1'
+ETH0_MAC='02:00:00:00:00:10'
+ETH0_IP='192.0.2.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='wan'
+ETH1_MAC='02:00:00:00:00:30'
+ETH1_IP='10.20.30.10'
+ETH1_MASK='255.255.255.0'
+ETH1_ALIAS0_IP='10.20.30.21'
+EOF
+    : > "$LOG"
+    _md5=$(file_md5 "$xml_file")
+    run_ctx >/dev/null 2>&1 || return 1
+    [ "$(file_md5 "$xml_file")" = "$_md5" ] \
+        && [ "$(xsel '//interfaces/lan/if' "$xml_file")" = "vtnet1" ] \
+        && [ "$(xsel 'count(//virtualip/vip)' "$xml_file")" -eq 1 ] \
+        && grep -q '\[WARN\].*alias_holds_role' "$LOG" \
+        || { echo "t36c1 (slot in ctx) failed: lan=$(xsel '//interfaces/lan/if' "$xml_file")"; return 1; }
+
+    # (c) Old VIP is referenced -> lan stays on vtnet1, old VIP stays, reason logged.
+    _t36_seed t36c || return 1
+    "$REAL_XMLSTARLET" ed -L \
+        -s "/pfsense" -t elem -n "aliases" -v "" \
+        -s "/pfsense/aliases" -t elem -n "alias" -v "" \
+        -s "/pfsense/aliases/alias" -t elem -n "address" -v "198.51.100.20" \
+        "$xml_file" || return 1
+    cat > "$d/mnt/context.sh" <<'EOF'
+PF_CONTEXT='YES'
+NETWORK='YES'
+LAN_IF='ETH1'
+ETH0_MAC='02:00:00:00:00:10'
+ETH0_IP='192.0.2.10'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='wan'
+ETH1_MAC='02:00:00:00:00:30'
+ETH1_IP='10.20.30.10'
+ETH1_MASK='255.255.255.0'
+EOF
+    : > "$LOG"
+    _md5=$(file_md5 "$xml_file")
+    run_ctx >/dev/null 2>&1 || return 1
+    [ "$(file_md5 "$xml_file")" = "$_md5" ] \
+        && [ "$(xsel '//interfaces/lan/if' "$xml_file")" = "vtnet1" ] \
+        && [ "$(xsel 'count(//virtualip/vip)' "$xml_file")" -eq 1 ] \
+        && grep -q '\[WARN\].*alias_holds_role' "$LOG" \
+        && grep -q '\[WARN\].*vip_referenced' "$LOG" \
+        || { echo "t36c failed: lan=$(xsel '//interfaces/lan/if' "$xml_file") vips=$(xsel 'count(//virtualip/vip)' "$xml_file")"; return 1; }
+
+    # (d) --early in (a) and (b): VIP not deleted, lan does not move to vtnet2 with old VIP, WAN updates,
+    #     and subsequent normal run completes the lan move + VIP replacement/removal.
+    _t36_seed t36da || return 1
+    cat > "$d/mnt/context.sh" <<'EOF'
+PF_CONTEXT='YES'
+NETWORK='YES'
+LAN_IF='ETH1'
+ETH0_MAC='02:00:00:00:00:10'
+ETH0_IP='192.0.2.15'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='wan'
+ETH1_MAC='02:00:00:00:00:30'
+ETH1_IP='10.20.30.10'
+ETH1_MASK='255.255.255.0'
+EOF
+    run_ctx --early >/dev/null 2>&1 || { echo "t36da early failed"; return 1; }
+    [ "$(xsel '//interfaces/wan/ipaddr' "$xml_file")" = "192.0.2.15" ] \
+        && [ "$(xsel '//interfaces/lan/if' "$xml_file")" = "vtnet1" ] \
+        && [ "$(xsel 'count(//virtualip/vip)' "$xml_file")" -eq 1 ] \
+        || { echo "t36da early bad state: wan=$(xsel '//interfaces/wan/ipaddr' "$xml_file") lan=$(xsel '//interfaces/lan/if' "$xml_file") vips=$(xsel 'count(//virtualip/vip)' "$xml_file")"; return 1; }
+    run_ctx >/dev/null 2>&1 || { echo "t36da follow-up normal failed"; return 1; }
+    [ "$(xsel '//interfaces/lan/if' "$xml_file")" = "vtnet2" ] \
+        && [ "$(xsel 'count(//virtualip/vip)' "$xml_file")" -eq 0 ] \
+        || { echo "t36da follow-up failed"; return 1; }
+
+    _t36_seed t36db || return 1
+    cat > "$d/mnt/context.sh" <<'EOF'
+PF_CONTEXT='YES'
+NETWORK='YES'
+LAN_IF='ETH1'
+ETH0_MAC='02:00:00:00:00:10'
+ETH0_IP='192.0.2.16'
+ETH0_MASK='255.255.255.0'
+ETH0_TYPE='wan'
+ETH1_MAC='02:00:00:00:00:30'
+ETH1_IP='10.20.30.10'
+ETH1_MASK='255.255.255.0'
+ETH1_ALIAS1_IP='10.20.30.22'
+EOF
+    run_ctx --early >/dev/null 2>&1 || { echo "t36db early failed"; return 1; }
+    [ "$(xsel '//interfaces/wan/ipaddr' "$xml_file")" = "192.0.2.16" ] \
+        && [ "$(xsel '//interfaces/lan/if' "$xml_file")" = "vtnet1" ] \
+        && [ "$(xsel 'count(//virtualip/vip)' "$xml_file")" -eq 1 ] \
+        && pfctx_own_vips "$xml_file" | grep -q '^1	0	ipv4	lan	198\.51\.100\.20	24	' \
+        || { echo "t36db early bad state: wan=$(xsel '//interfaces/wan/ipaddr' "$xml_file") lan=$(xsel '//interfaces/lan/if' "$xml_file")"; return 1; }
+    run_ctx >/dev/null 2>&1 || { echo "t36db follow-up normal failed"; return 1; }
+    _own=$(pfctx_own_vips "$xml_file")
+    [ "$(xsel '//interfaces/lan/if' "$xml_file")" = "vtnet2" ] \
+        && [ "$(xsel 'count(//virtualip/vip)' "$xml_file")" -eq 1 ] \
+        && printf '%s\n' "$_own" | grep -q '^1	1	ipv4	lan	10\.20\.30\.22	24	' \
+        || { echo "t36db follow-up failed: own=[$_own]"; return 1; }
+    return 0
+}
+
+run_case 36 "ContextOnly (fix082 r2): LAN_IF на новую карту при пропавшей старой LAN с VIP (a/b/c/--early)" t36
 run_cases_wait
 
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"

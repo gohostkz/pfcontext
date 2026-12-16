@@ -2,6 +2,12 @@
 
 Short history of pfcontext. Versions 0.4.02–0.4.26 were experimental development builds without customer installations; upgrade compatibility is guaranteed only starting from the first published stable release.
 
+## [0.8.2] - 2026-12-17
+- A clone whose NIC model differs from the template (for example an image made on `re0`, a clone with `vtnet0`) no longer stops at the interface assignment prompt for this reason: a physical role of a prepared image whose device does not exist moves to the NIC selected by `WAN_IF`, `LAN_IF` or `ETHx_TYPE`, already in the early step. Without such a variable it moves only before the first context run and only when one such role and one free NIC of the context are left. Any other such role stays and is named in a warning. VLANs, bridges and other virtual interfaces are never moved (GitHub issue #4).
+- The `lan` role is now removed together with its own aliases when its NIC and the aliases are gone from the VM and the context, as an `optN` already was; `wan` is never removed. When a role and its aliases stay, the warning gives the reason, for example `vip_referenced` or `mac_in_context` (issue #5).
+- `pfcontext-golden-image --all` also deletes the rotated copies of `utx.lastlogin`, the cached addresses of the physical interfaces in `/var/db` and `/cf/conf/rules.debug.old` (issue #7).
+- Documentation corrected against the code: when an alias becomes live without a reboot, what to do about a wrong `WAN_IF`/`LAN_IF`, `NETWORK`, `WAN_GATEWAY`, errors while reading virtual IPs, the output names of `build-package.sh`.
+
 ## [0.8.1] - 2026-12-16
 - 0.8.0 was not published as a separate release: 0.8.1 includes its changes, among them the interface aliases `ETHx_ALIASy_*` (entry 0.8.0 in `pfSense/CHANGELOG.md`).
 - An `optN` interface that has an alias of pfcontext and no `ETHx_TYPE` in the context now gets its address changes again. In 0.8.0 the run tried to move the NIC to another `optN`, refused that because of the alias (`alias_holds_role`) and left the new `ETHx_IP`/`ETHx_MASK` out of `config.xml`.

@@ -113,7 +113,7 @@ EOF
 cat > "$BIN/rm" <<'EOF'
 #!/bin/sh
 if [ "${MOCK_RM_FAIL:-0}" = "1" ]; then
-    for _a in "$@"; do case "$_a" in */config-1796462493.xml|*/system.log.0) exit 1 ;; esac; done
+    for _a in "$@"; do case "$_a" in */config-1796462493.xml|*/system.log.0|*/vtnet0_ip) exit 1 ;; esac; done
 fi
 exec /bin/rm "$@"
 EOF
@@ -204,7 +204,7 @@ EOF
 # Args: $1 - name. Sets S, OUT. Returns: 0.
 mk_sandbox() {
     S="$TMPDIR_ROOT/$1"
-    mkdir -p "$S/state" "$S/ev" "$S/ssh" "$S/root/.ssh" "$S/conf/backup" "$S/run" "$S/tmp" "$S/mock"
+    mkdir -p "$S/state" "$S/ev" "$S/ssh" "$S/root/.ssh" "$S/conf/backup" "$S/run" "$S/tmp" "$S/mock" "$S/vardb"
     OUT="$TMPDIR_ROOT/$1.out"
     mk_conf "$S/conf/config.xml"
     # The wrapper is called by path: PATH gets $BIN only below, so a host without `xml` in PATH works too.
@@ -238,6 +238,7 @@ mk_sandbox() {
     echo old > "$S/conf/backup/config.xml.2026-12-05_09-41-04.549"
     export PATH="$BIN:$PATH" MOCK_DIR="$S/mock" TMPDIR="$S/tmp"
     export PFCTX_MODULES_DIR="$MODULES" PFCTX_STATE_DIR="$S/state" PFCTX_XML_FILE="$S/conf/config.xml"
+    export PFCTX_VARDB_DIR="$S/vardb" PFCTX_RULES_DEBUG_OLD="$S/conf/rules.debug.old"
     export PFCTX_LOG="$S/log" PFCTX_LOG_DIR="$S/logs" PFCTX_EVENT_DIR="$S/ev" PFCTX_SSH_DIR="$S/ssh" PFCTX_CERT_HOLD="$S/run/hold"
     export PFCTX_RUN_LOCK="$S/run/l1" PFCTX_RESIZE_LOCK="$S/run/l2" PFCTX_CONFIG_LOCK="$S/run/cl"
     export PFCTX_ROOT_HOME="$S/root" PFCTX_PKG_BUSY_FILE="$S/run/busy" PFCTX_GI_ALLOW_NONROOT=1
@@ -1503,6 +1504,70 @@ run_case 37 "VIP: свои VIP удаляются до смены пароля; 
 run_case 38 "VIP: чужой VIP (в том числе вместе со своим) - отказ, ничего не изменено" t38
 run_case 39 "VIP: свой VIP со ссылкой (uniqid или адрес) - отказ со списком путей, ничего не изменено" t39
 run_case 40 "VIP: ошибка или отсутствие общих функций - отказ, ничего не изменено" t40
+
+# 41. issue #7: rotated utx.lastlogin, /var/db/<if>_{ip,cacheip,ipv6,cacheipv6} (physical only),
+#     /cf/conf/rules.debug.old; symlinks not dereferenced; WARN on rm fail; --check/--dry-run leave intact.
+t41() {
+    mk_sandbox t41
+    # Add a virtual interface opt1 (vlan10) to config.xml so we verify its /var/db files are untouched.
+    "$XML_REAL" ed -L \
+        -s /pfsense/interfaces -t elem -n opt1 -v "" \
+        -s /pfsense/interfaces/opt1 -t elem -n if -v "vlan10" \
+        "$S/conf/config.xml" || return 1
+    echo rot0 > "$S/logs/utx.lastlogin.0"
+    echo rot1 > "$S/logs/utx.lastlogin.1.bz2"
+    for _f in vtnet0_ip vtnet0_cacheip vtnet0_ipv6 vtnet0_cacheipv6 \
+              vtnet1_ip vtnet1_cacheip vtnet1_ipv6 vtnet1_cacheipv6 \
+              vlan10_ip vlan10_cacheip vtnet2_ip unrelated_db; do
+        echo "192.0.2.1" > "$S/vardb/$_f"
+    done
+    echo "old rules" > "$S/conf/rules.debug.old"
+
+    # --check and --all --dry-run must NOT delete any of these files.
+    gi --check
+    [ "$RC" -eq 0 ] || { echo "check rc=$RC"; return 1; }
+    gi --all --dry-run --keep-admin-password --no-poweroff --yes
+    [ "$RC" -eq 0 ] || { echo "dry-run rc=$RC"; return 1; }
+    [ -f "$S/logs/utx.lastlogin.0" ] && [ -f "$S/vardb/vtnet0_ip" ] && [ -f "$S/conf/rules.debug.old" ] \
+        || { echo "check/dry-run deleted files"; return 1; }
+
+    # Real --all deletes rotated utx.lastlogin, physical /var/db/<if>_* and rules.debug.old,
+    # keeping virtual (vlan10_*) and unrelated (vtnet2_ip, unrelated_db) files untouched.
+    gi --all --keep-admin-password --no-poweroff --yes
+    [ "$RC" -eq 0 ] || { echo "all rc=$RC"; return 1; }
+    [ ! -e "$S/logs/utx.lastlogin.0" ] && [ ! -e "$S/logs/utx.lastlogin.1.bz2" ] \
+        || { echo "rotated utx.lastlogin remained"; return 1; }
+    for _f in vtnet0_ip vtnet0_cacheip vtnet0_ipv6 vtnet0_cacheipv6 \
+              vtnet1_ip vtnet1_cacheip vtnet1_ipv6 vtnet1_cacheipv6; do
+        [ ! -e "$S/vardb/$_f" ] || { echo "remained: $_f"; return 1; }
+    done
+    [ ! -e "$S/conf/rules.debug.old" ] || { echo "rules.debug.old remained"; return 1; }
+    for _f in vlan10_ip vlan10_cacheip vtnet2_ip unrelated_db; do
+        [ -f "$S/vardb/$_f" ] || { echo "unexpectedly deleted: $_f"; return 1; }
+    done
+
+    # Symlinks are skipped with WARN and targets untouched; failed rm gives WARN without failing --all.
+    mk_sandbox t41b
+    echo "secret-target" > "$S/target1"
+    echo "secret-target2" > "$S/target2"
+    ln -s "$S/target1" "$S/vardb/vtnet0_cacheip"
+    ln -s "$S/target2" "$S/conf/rules.debug.old"
+    echo "192.0.2.2" > "$S/vardb/vtnet0_ip"
+    MOCK_RM_FAIL=1 gi --all --keep-admin-password --no-poweroff --yes
+    # Note: system.log.0 also triggers MOCK_RM_FAIL (fatal log cleanup), so test vtnet0_ip rm fail without system.log.0.
+    rm -f "$S/logs/system.log.0"
+    MOCK_RM_FAIL=1 gi --all --keep-admin-password --no-poweroff --yes
+    [ "$RC" -eq 0 ] \
+        && [ -L "$S/vardb/vtnet0_cacheip" ] && [ "$(cat "$S/target1")" = "secret-target" ] \
+        && [ -L "$S/conf/rules.debug.old" ] && [ "$(cat "$S/target2")" = "secret-target2" ] \
+        && [ -f "$S/vardb/vtnet0_ip" ] \
+        && grep -q '\[WARN\].*skipped symlink.*vtnet0_cacheip' "$OUT" \
+        && grep -q '\[WARN\].*skipped symlink.*rules\.debug\.old' "$OUT" \
+        && grep -q '\[WARN\].*cannot remove.*vtnet0_ip' "$OUT" \
+        || { echo "symlink or rm-fail check failed: rc=$RC"; return 1; }
+}
+
+run_case 41 "issue #7: ротации utx.lastlogin, /var/db/<if>_{ip,cacheip,ipv6,cacheipv6} и rules.debug.old" t41
 
 run_cases_wait
 

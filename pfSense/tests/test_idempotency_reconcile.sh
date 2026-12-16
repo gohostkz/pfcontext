@@ -3858,6 +3858,366 @@ run_case 87 "VIP: старое имя opt1 занято NIC без роли; opt
 run_case 88 "VIP: без VIP и без pfctx_own_vips optN удаляется как раньше" t88
 run_case 89 "VIP: есть VIP и ошибка чтения; opt1 паркуется, opt2 чинится" t89
 
+# ---- 0.8.2 (issue #4): orphaned physical roles on clone with different NIC model ----
+# Helper: write XML with roles whose devices are missing and spoofmac is empty (as after golden-image --all).
+t90_xml() {
+    cat > "$xml_file" <<EOF
+<?xml version="1.0"?>
+<pfsense>
+  <system><hostname>pfsense-test</hostname><domain>localdomain</domain></system>
+  <interfaces>
+$1
+  </interfaces>
+  <gateways/>
+</pfsense>
+EOF
+}
+t90_ctx() {
+    printf '%s\n' "$1" > "$d/mnt/context.sh"
+}
+
+# t90: Realtek (re0) -> VirtIO (vtnet0) and back (vtnet0 -> re0) with WAN_IF / LAN_IF / TYPE in --early and normal run.
+t90() {
+    # (a) re0 -> vtnet0 with WAN_IF=ETH0: --early then normal run (idempotent), preserving blockpriv/blockbogons/enable.
+    setup_sandbox t90a
+    add_iface vtnet0 "02:00:aa:bb:cc:01" UP "" "" ""
+    t90_xml '    <wan><descr>WAN</descr><enable/><if>re0</if><blockpriv/><blockbogons/></wan>'
+    t90_ctx 'NETWORK="YES"
+WAN_IF="ETH0"
+ETH0_MAC="02:00:aa:bb:cc:01"
+ETH0_IP="198.51.100.10"
+ETH0_MASK="255.255.255.0"
+ETH0_GATEWAY="198.51.100.1"'
+    run_early || return 1
+    [ "$(xsel '//interfaces/wan/if' "$xml_file")" = "vtnet0" ] || return 1
+    [ "$(xsel '//interfaces/wan/ipaddr' "$xml_file")" = "198.51.100.10" ] || return 1
+    [ "$(xsel '//interfaces/wan/spoofmac' "$xml_file")" = "02:00:aa:bb:cc:01" ] || return 1
+    [ "$(xcount '//interfaces/wan/blockpriv' "$xml_file")" -eq 1 ] || return 1
+    [ "$(xcount '//interfaces/wan/blockbogons' "$xml_file")" -eq 1 ] || return 1
+    [ "$(xcount '//interfaces/wan/enable' "$xml_file")" -eq 1 ] || return 1
+    _h1=$(file_md5 "$xml_file")
+    run_sandbox || return 1
+    [ "$(file_md5 "$xml_file")" = "$_h1" ] || return 1
+
+    # (b) Reverse: vtnet0 -> re0 with ETH0_TYPE=wan, plus LAN_IF=ETH1 moving orphaned lan (vtnet1 -> re1).
+    setup_sandbox t90b
+    add_iface re0 "02:00:aa:bb:cc:02" UP "" "" ""
+    add_iface re1 "02:00:aa:bb:cc:03" UP "" "" ""
+    t90_xml '    <wan><descr>WAN</descr><enable/><if>vtnet0</if><blockpriv/></wan>
+    <lan><descr>LAN</descr><enable/><if>vtnet1</if></lan>'
+    t90_ctx 'NETWORK="YES"
+ETH0_MAC="02:00:aa:bb:cc:02"
+ETH0_TYPE="wan"
+ETH0_IP="198.51.100.20"
+ETH0_MASK="255.255.255.0"
+LAN_IF="ETH1"
+ETH1_MAC="02:00:aa:bb:cc:03"
+ETH1_IP="10.20.30.1"
+ETH1_MASK="255.255.255.0"'
+    run_early || return 1
+    [ "$(xsel '//interfaces/wan/if' "$xml_file")" = "re0" ] || return 1
+    [ "$(xsel '//interfaces/lan/if' "$xml_file")" = "re1" ] || return 1
+    [ "$(xcount '//interfaces/wan/blockpriv' "$xml_file")" -eq 1 ] || return 1
+    _h2=$(file_md5 "$xml_file")
+    run_sandbox || return 1
+    [ "$(file_md5 "$xml_file")" = "$_h2" ]
+}
+
+# t91: Without WAN_IF/LAN_IF/TYPE: auto-adopt ONLY on prepared image (manifest present, firstboot absent) with 1 orphaned role and 1 free NIC.
+t91() {
+    # (a) Prepared image (manifest exists, no firstboot): 1 orphaned wan (re0) + 1 free vtnet0 -> moves in --early, idempotent on normal run.
+    setup_sandbox t91a
+    rm -f "$d/firstboot"
+    printf 'version=0.8.1\n' > "$d/golden-image.manifest"
+    add_iface vtnet0 "02:00:aa:bb:cc:11" UP "" "" ""
+    t90_xml '    <wan><descr>WAN</descr><enable/><if>re0</if><blockpriv/></wan>'
+    t90_ctx 'NETWORK="YES"
+ETH0_MAC="02:00:aa:bb:cc:11"
+ETH0_IP="198.51.100.30"
+ETH0_MASK="255.255.255.0"'
+    run_early || return 1
+    [ "$(xsel '//interfaces/wan/if' "$xml_file")" = "vtnet0" ] || return 1
+    [ "$(xsel '//interfaces/wan/ipaddr' "$xml_file")" = "198.51.100.30" ] || return 1
+    [ "$(xcount '//interfaces/wan/blockpriv' "$xml_file")" -eq 1 ] || return 1
+    _h1=$(file_md5 "$xml_file")
+    run_sandbox || return 1
+    [ "$(file_md5 "$xml_file")" = "$_h1" ] || return 1
+
+    # (b) Ordinary VM (no manifest) with missing re0 and no WAN_IF/TYPE: wan stays on re0 with WARN naming role, device, WAN_IF/LAN_IF.
+    setup_sandbox t91b
+    rm -f "$d/firstboot" "$d/golden-image.manifest"
+    add_iface vtnet0 "02:00:aa:bb:cc:12" UP "" "" ""
+    t90_xml '    <wan><descr>WAN</descr><enable/><if>re0</if></wan>'
+    t90_ctx 'NETWORK="YES"
+ETH0_MAC="02:00:aa:bb:cc:12"
+ETH0_IP="198.51.100.31"
+ETH0_MASK="255.255.255.0"'
+    run_sandbox || return 1
+    [ "$(xsel '//interfaces/wan/if' "$xml_file")" = "re0" ] || return 1
+    grep -q '\[WARN\].*wan.*re0.*WAN_IF' "$LOG" || return 1
+
+    # (c) Manifest exists BUT firstboot already exists: NOT a first-boot clone -> wan stays on re0 with WARN.
+    setup_sandbox t91c
+    : > "$d/firstboot"
+    printf 'version=0.8.1\n' > "$d/golden-image.manifest"
+    add_iface vtnet0 "02:00:aa:bb:cc:13" UP "" "" ""
+    t90_xml '    <wan><descr>WAN</descr><enable/><if>re0</if></wan>'
+    t90_ctx 'NETWORK="YES"
+ETH0_MAC="02:00:aa:bb:cc:13"
+ETH0_IP="198.51.100.32"
+ETH0_MASK="255.255.255.0"'
+    run_sandbox || return 1
+    [ "$(xsel '//interfaces/wan/if' "$xml_file")" = "re0" ] || return 1
+    grep -q '\[WARN\].*wan.*re0.*WAN_IF' "$LOG"
+}
+
+# t92: Two-role template (wan=re0, lan=re1) on 1-NIC clone (vtnet0).
+t92() {
+    # (a) Explicit WAN_IF=ETH0: wan moves to vtnet0 in --early and normal run; orphaned lan stays on re1 with WARN (does not block wan).
+    setup_sandbox t92a
+    rm -f "$d/firstboot"
+    printf 'version=0.8.1\n' > "$d/golden-image.manifest"
+    add_iface vtnet0 "02:00:aa:bb:cc:21" UP "" "" ""
+    t90_xml '    <wan><descr>WAN</descr><enable/><if>re0</if></wan>
+    <lan><descr>LAN</descr><enable/><if>re1</if></lan>'
+    t90_ctx 'NETWORK="YES"
+WAN_IF="ETH0"
+ETH0_MAC="02:00:aa:bb:cc:21"
+ETH0_IP="198.51.100.40"
+ETH0_MASK="255.255.255.0"'
+    run_early || return 1
+    [ "$(xsel '//interfaces/wan/if' "$xml_file")" = "vtnet0" ] || return 1
+    [ "$(xsel '//interfaces/lan/if' "$xml_file")" = "re1" ] || return 1
+    grep -q '\[WARN\].*lan.*re1.*WAN_IF' "$LOG" || return 1
+    _h1=$(file_md5 "$xml_file")
+    run_sandbox || return 1
+    [ "$(file_md5 "$xml_file")" = "$_h1" ] || return 1
+
+    # (b) Prepared image WITHOUT WAN_IF/LAN_IF/TYPE: 2 orphaned roles != 1 -> neither moves, both warn.
+    setup_sandbox t92b
+    rm -f "$d/firstboot"
+    printf 'version=0.8.1\n' > "$d/golden-image.manifest"
+    add_iface vtnet0 "02:00:aa:bb:cc:22" UP "" "" ""
+    t90_xml '    <wan><descr>WAN</descr><enable/><if>re0</if></wan>
+    <lan><descr>LAN</descr><enable/><if>re1</if></lan>'
+    t90_ctx 'NETWORK="YES"
+ETH0_MAC="02:00:aa:bb:cc:22"
+ETH0_IP="198.51.100.41"
+ETH0_MASK="255.255.255.0"'
+    run_sandbox || return 1
+    [ "$(xsel '//interfaces/wan/if' "$xml_file")" = "re0" ] || return 1
+    [ "$(xsel '//interfaces/lan/if' "$xml_file")" = "re1" ] || return 1
+    grep -q '\[WARN\].*wan.*re0.*WAN_IF' "$LOG" \
+        && grep -q '\[WARN\].*lan.*re1.*WAN_IF' "$LOG"
+}
+
+# t93: VLAN on missing parent (re0.100) stays unmanaged (refused by WAN_IF, not auto-adopted on prepared image).
+t93() {
+    # (a) WAN_IF=ETH0 refused with wan_if_role_unmanaged.
+    setup_sandbox t93a
+    rm -f "$d/firstboot"
+    printf 'version=0.8.1\n' > "$d/golden-image.manifest"
+    add_iface vtnet0 "02:00:aa:bb:cc:31" UP "" "" ""
+    t90_xml '    <wan><descr>WAN</descr><enable/><if>re0.100</if></wan>'
+    t90_ctx 'NETWORK="YES"
+WAN_IF="ETH0"
+ETH0_MAC="02:00:aa:bb:cc:31"
+ETH0_IP="198.51.100.50"
+ETH0_MASK="255.255.255.0"'
+    run_early && return 1
+    [ "$(xsel '//interfaces/wan/if' "$xml_file")" = "re0.100" ] || return 1
+    grep -q 'role wan is held by an unmanaged interface entry' "$LOG" || return 1
+
+    # (b) Prepared image without WAN_IF: VLAN wan stays on re0.100, never auto-adopted.
+    setup_sandbox t93b
+    rm -f "$d/firstboot"
+    printf 'version=0.8.1\n' > "$d/golden-image.manifest"
+    add_iface vtnet0 "02:00:aa:bb:cc:32" UP "" "" ""
+    t90_xml '    <wan><descr>WAN</descr><enable/><if>re0.100</if></wan>'
+    t90_ctx 'NETWORK="YES"
+ETH0_MAC="02:00:aa:bb:cc:32"
+ETH0_IP="198.51.100.51"
+ETH0_MASK="255.255.255.0"'
+    run_sandbox || return 1
+    [ "$(xsel '//interfaces/wan/if' "$xml_file")" = "re0.100" ]
+}
+
+run_case 90 "issue #4: re0->vtnet0 и vtnet0->re0 с WAN_IF/LAN_IF/TYPE в --early и обычном запуске" t90
+run_case 91 "issue #4: без WAN_IF/TYPE перенос только на образе (manifest есть, firstboot нет) при 1+1" t91
+run_case 92 "issue #4: шаблон WAN+LAN на клоне с 1 картой: WAN переносится, LAN остаётся с WARN" t92
+run_case 93 "issue #4: VLAN на отсутствующем родителе остаётся чужим (отказ WAN_IF, нет автопереноса)" t93
+
+# t94: End-to-end from pfcontext-golden-image --all (re0 template) to first ContextOnly --early on vtnet0 clone.
+t94() {
+    setup_sandbox t94
+    mkdir -p "$d/gi_ssh" "$d/gi_root/.ssh" "$d/gi_logs/nginx" "$d/gi_vardb" "$d/gi_run"
+    _crt_b64=$(printf '%s' "-----BEGIN CERTIFICATE-----T94-----END CERTIFICATE-----" | base64 | tr -d '\n')
+    _old_hash='$2y$10$abcdefghijklmnopqrstuuK5Rr4mAmKQmTfBu1eQXqJ0nYKPyU2eO'
+    cat > "$xml_file" <<EOF
+<?xml version="1.0"?>
+<pfsense>
+  <system>
+    <hostname>template-host</hostname>
+    <domain>localdomain</domain>
+    <user>
+      <name>admin</name>
+      <bcrypt-hash>${_old_hash}</bcrypt-hash>
+      <uid>0</uid>
+    </user>
+    <webgui><ssl-certref>abc94</ssl-certref></webgui>
+  </system>
+  <interfaces>
+    <wan>
+      <descr>WAN</descr>
+      <enable/>
+      <if>re0</if>
+      <ipaddr>192.0.2.99</ipaddr>
+      <subnet>24</subnet>
+      <spoofmac>02:00:11:22:33:44</spoofmac>
+      <blockpriv/>
+    </wan>
+  </interfaces>
+  <gateways/>
+  <revision><time>1</time><description>admin@10.0.0.1</description><username>admin</username></revision>
+  <cert><refid>abc94</refid><descr><![CDATA[GUI default (94)]]></descr><crt>${_crt_b64}</crt><prv>PRIV94</prv></cert>
+</pfsense>
+EOF
+    printf '%s' "$_crt_b64" | "$MOCK_BIN/sha256sum" | awk '{print $1}' > "$d/webgui.cert.installed"
+    : > "$d/sshkeys.installed"
+    : > "$d/gi_run/hold"
+    : > "$d/firstboot"
+    printf '#!/bin/sh\nexit 0\n' > "$MOCK_BIN/pkg"
+    printf '#!/bin/sh\nexit 0\n' > "$MOCK_BIN/shutdown"
+    printf '#!/bin/sh\necho 0\n' > "$MOCK_BIN/id"
+    chmod +x "$MOCK_BIN/pkg" "$MOCK_BIN/shutdown" "$MOCK_BIN/id"
+    # Step 1: Run pfcontext-golden-image --all on the re0 template.
+    (
+        export PATH="$MOCK_BIN:$T_SYS_PATH"
+        export PFCTX_MODULES_DIR="$d/modules" PFCTX_STATE_DIR="$d" PFCTX_XML_FILE="$xml_file" \
+            PFCTX_LOG="$LOG" PFCTX_LOG_DIR="$d/gi_logs" PFCTX_VARDB_DIR="$d/gi_vardb" \
+            PFCTX_RULES_DEBUG_OLD="$d/rules.debug.old" PFCTX_SSH_DIR="$d/gi_ssh" \
+            PFCTX_ROOT_HOME="$d/gi_root" PFCTX_CERT_STATE="$d/webgui.cert.installed" \
+            PFCTX_SSHKEY_STATE="$d/sshkeys.installed" PFCTX_CERT_HOLD="$d/gi_run/hold" \
+            PFCTX_FIRSTBOOT_FLAG="$d/firstboot" PFCTX_LOGLEVEL_FILE="$d/loglevel" \
+            PFCTX_RUN_LOCK="$PFCTX_RUN_LOCK" PFCTX_RESIZE_LOCK="$PFCTX_RESIZE_LOCK" \
+            PFCTX_EVENT_DIR="$PFCTX_EVENT_DIR" PFCTX_PKG_BUSY_FILE="$d/pkg.busy" \
+            PFCTX_APPLY_PENDING_FILE="$d/apply.pending" PFCTX_DNS_PENDING_FILE="$d/dns.pending" \
+            PFCTX_CONFIG_LOCK="$PFCTX_CONFIG_LOCK" PFCTX_CONFIG_CACHE="$PFCTX_CONFIG_CACHE" \
+            PFCTX_BACKUP_DIR="$d/backup"
+        sh "$SRC_DIR/usr/local/sbin/pfcontext-golden-image" --all --keep-admin-password --no-poweroff --yes >/dev/null 2>&1
+    ) || { rm -f "$MOCK_BIN/id"; return 1; }
+    rm -f "$MOCK_BIN/id"
+    # Verify --all kept <if>re0</if>, cleared spoofmac/ipaddr, wrote manifest, removed firstboot.
+    [ "$(xsel '//interfaces/wan/if' "$xml_file")" = "re0" ] \
+        && [ -z "$(xsel '//interfaces/wan/spoofmac' "$xml_file")" ] \
+        && [ -z "$(xsel '//interfaces/wan/ipaddr' "$xml_file")" ] \
+        && [ -f "$d/golden-image.manifest" ] && [ ! -e "$d/firstboot" ] || return 1
+    # Step 2: Clone boots with vtnet0 (no WAN_IF): auto-adopted in --early using manifest!
+    add_iface vtnet0 "02:00:aa:bb:cc:94" UP "" "" ""
+    t90_ctx 'NETWORK="YES"
+ETH0_MAC="02:00:aa:bb:cc:94"
+ETH0_IP="198.51.100.94"
+ETH0_MASK="255.255.255.0"'
+    run_early || return 1
+    [ "$(xsel '//interfaces/wan/if' "$xml_file")" = "vtnet0" ] \
+        && [ "$(xsel '//interfaces/wan/ipaddr' "$xml_file")" = "198.51.100.94" ] \
+        && [ "$(xsel '//interfaces/wan/spoofmac' "$xml_file")" = "02:00:aa:bb:cc:94" ] \
+        && [ "$(xcount '//interfaces/wan/blockpriv' "$xml_file")" -eq 1 ]
+}
+
+run_case 94 "issue #4: сквозной путь от pfcontext-golden-image --all (re0) до первого ContextOnly --early (vtnet0)" t94
+
+# t95: fix082 r3 (Dushnila review r2): bridge member TYPE still reserves optN (matching dbcbb73)
+# for both accepted BRIDGE0 members and saved-bridge _br_reserved_macs, while bridge members do not
+# count as free NICs for prepared-image orphaned-role auto-adoption.
+t95() {
+    # (a) Accepted BRIDGE0=ETH1,ETH2 with ETH1_TYPE=opt1 and non-bridge ETH3 -> ETH3 must get opt2 (not opt1).
+    setup_sandbox t95a
+    add_iface vtnet0 "02:00:aa:bb:cc:50" UP "" "" ""
+    add_iface vtnet1 "02:00:aa:bb:cc:51" UP "" "" ""
+    add_iface vtnet2 "02:00:aa:bb:cc:52" UP "" "" ""
+    add_iface vtnet3 "02:00:aa:bb:cc:53" UP "" "" ""
+    t90_xml '    <wan><descr>WAN</descr><enable/><if>vtnet0</if><spoofmac>02:00:aa:bb:cc:50</spoofmac><ipaddr>192.0.2.10</ipaddr><subnet>24</subnet></wan>'
+    t90_ctx 'NETWORK="YES"
+ETH0_MAC="02:00:aa:bb:cc:50"
+ETH0_IP="192.0.2.10"
+ETH0_MASK="255.255.255.0"
+ETH1_MAC="02:00:aa:bb:cc:51"
+ETH1_TYPE="opt1"
+ETH2_MAC="02:00:aa:bb:cc:52"
+ETH3_MAC="02:00:aa:bb:cc:53"
+ETH3_IP="198.51.100.53"
+ETH3_MASK="255.255.255.0"
+BRIDGE0="ETH1,ETH2"'
+    run_early || return 1
+    [ "$(xsel '//interfaces/opt2/if' "$xml_file")" = "vtnet3" ] \
+        && [ "$(xsel '//interfaces/opt1/if' "$xml_file")" != "vtnet3" ] \
+        || { echo "t95a ETH3 got opt1=$(xsel '//interfaces/opt1/if' "$xml_file") opt2=$(xsel '//interfaces/opt2/if' "$xml_file")"; return 1; }
+
+    # (b) Saved bridge (_br_reserved_macs): ETH1 is reserved by an existing bridge and has ETH1_TYPE=opt1;
+    #     non-bridge ETH3 must get opt2 (not opt1).
+    setup_sandbox t95b
+    add_iface vtnet0 "02:00:aa:bb:cc:60" UP "" "" ""
+    add_iface vtnet1 "02:00:aa:bb:cc:61" UP "" "" ""
+    add_iface vtnet2 "02:00:aa:bb:cc:62" UP "" "" ""
+    add_iface vtnet3 "02:00:aa:bb:cc:63" UP "" "" ""
+    cat > "$xml_file" <<'EOF'
+<?xml version="1.0"?>
+<pfsense>
+  <system><hostname>pfsense-test</hostname><domain>localdomain</domain></system>
+  <interfaces>
+    <wan><descr>WAN</descr><enable/><if>vtnet0</if><spoofmac>02:00:aa:bb:cc:60</spoofmac><ipaddr>192.0.2.10</ipaddr><subnet>24</subnet></wan>
+    <opt10><descr>OPT10</descr><enable/><if>vtnet1</if><spoofmac>02:00:aa:bb:cc:61</spoofmac></opt10>
+    <opt11><descr>OPT11</descr><enable/><if>vtnet2</if><spoofmac>02:00:aa:bb:cc:62</spoofmac></opt11>
+    <opt12><descr>BRIDGE0</descr><enable/><if>bridge0</if></opt12>
+  </interfaces>
+  <bridges>
+    <bridged><members>opt10,opt11</members><descr>pfcontext BRIDGE0 #aabbccdd</descr><bridgeif>bridge0</bridgeif></bridged>
+  </bridges>
+  <gateways/>
+</pfsense>
+EOF
+    printf '0\tbridge0\topt12\t02:00:aa:bb:cc:61,02:00:aa:bb:cc:62\tconfirmed\taabbccdd\n' > "$d/bridges"
+    t90_ctx 'NETWORK="YES"
+ETH0_MAC="02:00:aa:bb:cc:60"
+ETH0_IP="192.0.2.10"
+ETH0_MASK="255.255.255.0"
+ETH1_MAC="02:00:aa:bb:cc:61"
+ETH1_TYPE="opt1"
+ETH2_MAC="02:00:aa:bb:cc:62"
+ETH3_MAC="02:00:aa:bb:cc:63"
+ETH3_IP="198.51.100.63"
+ETH3_MASK="255.255.255.0"'
+    run_early || return 1
+    [ "$(xsel '//interfaces/opt2/if' "$xml_file")" = "vtnet3" ] \
+        && [ "$(xsel '//interfaces/opt1/if' "$xml_file")" != "vtnet3" ] \
+        || { echo "t95b ETH3 got opt1=$(xsel '//interfaces/opt1/if' "$xml_file") opt2=$(xsel '//interfaces/opt2/if' "$xml_file")"; return 1; }
+
+    # (c) Prepared image with orphaned wan (re0), BRIDGE0=ETH1,ETH2, and 1 free NIC ETH0 (vtnet0) without WAN_IF:
+    #     bridge members do not interfere with 1+1 auto-adoption of orphaned wan onto vtnet0.
+    setup_sandbox t95c
+    rm -f "$d/firstboot"
+    printf 'version=0.8.1\n' > "$d/golden-image.manifest"
+    add_iface vtnet0 "02:00:aa:bb:cc:70" UP "" "" ""
+    add_iface vtnet1 "02:00:aa:bb:cc:71" UP "" "" ""
+    add_iface vtnet2 "02:00:aa:bb:cc:72" UP "" "" ""
+    t90_xml '    <wan><descr>WAN</descr><enable/><if>re0</if><blockpriv/></wan>'
+    t90_ctx 'NETWORK="YES"
+ETH0_MAC="02:00:aa:bb:cc:70"
+ETH0_IP="192.0.2.70"
+ETH0_MASK="255.255.255.0"
+ETH1_MAC="02:00:aa:bb:cc:71"
+ETH2_MAC="02:00:aa:bb:cc:72"
+BRIDGE0="ETH1,ETH2"'
+    run_early || return 1
+    [ "$(xsel '//interfaces/wan/if' "$xml_file")" = "vtnet0" ] \
+        && [ "$(xsel '//interfaces/wan/ipaddr' "$xml_file")" = "192.0.2.70" ] \
+        || { echo "t95c wan not auto-adopted: wan=$(xsel '//interfaces/wan/if' "$xml_file")"; return 1; }
+    return 0
+}
+
+run_case 95 "fix082 r3: TYPE участника моста (нового и сохранённого) резервирует optN, не мешая автопереносу wan" t95
+
 run_cases_wait
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]
