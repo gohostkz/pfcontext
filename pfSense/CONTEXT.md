@@ -76,7 +76,7 @@ Automatic `optN` roles are bound to the NIC MAC saved in `config.xml`. Removing 
 
 ### 3.4 When a reboot is needed
 
-A new or updated `LANGW` is added live only if no default route exists and its next hop goes unambiguously via LAN; otherwise it needs reboot. A both-member bridge swap needs reboot.
+A new or updated `LANGW` is added live only if no default route exists and its next hop goes unambiguously via LAN; otherwise it needs reboot. A both-member bridge swap needs reboot. Alias changes apply live (§3.7). Reboot or interface reload is needed when an old own IPv4 alias is the first IPv4 on a dynamic main address (kept with a warning). On a disabled or absent interface the live change is skipped.
 
 ### 3.5 LAN gateway
 
@@ -90,7 +90,7 @@ Without a `wan` role in old or new configuration, `ETHx_GATEWAY` on static `lan`
 
 ### 3.7 Interface aliases (`ETHx_ALIASy_*`)
 
-- Aliases are written only to `config.xml` and not applied live; alias-only changes take effect after reboot or interface reapply. They need static IPv4 on the parent role (IPv6: existing main IPv6) and no bridges or members. An invalid alias leaves the previous VIP; for `/1`–`/30` it cannot be network or broadcast.
+- A normal run applies alias changes live without reboot: it adds addresses and takes down removed or changed ones. Only own aliases are touched; main address, other VIPs and default route stay. The filter reloads only after a change with `pf` enabled; when disabled it is untouched and reloads once enabled. Early boot only writes `config.xml`. Aliases need a static IPv4 parent role (IPv6: existing main IPv6) and no bridges or members. An invalid alias keeps the old VIP; for `/1`–`/30` it cannot be network or broadcast.
 - A role with a remaining own VIP never moves; foreign VIPs do not pin roles. A foreign VIP is never changed, but its address conflicts with a new alias. VIP address or `_vip<uniqid>` references block replacement and removal. An own VIP that becomes the new main IPv4 address is removed unless a `_vip<uniqid>` reference refuses the update.
 - If the same run changes interfaces, the `RC_RELOAD_IFACE` and `RC_RELOAD_ALL` rows decide the reload. A vanished `lan` or `optN` and its own VIPs are removed together when the NIC is absent and the context is valid, `NETWORK=YES`, the MAC is absent, all own VIP slots are omitted from the context and their VIPs have no references in `config.xml`, and no other VIP exists. Otherwise a warning keeps both; `wan` is never removed this way and other `lan` sections stay. For manual cleanup, delete the VIP in WebGUI and then the role.
 

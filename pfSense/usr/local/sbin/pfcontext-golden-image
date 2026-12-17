@@ -72,6 +72,8 @@ _gi_firstboot="${PFCTX_FIRSTBOOT_FLAG:-${_gi_state_dir}/firstboot}"
 _gi_loglevel="${PFCTX_LOGLEVEL_FILE:-${_gi_state_dir}/loglevel}"
 _gi_apply_pending="${PFCTX_APPLY_PENDING_FILE:-/var/run/pfcontext.apply.pending}"
 _gi_dns_pending="${PFCTX_DNS_PENDING_FILE:-/var/run/pfcontext.dns.pending}"
+_gi_vip_pending="${PFCTX_VIP_PENDING_FILE:-/var/run/pfcontext.vip.pending}"
+_gi_vip_filter="${PFCTX_VIP_FILTER_FILE:-/var/run/pfcontext.vip.filter}"
 export PFCTX_RUN_LOCK PFCTX_RESIZE_LOCK PFCTX_EVENT_DIR PFCTX_PKG_BUSY_FILE
 
 # Words that mark a leaf element of config.xml as a secret; found ones are only reported.
@@ -954,6 +956,8 @@ gi_clean_state() {
     gi_rm_file "${_gi_state_dir}/net.pid"
     gi_rm_file "$_gi_apply_pending"
     gi_rm_file "$_gi_dns_pending"
+    gi_rm_file "$_gi_vip_pending"
+    gi_rm_file "$_gi_vip_filter"
     if [ -d "$PFCTX_EVENT_DIR" ] && [ ! -L "$PFCTX_EVENT_DIR" ]; then
         for _gcs_f in "$PFCTX_EVENT_DIR"/* "$PFCTX_EVENT_DIR"/.[!.]*; do
             [ -e "$_gcs_f" ] || [ -L "$_gcs_f" ] || continue

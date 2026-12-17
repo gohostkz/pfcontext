@@ -314,7 +314,7 @@ t03() {
 }
 
 # ---------------------------------------------------------------- 4
-# Real pkg create output + --no-repo option: manifest, ABI, xmlstarlet, 24 files, valid SHA256SUMS
+# Real pkg create output + --no-repo option: manifest, ABI, xmlstarlet, 25 files, valid SHA256SUMS
 t04() {
     [ -s "$SHARED_PKG" ] && [ -s "${SHARED_PKG}.sha256" ] \
         && [ -s "$SHARED_DIST/SHA256SUMS" ] || return 1
@@ -328,7 +328,7 @@ t04() {
     printf '%s\n' "$_info" | grep -qE "^Architecture[[:space:]]*:[[:space:]]*${PKG_ABI}$" || return 1
     "$PKG_REAL" info -d -F "$SHARED_PKG" | grep -q 'xmlstarlet' || return 1
     _cnt=$("$PKG_REAL" info -l -F "$SHARED_PKG" | grep -cE '^[[:space:]]*/' || true)
-    [ "$_cnt" -eq 24 ] || return 1
+    [ "$_cnt" -eq 25 ] || return 1
 
     # Also verify --target custom --no-repo builds flat .pkg + .sha256 without creating repo/
     _nr="$TMPDIR_ROOT/t04_norepo"
@@ -339,7 +339,7 @@ t04() {
 }
 
 # ---------------------------------------------------------------- 5
-# Archive & manifest inspection: root:wheel ownership, all 24 file modes, only 2 owned dirs
+# Archive & manifest inspection: root:wheel ownership, all 25 file modes, only 2 owned dirs
 t05() {
     [ -s "$SHARED_PKG" ] || return 1
     _tv=$("$BSDTAR_BIN" -tvf "$SHARED_PKG") || return 1
@@ -356,6 +356,7 @@ t05() {
         /etc/phpshellsessions/pfctxSshd \
         /etc/phpshellsessions/pfctxBridgeCreate \
         /etc/phpshellsessions/pfctxBridgeDestroy \
+        /etc/phpshellsessions/pfctxVipApply \
         /usr/local/sbin/pfcontext-golden-image; do
         printf '%s\n' "$_tv" | grep -qE "^-rwxr-xr-x .* root[[:space:]]+wheel .*${_f755}\$" || return 1
     done
@@ -414,7 +415,7 @@ t07() {
 }
 
 # ---------------------------------------------------------------- 8
-# GREEN install from local pkg repo (with xmlstarlet 1.6.1_1): all 24 files installed, config/SSH/rc.initial untouched
+# GREEN install from local pkg repo (with xmlstarlet 1.6.1_1): all 25 files installed, config/SSH/rc.initial untouched
 t08() {
     _d="$TMPDIR_ROOT/t08"
     mkdir -p "$_d/repo"

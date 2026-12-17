@@ -1,0 +1,432 @@
+/*
+ * pfctxVipApply
+ *
+ * pfcontext: reconcile live IP Alias VIP addresses of pfcontext-owned VIPs on a
+ * running pfSense VM without rebooting or restarting whole interfaces:
+ *   1. Bring down removed/changed previously-owned VIPs listed in PFCTX_VIP_PENDING_FILE
+ *      via interface_vip_bring_down(), strictly refusing to remove any primary interface
+ *      address, any foreign/CARP/ProxyARP/Other VIP, or any unchanged current own VIP.
+ *   2. Configure missing current pfcontext-owned IP Alias VIPs from config.xml via
+ *      interface_ipalias_configure().
+ *   3. Call filter_configure() AT MOST ONCE, ONLY when at least one address was actually
+ *      added or removed AND pf(4) is currently Enabled (never when pf is Disabled).
+ *
+ * Inputs (environment):
+ *   PFCTX_VIP_PENDING_FILE - optional path to pending bring-down list
+ *                            (lines: "<role>\t<real_if>\t<subnet>\t<subnet_bits>")
+ *   PFCTX_VIP_FILTER_FILE  - optional path to deferred filter reload marker
+ *                            (0600, atomic, symlink rejected; written before first live
+ *                            mutation, removed only after successful filter_configure())
+ *   PFCTX_VIP_ALLOW_ADD    - "0" disables adding missing VIPs and deferred filter-only reload
+ *   PFCTX_IFCONFIG_BIN     - optional path to ifconfig (default /sbin/ifconfig)
+ *   PFCTX_PFCTL_BIN        - optional path to pfctl (default /sbin/pfctl)
+ *
+ * Output sentinel:
+ *   "PFCTX_VIP:ok changed=<0|1> added=<N> removed=<N> skipped=<N> filter=<0|1>"
+ *   "PFCTX_VIP:partial changed=<0|1> added=<N> removed=<N> skipped=<N> errors=<N> filter=<0|1>"
+ *   "PFCTX_VIP:missing_api"
+ */
+
+$ifconfig_bin = getenv('PFCTX_IFCONFIG_BIN');
+if (!is_string($ifconfig_bin) || $ifconfig_bin === '') {
+	$ifconfig_bin = '/sbin/ifconfig';
+}
+$pfctl_bin = getenv('PFCTX_PFCTL_BIN');
+if (!is_string($pfctl_bin) || $pfctl_bin === '') {
+	$pfctl_bin = '/sbin/pfctl';
+}
+$pending_file = getenv('PFCTX_VIP_PENDING_FILE');
+if (!is_string($pending_file)) {
+	$pending_file = '';
+}
+$filter_file = getenv('PFCTX_VIP_FILTER_FILE');
+if (!is_string($filter_file)) {
+	$filter_file = '';
+}
+$allow_add = (getenv('PFCTX_VIP_ALLOW_ADD') !== '0');
+
+require_once("config.inc");
+require_once("functions.inc");
+require_once("interfaces.inc");
+require_once("filter.inc");
+
+if (!function_exists('interface_ipalias_configure') || !function_exists('interface_vip_bring_down')) {
+	echo "PFCTX_VIP:missing_api\n";
+	return;
+}
+
+$canon_ip = function ($raw) {
+	$s = trim((string)$raw);
+	if ($s === '') {
+		return '';
+	}
+	$pct = strpos($s, '%');
+	if ($pct !== false) {
+		$s = substr($s, 0, $pct);
+	}
+	$bin = @inet_pton($s);
+	if ($bin === false) {
+		return '';
+	}
+	$out = @inet_ntop($bin);
+	return is_string($out) ? strtolower($out) : '';
+};
+
+$hex_mask_to_prefix = function ($hex) {
+	$h = strtolower(trim((string)$hex));
+	if (strpos($h, '0x') === 0) {
+		$h = substr($h, 2);
+	}
+	if (!preg_match('/^[0-9a-f]{8}$/', $h)) {
+		return -1;
+	}
+	$bits = '';
+	for ($i = 0; $i < 8; $i++) {
+		$bits .= str_pad(base_convert($h[$i], 16, 2), 4, '0', STR_PAD_LEFT);
+	}
+	if (!preg_match('/^(1*)(0*)$/', $bits, $m)) {
+		return -1;
+	}
+	return strlen($m[1]);
+};
+
+$read_live_addrs = function ($dev) use ($ifconfig_bin, $canon_ip, $hex_mask_to_prefix) {
+	$out = [];
+	$rc = 1;
+	exec(escapeshellarg($ifconfig_bin) . " " . escapeshellarg($dev) . " 2>&1", $out, $rc);
+	if ($rc !== 0) {
+		return null;
+	}
+	$exact = [];
+	$any_ip = [];
+	$first_v4 = '';
+	foreach ($out as $line) {
+		if (preg_match('/^\s+inet\s+([0-9.]+)\s+netmask\s+(0x[0-9a-fA-F]+|[0-9.]+)/', $line, $m)) {
+			$c = $canon_ip($m[1]);
+			$p = $hex_mask_to_prefix($m[2]);
+			if ($p < 0 && strpos($m[2], '.') !== false) {
+				$mb = @inet_pton($m[2]);
+				if ($mb !== false && strlen($mb) === 4) {
+					$p = $hex_mask_to_prefix('0x' . bin2hex($mb));
+				}
+			}
+			if ($c !== '' && $p >= 0) {
+				$exact[$c . '/' . $p] = true;
+				$any_ip[$c] = true;
+				if ($first_v4 === '') {
+					$first_v4 = $c;
+				}
+			}
+		} elseif (preg_match('/^\s+inet6\s+([0-9a-fA-F:]+)(?:%[^\s]+)?\s+prefixlen\s+([0-9]+)/', $line, $m)) {
+			$c = $canon_ip($m[1]);
+			$p = (int)$m[2];
+			if ($c !== '' && $p >= 0 && $p <= 128) {
+				$exact[$c . '/' . $p] = true;
+				$any_ip[$c] = true;
+			}
+		}
+	}
+	return ['exact' => $exact, 'any' => $any_ip, 'first_v4' => $first_v4];
+};
+
+$is_own_vip = function ($vip) use ($canon_ip) {
+	if (!is_array($vip)) {
+		return false;
+	}
+	$mode = isset($vip['mode']) ? trim((string)$vip['mode']) : '';
+	if ($mode !== 'ipalias') {
+		return false;
+	}
+	$descr = isset($vip['descr']) ? trim((string)$vip['descr']) : '';
+	if (!preg_match('/^pfcontext ETH(0|[1-9][0-9]*)_ALIAS(0|[1-9][0-9]*) #[0-9a-f]{8}$/', $descr, $m)) {
+		return false;
+	}
+	$x = (int)$m[1];
+	$y = (int)$m[2];
+	if ($x > 50 || $y > 63) {
+		return false;
+	}
+	$role = isset($vip['interface']) ? trim((string)$vip['interface']) : '';
+	$sub = isset($vip['subnet']) ? trim((string)$vip['subnet']) : '';
+	$bits = isset($vip['subnet_bits']) ? trim((string)$vip['subnet_bits']) : '';
+	if ($role === '' || $canon_ip($sub) === '' || !preg_match('/^[0-9]+$/', $bits)) {
+		return false;
+	}
+	return true;
+};
+
+$pf_is_enabled = function () use ($pfctl_bin) {
+	$out = [];
+	$rc = 1;
+	exec(escapeshellarg($pfctl_bin) . " -s info 2>&1", $out, $rc);
+	if ($rc !== 0) {
+		return false;
+	}
+	foreach ($out as $line) {
+		if (preg_match('/^Status:\s*Enabled\b/', trim($line))) {
+			return true;
+		}
+	}
+	return false;
+};
+
+config_read_file(true);
+$ifaces = config_get_path('interfaces', []);
+if (!is_array($ifaces)) {
+	$ifaces = [];
+}
+$vips = config_get_path('virtualip/vip', []);
+if (!is_array($vips)) {
+	$vips = [];
+}
+
+/* Build protected IP sets from current config.xml:
+ * - primary IPv4/IPv6 of every configured interface (never bring down)
+ * - every foreign IP Alias, CARP, ProxyARP, or Other VIP (never bring down)
+ * - every current own IP Alias exact (real_if|canon_ip|bits) (keep intact)
+ */
+$protected_primary = [];
+$role_to_dev = [];
+$role_enabled = [];
+$dev_is_dynamic = [];
+foreach ($ifaces as $rname => $icfg) {
+	if (!is_array($icfg)) {
+		continue;
+	}
+	$dev = isset($icfg['if']) ? trim((string)$icfg['if']) : '';
+	if ($dev !== '') {
+		$role_to_dev[(string)$rname] = $dev;
+		$raw_v4 = isset($icfg['ipaddr']) ? trim((string)$icfg['ipaddr']) : '';
+		$is_dyn = ($raw_v4 !== '' && strtolower($raw_v4) !== 'none' && $canon_ip($raw_v4) === '');
+		if (!isset($dev_is_dynamic[$dev]) || $is_dyn) {
+			$dev_is_dynamic[$dev] = $is_dyn;
+		}
+	}
+	$role_enabled[(string)$rname] = isset($icfg['enable']);
+	foreach (['ipaddr', 'ipaddrv6'] as $k) {
+		if (isset($icfg[$k])) {
+			$c = $canon_ip($icfg[$k]);
+			if ($c !== '') {
+				$protected_primary[$c] = true;
+			}
+		}
+	}
+}
+
+$protected_non_own_vip = [];
+$current_own_exact = [];
+$own_vips = [];
+foreach ($vips as $vip) {
+	if (!is_array($vip)) {
+		continue;
+	}
+	$c = isset($vip['subnet']) ? $canon_ip($vip['subnet']) : '';
+	$bits = isset($vip['subnet_bits']) ? trim((string)$vip['subnet_bits']) : '';
+	$role = isset($vip['interface']) ? trim((string)$vip['interface']) : '';
+	if ($is_own_vip($vip)) {
+		$own_vips[] = $vip;
+		if (isset($role_to_dev[$role]) && $c !== '' && $bits !== '') {
+			$current_own_exact[$role_to_dev[$role] . '|' . $c . '|' . $bits] = true;
+		}
+	} else {
+		if ($c !== '') {
+			$protected_non_own_vip[$c] = true;
+		}
+	}
+}
+
+$ensure_filter_marker = function () use ($filter_file) {
+	if ($filter_file === '') {
+		return true;
+	}
+	if (is_link($filter_file) || (file_exists($filter_file) && !is_file($filter_file))) {
+		return false;
+	}
+	if (is_file($filter_file)) {
+		return true;
+	}
+	$dir = dirname($filter_file);
+	if (is_link($dir) || !is_dir($dir)) {
+		return false;
+	}
+	$old_umask = umask(0077);
+	$tmp = $dir . '/.vipflt.' . getmypid() . '.' . bin2hex(random_bytes(4));
+	$fp = @fopen($tmp, 'x');
+	umask($old_umask);
+	if ($fp === false) {
+		return false;
+	}
+	@chmod($tmp, 0600);
+	$ok = (@fwrite($fp, "pending=1\n") !== false);
+	@fflush($fp);
+	@fclose($fp);
+	if (!$ok || !@rename($tmp, $filter_file)) {
+		@unlink($tmp);
+		return false;
+	}
+	return is_file($filter_file) && !is_link($filter_file);
+};
+
+$added = 0;
+$removed = 0;
+$skipped = 0;
+$errors = 0;
+$changed = false;
+$marker_failed = false;
+
+/* Step 1: Bring down removed/changed previously-owned VIPs from PFCTX_VIP_PENDING_FILE. */
+if ($pending_file !== '' && file_exists($pending_file) && !is_link($pending_file) && is_file($pending_file)) {
+	$lines = @file($pending_file, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
+	if (is_array($lines)) {
+		$seen_bd = [];
+		foreach ($lines as $raw_line) {
+			$parts = explode("\t", $raw_line);
+			if (count($parts) < 4) {
+				continue;
+			}
+			$old_role = trim($parts[0]);
+			$old_dev = trim($parts[1]);
+			$old_sub = trim($parts[2]);
+			$old_bits = trim($parts[3]);
+			$c = $canon_ip($old_sub);
+			if ($c === '' || !preg_match('/^[0-9]+$/', $old_bits)) {
+				continue;
+			}
+			$target_dev = $old_dev;
+			if ($target_dev === '' && isset($role_to_dev[$old_role])) {
+				$target_dev = $role_to_dev[$old_role];
+			}
+			if ($target_dev === '' || !preg_match('/^[A-Za-z0-9_.:-]+$/', $target_dev)) {
+				$skipped++;
+				continue;
+			}
+			$bd_key = $target_dev . '|' . $c . '|' . $old_bits;
+			if (isset($seen_bd[$bd_key])) {
+				continue;
+			}
+			$seen_bd[$bd_key] = true;
+
+			/* Hard safety guards (Requirement 3): never remove primary IP, foreign/CARP VIP, or unchanged own VIP. */
+			if (isset($protected_primary[$c]) || isset($protected_non_own_vip[$c]) || isset($current_own_exact[$bd_key])) {
+				$skipped++;
+				continue;
+			}
+			if (function_exists('does_interface_exist') && !does_interface_exist($target_dev)) {
+				$skipped++;
+				continue;
+			}
+			$live = $read_live_addrs($target_dev);
+			if ($live === null) {
+				echo "PFCTX_VIP:error_ifconfig dev={$target_dev} phase=remove\n";
+				$errors++;
+				continue;
+			}
+			/* Guard live first IPv4 ONLY for dynamic ipaddr (e.g. dhcp): warn and drop from pending so it does not loop. */
+			if (!empty($dev_is_dynamic[$target_dev]) && $live['first_v4'] !== '' && $live['first_v4'] === $c) {
+				echo "PFCTX_VIP:warn_dynamic_primary dev={$target_dev} addr={$c}/{$old_bits}\n";
+				$skipped++;
+				continue;
+			}
+			/* Only bring down if the exact address/prefix is actually present on the live interface. */
+			if (!isset($live['exact'][$c . '/' . $old_bits])) {
+				continue;
+			}
+			$bd_iface_arg = $target_dev;
+			if ($old_role !== '' && function_exists('get_real_interface') && get_real_interface($old_role) === $target_dev) {
+				$bd_iface_arg = $old_role;
+			}
+			$bd_vip = [
+				'mode' => 'ipalias',
+				'interface' => $bd_iface_arg,
+				'subnet' => $old_sub,
+				'subnet_bits' => $old_bits,
+			];
+			if (!$ensure_filter_marker()) {
+				echo "PFCTX_VIP:filter_marker_error path={$filter_file}\n";
+				$errors++;
+				$marker_failed = true;
+				break;
+			}
+			interface_vip_bring_down($bd_vip);
+			$live_after = $read_live_addrs($target_dev);
+			if ($live_after === null || isset($live_after['exact'][$c . '/' . $old_bits])) {
+				$errors++;
+			} else {
+				$removed++;
+				$changed = true;
+			}
+		}
+	}
+}
+
+/* Step 2: Configure missing current pfcontext-owned IP Alias VIPs from config.xml (only when NETWORK=YES). */
+if ($allow_add && !$marker_failed) {
+foreach ($own_vips as $vip) {
+	$role = trim((string)$vip['interface']);
+	$sub = trim((string)$vip['subnet']);
+	$bits = trim((string)$vip['subnet_bits']);
+	$c = $canon_ip($sub);
+	if ($role === '' || $c === '' || $bits === '') {
+		continue;
+	}
+	if (!isset($role_to_dev[$role]) || empty($role_enabled[$role])) {
+		echo "PFCTX_VIP:skip_iface role={$role} addr={$c}/{$bits} reason=missing_or_disabled\n";
+		$skipped++;
+		continue;
+	}
+	$dev = $role_to_dev[$role];
+	if (function_exists('does_interface_exist') && !does_interface_exist($dev)) {
+		echo "PFCTX_VIP:skip_iface role={$role} dev={$dev} addr={$c}/{$bits} reason=device_absent\n";
+		$skipped++;
+		continue;
+	}
+	$live = $read_live_addrs($dev);
+	if ($live === null) {
+		echo "PFCTX_VIP:error_ifconfig dev={$dev} phase=add\n";
+		$errors++;
+		continue;
+	}
+	if (isset($live['exact'][$c . '/' . $bits])) {
+		continue;
+	}
+	if (!$ensure_filter_marker()) {
+		echo "PFCTX_VIP:filter_marker_error path={$filter_file}\n";
+		$errors++;
+		$marker_failed = true;
+		break;
+	}
+	interface_ipalias_configure($vip);
+	$live_after = $read_live_addrs($dev);
+	if ($live_after === null || !isset($live_after['exact'][$c . '/' . $bits])) {
+		$errors++;
+	} else {
+		$added++;
+		$changed = true;
+	}
+}
+}
+
+/* Step 3: Reload filter AT MOST ONCE when (changed OR (NETWORK=YES && marker exists)) AND pf is Enabled.
+ * Remove the marker ONLY after successful filter_configure() while pf is Enabled; leave it when pf is Disabled. */
+$filter_reloaded = 0;
+$marker_exists = ($filter_file !== '' && !is_link($filter_file) && is_file($filter_file));
+if (!$marker_failed && ($changed || ($allow_add && $marker_exists))) {
+	if ($pf_is_enabled()) {
+		if (function_exists('filter_configure')) {
+			filter_configure();
+			$filter_reloaded = 1;
+			if ($filter_file !== '' && (file_exists($filter_file) || is_link($filter_file))) {
+				if (is_link($filter_file) || !@unlink($filter_file) || file_exists($filter_file)) {
+					echo "PFCTX_VIP:filter_marker_clear_error path={$filter_file}\n";
+					$errors++;
+				}
+			}
+		}
+	}
+}
+
+if ($errors > 0) {
+	echo "PFCTX_VIP:partial changed=" . ($changed ? '1' : '0') . " added={$added} removed={$removed} skipped={$skipped} errors={$errors} filter={$filter_reloaded}\n";
+} else {
+	echo "PFCTX_VIP:ok changed=" . ($changed ? '1' : '0') . " added={$added} removed={$removed} skipped={$skipped} filter={$filter_reloaded}\n";
+}

@@ -283,6 +283,26 @@ if [ -z "${PFCTX_APPLY_PENDING_FILE:-}" ]; then
         PFCTX_APPLY_PENDING_FILE="/var/run/pfcontext.apply.pending"
     fi
 fi
+if [ -z "${PFCTX_VIP_PENDING_FILE:-}" ]; then
+    if [ "$PFCTX_DNS_PENDING_FILE" != "/var/run/pfcontext.dns.pending" ]; then
+        PFCTX_VIP_PENDING_FILE="$(dirname -- "$PFCTX_DNS_PENDING_FILE")/pfcontext.vip.pending"
+    elif [ "$PFCTX_RUN_LOCK" != "/var/run/pfcontext.lock" ]; then
+        PFCTX_VIP_PENDING_FILE="$(dirname -- "$PFCTX_RUN_LOCK")/pfcontext.vip.pending"
+    else
+        PFCTX_VIP_PENDING_FILE="/var/run/pfcontext.vip.pending"
+    fi
+fi
+if [ -z "${PFCTX_VIP_FILTER_FILE:-}" ]; then
+    if [ "$PFCTX_VIP_PENDING_FILE" != "/var/run/pfcontext.vip.pending" ]; then
+        PFCTX_VIP_FILTER_FILE="$(dirname -- "$PFCTX_VIP_PENDING_FILE")/pfcontext.vip.filter"
+    elif [ "$PFCTX_DNS_PENDING_FILE" != "/var/run/pfcontext.dns.pending" ]; then
+        PFCTX_VIP_FILTER_FILE="$(dirname -- "$PFCTX_DNS_PENDING_FILE")/pfcontext.vip.filter"
+    elif [ "$PFCTX_RUN_LOCK" != "/var/run/pfcontext.lock" ]; then
+        PFCTX_VIP_FILTER_FILE="$(dirname -- "$PFCTX_RUN_LOCK")/pfcontext.vip.filter"
+    else
+        PFCTX_VIP_FILTER_FILE="/var/run/pfcontext.vip.filter"
+    fi
+fi
 PFCTX_BACKUP_KEEP="${PFCTX_BACKUP_KEEP:-30}"
 PFCTX_REQUIRE_DNS_RELOAD="${PFCTX_REQUIRE_DNS_RELOAD:-0}"
 PFCTX_LOG_DEBUG="${PFCTX_LOG_DEBUG:-0}"
@@ -298,7 +318,7 @@ fi
 export PFCTX_VERSION PFCTX_RUN_ID PFCTX_RERUN_COUNT PFCTX_MAX_RERUNS PFCTX_RUN_LOCK PFCTX_EVENT_DIR PFCTX_EVENT_TYPE PFCTX_CLAIMED_EVENTS \
        PFCTX_MAX_RETRIES PFCTX_RETRY_BASE_DELAY PFCTX_RETRY_MAX_DELAY PFCTX_NO_ENQUEUE_ON_BUSY PFCTX_ERROR_CLASS PFCTX_ERROR_REASON \
        PFCTX_PKG_BUSY_FILE PFCTX_BOOTING_FILE PFCTX_RESIZE_LOCK PFCTX_RESOLV_CONF PFCTX_VAR_ETC_DIR PFCTX_MAX_DNS_SERVERS \
-       PFCTX_PFSENSE_INC_DIR PFCTX_DNS_RELOAD_CMD PFCTX_DNS_PHP_BIN PFCTX_DNS_PENDING_FILE PFCTX_APPLY_PENDING_FILE PFCTX_BACKUP_KEEP PFCTX_REQUIRE_DNS_RELOAD PFCTX_LOG_DEBUG
+       PFCTX_PFSENSE_INC_DIR PFCTX_DNS_RELOAD_CMD PFCTX_DNS_PHP_BIN PFCTX_DNS_PENDING_FILE PFCTX_APPLY_PENDING_FILE PFCTX_VIP_PENDING_FILE PFCTX_VIP_FILTER_FILE PFCTX_BACKUP_KEEP PFCTX_REQUIRE_DNS_RELOAD PFCTX_LOG_DEBUG
 
 # Early mode owns its mount of the context device: release it on every exit path, signals included.
 # Only a mount of CONTEXT_DEV on CONTEXT_MOUNT is released. Args: none. Returns: 0.
@@ -1019,7 +1039,7 @@ readonly _pfctx_ctl_vars="
   AUTHORIZED_KEYS_FILE PFCTX_PF_PID_FILE PFCTX_SSHD_PID PFCTX_FIRSTBOOT_FLAG FIRSTBOOT_FLAG PFCTX_GOLDEN_MANIFEST PFCTX_BOOT_ID
   PFCTX_PKG_BUSY_FILE PFCTX_BOOTING_FILE PFCTX_RESIZE_LOCK PFCTX_RESOLV_CONF PFCTX_VAR_ETC_DIR
   PFCTX_MAX_DNS_SERVERS PFCTX_PFSENSE_INC_DIR PFCTX_DNS_RELOAD_CMD PFCTX_DNS_PHP_BIN PFCTX_DNS_PENDING_FILE
-  PFCTX_APPLY_PENDING_FILE PFCTX_BACKUP_KEEP PFCTX_REQUIRE_DNS_RELOAD RC_RELOAD_DNS PFCTX_DNS_LIST
+  PFCTX_APPLY_PENDING_FILE PFCTX_VIP_PENDING_FILE PFCTX_VIP_FILTER_FILE PFCTX_BACKUP_KEEP PFCTX_REQUIRE_DNS_RELOAD RC_RELOAD_DNS PFCTX_DNS_LIST
   PFCTX_DNS_COUNT PFCTX_RUN_LOCK PFCTX_EVENT_DIR PFCTX_EVENT_TYPE PFCTX_NOW_EPOCH PFCTX_MAX_RERUNS
   PFCTX_RERUN_COUNT PFCTX_RUN_ID PFCTX_MAX_RETRIES PFCTX_RETRY_BASE_DELAY PFCTX_RETRY_MAX_DELAY
   PFCTX_NO_ENQUEUE_ON_BUSY PFCTX_ERROR_CLASS PFCTX_ERROR_REASON PFCTX_VERSION PFCTX_LOCK_INHERITED
@@ -7179,10 +7199,179 @@ EOF_AXA
             DELETE) _al_verb="removed" ;;
             *) _al_verb="updated" ;;
         esac
-        pfctx_log "INFO" "ContextOnly" "CHANGED" 0 "Alias ETH${_ax}_ALIAS${_ay} (${_aa}/${_abits} on ${_ar}): ${_al_verb} in config.xml (applied on next reboot or interface reload)"
+        if [ "${_ctx_early:-0}" -eq 1 ]; then
+            pfctx_log "INFO" "ContextOnly" "CHANGED" 0 "Alias ETH${_ax}_ALIAS${_ay} (${_aa}/${_abits} on ${_ar}): ${_al_verb} in config.xml (early boot)"
+        else
+            pfctx_log "INFO" "ContextOnly" "CHANGED" 0 "Alias ETH${_ax}_ALIAS${_ay} (${_aa}/${_abits} on ${_ar}): ${_al_verb} in config.xml"
+        fi
     done <<EOF_AXL
 $_alias_xml_actions
 EOF_AXL
+    return 0
+}
+
+# Persist previously-owned VIPs scheduled for removal or address/mask/role change into
+# $PFCTX_VIP_PENDING_FILE (0600, atomic, symlink rejected) BEFORE config.xml commit so an
+# interrupted run is finished on the next run even when config.xml is already UNCHANGED.
+# Args: none. Uses: _alias_xml_actions, _alias_own_lines, xml_file, PFCTX_VIP_PENDING_FILE.
+# Sets: _ctx_vip_pending_pre, _ctx_vip_pending_prior, _ctx_vip_pending_written. Returns: 0.
+_ctx_vip_pending_pre=0
+_ctx_vip_pending_prior=""
+_ctx_vip_pending_written=0
+_ctx_alias_vip_pending_stage() {
+    _ctx_vip_pending_pre=0
+    _ctx_vip_pending_prior=""
+    _ctx_vip_pending_written=0
+    [ "${_ctx_early:-0}" -eq 0 ] || return 0
+    [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ] || return 0
+    if [ -L "$PFCTX_VIP_PENDING_FILE" ] || { [ -e "$PFCTX_VIP_PENDING_FILE" ] && [ ! -f "$PFCTX_VIP_PENDING_FILE" ]; }; then
+        XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
+        pfctx_set_error_class "PERMANENT" "invalid_vip_pending_file"
+        pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Refusing invalid or symlink VIP pending file $PFCTX_VIP_PENDING_FILE before config.xml sync"
+        return 0
+    fi
+    if [ -f "$PFCTX_VIP_PENDING_FILE" ]; then
+        _ctx_vip_pending_pre=1
+        _ctx_vip_pending_prior=$(cat "$PFCTX_VIP_PENDING_FILE" 2>/dev/null || true)
+    fi
+    [ -n "${_alias_xml_actions:-}" ] || return 0
+    _vps_tab=$(printf '\t')
+    _vps_nl='
+'
+    _vps_new=""
+    while IFS="$_vps_tab" read -r _act _ax _ay _ar _aa _abits _auid _aid8; do
+        [ -n "${_act:-}" ] || continue
+        _old_r=""; _old_a=""; _old_b=""
+        case "$_act" in
+            DELETE)
+                _old_r="$_ar"; _old_a="$_aa"; _old_b="$_abits"
+                ;;
+            UPDATE_BITS|RETAG)
+                while IFS="$_vps_tab" read -r _ox _oy _ob _or2 _oa2 _ob2 _ou2 _oi2; do
+                    if [ "${_ou2:-}" = "$_auid" ]; then
+                        if [ "$_or2" != "$_ar" ] || [ "$_oa2" != "$_aa" ] || [ "$_ob2" != "$_abits" ]; then
+                            _old_r="$_or2"; _old_a="$_oa2"; _old_b="$_ob2"
+                        fi
+                        break
+                    fi
+                done <<EOF_VPO
+${_alias_own_lines:-}
+EOF_VPO
+                ;;
+        esac
+        [ -n "$_old_r" ] && [ -n "$_old_a" ] && [ -n "$_old_b" ] || continue
+        _old_if=$(xml sel -t -v "normalize-space(//interfaces/${_old_r}/if[1])" "$xml_file" 2>/dev/null || true)
+        _vps_new="${_vps_new}${_vps_new:+$_vps_nl}${_old_r}${_vps_tab}${_old_if}${_vps_tab}${_old_a}${_vps_tab}${_old_b}"
+    done <<EOF_VPA
+$_alias_xml_actions
+EOF_VPA
+    [ -n "$_vps_new" ] || return 0
+    _vps_merged="$_vps_new"
+    if [ -n "$_ctx_vip_pending_prior" ]; then
+        _vps_merged=$(printf '%s\n%s\n' "$_ctx_vip_pending_prior" "$_vps_new" | awk 'NF && !seen[$0]++')
+    else
+        _vps_merged=$(printf '%s\n' "$_vps_new" | awk 'NF && !seen[$0]++')
+    fi
+    _vps_dir=$(dirname -- "$PFCTX_VIP_PENDING_FILE")
+    if [ -L "$_vps_dir" ] || [ ! -d "$_vps_dir" ] \
+        || ! pfctx_event_write_atomic "$_vps_dir" "$PFCTX_VIP_PENDING_FILE" "$_vps_merged"; then
+        XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
+        pfctx_set_error_class "TRANSIENT" "vip_pending_write_failed"
+        pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Failed persisting VIP pending file $PFCTX_VIP_PENDING_FILE before config.xml sync"
+        return 0
+    fi
+    _ctx_vip_pending_written=1
+    return 0
+}
+
+# Reconcile live pfcontext-owned IP Alias VIPs on the running VM after config.xml commit,
+# service reload and PFCTL switch, without rebooting or restarting whole interfaces.
+# Args: none. Uses: xml_file, PFCTX_VIP_PENDING_FILE, PFCTX_BOOTING_FILE. Returns: 0.
+_ctx_alias_live_apply() {
+    [ "${_ctx_early:-0}" -eq 0 ] || return 0
+    [ ! -e "${PFCTX_BOOTING_FILE:-/var/run/booting}" ] || return 0
+    [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${PASSWORD_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ] || return 0
+    case "${XML_COMMIT_STATE:-}" in
+        SAVED|UNCHANGED|"") ;;
+        *) return 0 ;;
+    esac
+    if [ -L "$PFCTX_VIP_PENDING_FILE" ] || { [ -e "$PFCTX_VIP_PENDING_FILE" ] && [ ! -f "$PFCTX_VIP_PENDING_FILE" ]; }; then
+        CONTEXT_ERROR="YES"; export CONTEXT_ERROR
+        pfctx_set_error_class "PERMANENT" "invalid_vip_pending_file"
+        pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Refusing invalid or symlink VIP pending file $PFCTX_VIP_PENDING_FILE"
+        return 0
+    fi
+    if [ -L "$PFCTX_VIP_FILTER_FILE" ] || { [ -e "$PFCTX_VIP_FILTER_FILE" ] && [ ! -f "$PFCTX_VIP_FILTER_FILE" ]; }; then
+        CONTEXT_ERROR="YES"; export CONTEXT_ERROR
+        pfctx_set_error_class "PERMANENT" "invalid_vip_filter_file"
+        pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Refusing invalid or symlink VIP filter marker $PFCTX_VIP_FILTER_FILE"
+        return 0
+    fi
+    _ala_has_pend=0
+    [ -f "$PFCTX_VIP_PENDING_FILE" ] && _ala_has_pend=1
+    _ala_has_flt=0
+    [ -f "$PFCTX_VIP_FILTER_FILE" ] && _ala_has_flt=1
+    _ala_allow_add=0
+    [ "${NETWORK:-}" = "YES" ] && _ala_allow_add=1
+    if [ "$_ala_allow_add" -eq 0 ]; then
+        # When NETWORK!=YES, never add VIPs or run deferred filter reload without changes;
+        # only drain an already-recorded pending removal list.
+        [ "$_ala_has_pend" -eq 1 ] || return 0
+    else
+        if [ "$_ala_has_pend" -eq 0 ] && [ "$_ala_has_flt" -eq 0 ]; then
+            _ala_v_cnt=$(pfctx_xml_count '/pfsense/virtualip/vip' "$xml_file" 2>/dev/null || echo "")
+            case "$_ala_v_cnt" in
+                ''|*[!0-9]*) _ala_v_cnt=1 ;;
+            esac
+            [ "$_ala_v_cnt" -gt 0 ] || return 0
+            _ala_own_now=""
+            if _ala_own_now=$(pfctx_own_vips "$xml_file" 2>/dev/null); then
+                [ -n "$_ala_own_now" ] || return 0
+            fi
+        fi
+    fi
+    _ala_ifcfg=$(command -v ifconfig 2>/dev/null || echo "/sbin/ifconfig")
+    _ala_pfctl=$(command -v pfctl 2>/dev/null || echo "/sbin/pfctl")
+    _ala_rc=0
+    _ala_out=$(PFCTX_VIP_PENDING_FILE="$PFCTX_VIP_PENDING_FILE" \
+        PFCTX_VIP_FILTER_FILE="$PFCTX_VIP_FILTER_FILE" \
+        PFCTX_VIP_ALLOW_ADD="$_ala_allow_add" \
+        PFCTX_IFCONFIG_BIN="$_ala_ifcfg" \
+        PFCTX_PFCTL_BIN="$_ala_pfctl" \
+        pfSsh.php playback pfctxVipApply 9>&- 2>&1) || _ala_rc=$?
+    while IFS= read -r _ala_l; do
+        case "$_ala_l" in
+            PFCTX_VIP:skip_iface*)
+                pfctx_log "DEBUG" "ContextOnly" "SKIPPED" 0 "Live VIP apply skipped interface: ${_ala_l#PFCTX_VIP:skip_iface }"
+                ;;
+            PFCTX_VIP:warn_dynamic_primary*)
+                pfctx_log "WARN" "ContextOnly" "SKIPPED" 0 "Live VIP bring-down skipped on dynamic interface (${_ala_l#PFCTX_VIP:warn_dynamic_primary }); address will clear on reboot or interface reload"
+                ;;
+        esac
+    done <<EOF_ALAS
+$_ala_out
+EOF_ALAS
+    _ala_ok_line=$(printf '%s\n' "$_ala_out" | awk '/^PFCTX_VIP:ok /{line=$0} END{print line}')
+    if [ "$_ala_rc" -eq 0 ] && [ -n "$_ala_ok_line" ]; then
+        if [ "$_ala_has_pend" -eq 1 ]; then
+            if ! rm -f "$PFCTX_VIP_PENDING_FILE" 2>/dev/null || [ -e "$PFCTX_VIP_PENDING_FILE" ]; then
+                CONTEXT_ERROR="YES"; export CONTEXT_ERROR
+                pfctx_set_error_class "TRANSIENT" "vip_pending_clear_failed"
+                pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Live VIPs applied, but failed clearing $PFCTX_VIP_PENDING_FILE"
+                return 0
+            fi
+        fi
+        case " $_ala_ok_line " in
+            *" changed=1 "*|*" filter=1 "*)
+                pfctx_log "INFO" "ContextOnly" "CHANGED" 0 "Live VIP aliases applied (${_ala_ok_line#PFCTX_VIP:ok })"
+                ;;
+        esac
+        return 0
+    fi
+    CONTEXT_ERROR="YES"; export CONTEXT_ERROR
+    pfctx_set_error_class "TRANSIENT" "vip_live_apply_failed"
+    _ala_diag=$(printf '%s\n' "$_ala_out" | awk '/^PFCTX_VIP:/{line=$0} END{print line}')
+    pfctx_log "ERROR" "ContextOnly" "ERROR" "${_ala_rc:-1}" "Live VIP alias apply failed (${_ala_diag:-no_sentinel}); retaining $PFCTX_VIP_PENDING_FILE for retry"
     return 0
 }
 
@@ -7191,6 +7380,7 @@ _ctx_br_rm_xml_apply
 _ctx_brf_xml_apply
 _ctx_alias_plan
 _ctx_alias_xml_apply
+_ctx_alias_vip_pending_stage
 # Early mode: the gateway that the WAN will really use (also an inherited one) must be enabled
 # and on-link for the planned WAN address; otherwise nothing is written.
 if [ "${_ctx_early:-0}" -eq 1 ] && [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ] \
@@ -7239,6 +7429,13 @@ if [ "${XML_COMMIT_STATE:-}" = "NOT_SAVED" ]; then
     if [ "$_ctx_dns_pending_created" -eq 1 ] && [ "$_ctx_dns_pending_pre" -eq 0 ]; then
         if ! pfctx_dns_pending_clear "$PFCTX_DNS_PENDING_FILE"; then
             pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Failed cleaning transient DNS pending marker $PFCTX_DNS_PENDING_FILE after NOT_SAVED"
+        fi
+    fi
+    if [ "${_ctx_vip_pending_written:-0}" -eq 1 ]; then
+        if [ "${_ctx_vip_pending_pre:-0}" -eq 0 ]; then
+            rm -f "$PFCTX_VIP_PENDING_FILE" 2>/dev/null || true
+        else
+            pfctx_event_write_atomic "$(dirname -- "$PFCTX_VIP_PENDING_FILE")" "$PFCTX_VIP_PENDING_FILE" "$_ctx_vip_pending_prior" 2>/dev/null || true
         fi
     fi
 elif [ "${_ctx_early:-0}" -eq 0 ] && [ "${PASSWORD_SYNC_FAILED:-NO}" != "YES" ] && [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ]; then
@@ -7353,6 +7550,7 @@ _ctx_lan_gw_live_apply
 _ctx_br_live_apply
 _ctx_br_rm_live_apply
 _ctx_brf_live_apply
+_ctx_alias_live_apply
 pfctx_net_gw_checkpoint "before_finish" >/dev/null
 # 4. SSH module for adding an SSH key
 # shellcheck disable=SC1091

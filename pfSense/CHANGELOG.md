@@ -2,6 +2,12 @@
 
 Short history of pfcontext. Versions 0.4.02–0.4.26 were experimental development builds without customer installations; upgrade compatibility is guaranteed only starting from the first published stable release.
 
+## [0.8.3] - 2026-12-18
+- A change of `ETHx_ALIASy_*` on a running VM is applied to the interface at once, without a reboot: added addresses are configured, removed or changed ones are taken down. Only aliases of pfcontext are touched; the main address, other virtual IPs and the default route stay (issue #8).
+- After such a change the packet filter is reloaded only while pf is enabled. With pf disabled it is not touched, and the reload is made once pf is enabled.
+- An interrupted or failed change is finished by a later run.
+- On an interface with a dynamic main address the first live IPv4 address is not taken down; a warning says that it goes away after a reboot or an interface reload.
+
 ## [0.8.2] - 2026-12-17
 - A clone with another NIC model no longer stops at the interface prompt for this reason: a physical role of a prepared image whose device is absent moves to the NIC chosen by `WAN_IF`, `LAN_IF` or `ETHx_TYPE` in the early step; without them only before the first context run when one such role and one free context NIC remain, else it stays with a warning. Virtual interfaces never move (issue #4).
 - `lan` is removed with its own aliases when NIC and aliases are gone from VM and context, as `optN` already was; `wan` is never removed (issue #5).

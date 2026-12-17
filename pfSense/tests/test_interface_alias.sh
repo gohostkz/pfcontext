@@ -101,6 +101,9 @@ EOF
 cat > "$TOOL_BIN/pfSsh.php" <<'EOF'
 #!/bin/sh
 echo "pfSsh.php $*" >> "${PFSSH_LOG:-/dev/null}"
+if [ "${1:-}" = "playback" ] && [ "${2:-}" = "pfctxVipApply" ]; then
+    echo "PFCTX_VIP:ok changed=0 added=0 removed=0 skipped=0 filter=0"
+fi
 exit 0
 EOF
 cat > "$TOOL_BIN/pfSctl" <<'EOF'
@@ -547,9 +550,10 @@ t06() {
     [ "$(printf '%s\n' "$_own" | wc -l | awk '{print $1}')" -eq 1 ] || { echo "t06 expected 1 VIP got $_own"; return 1; }
     printf '%s\n' "$_line" | awk -F '\t' '$1=="0" && $2=="0" && $3=="ipv4" && $4=="wan" && $5=="192.0.2.20" && $6=="24" && length($7)==13 && length($8)==8 {ok=1} END{exit(ok?0:1)}' \
         || { echo "t06 bad vip line: $_line"; return 1; }
-    [ "$(count_lines "$IFACE_LOG")" -eq 0 ] && [ "$(count_lines "$PFSSH_LOG")" -eq 0 ] \
-        || { echo "t06 unexpected live iface/pfSsh call"; return 1; }
-    grep -q 'RC_RELOAD_IFACE=NO' "$LOG" && grep -q 'applied on next reboot or interface reload' "$LOG" \
+    [ "$(count_lines "$IFACE_LOG")" -eq 0 ] && [ "$(count_lines "$PFSSH_LOG")" -eq 1 ] \
+        && grep -qx 'pfSsh\.php playback pfctxVipApply' "$PFSSH_LOG" \
+        || { echo "t06 unexpected live iface/pfSsh call: $(cat "$PFSSH_LOG")"; return 1; }
+    grep -q 'RC_RELOAD_IFACE=NO' "$LOG" && grep -q 'added in config\.xml' "$LOG" \
         || { echo "t06 missing expected log lines"; return 1; }
     # Repeat run: strict idempotency (same uniqid/id8, config.xml md5 unchanged).
     _md5=$(file_md5 "$xml_file")

@@ -238,7 +238,7 @@ mk_sandbox() {
     echo old > "$S/conf/backup/config.xml.2026-12-05_09-41-04.549"
     export PATH="$BIN:$PATH" MOCK_DIR="$S/mock" TMPDIR="$S/tmp"
     export PFCTX_MODULES_DIR="$MODULES" PFCTX_STATE_DIR="$S/state" PFCTX_XML_FILE="$S/conf/config.xml"
-    export PFCTX_VARDB_DIR="$S/vardb" PFCTX_RULES_DEBUG_OLD="$S/conf/rules.debug.old"
+    export PFCTX_VARDB_DIR="$S/vardb" PFCTX_RULES_DEBUG_OLD="$S/conf/rules.debug.old" PFCTX_VIP_PENDING_FILE="$S/run/vp" PFCTX_VIP_FILTER_FILE="$S/run/vf"
     export PFCTX_LOG="$S/log" PFCTX_LOG_DIR="$S/logs" PFCTX_EVENT_DIR="$S/ev" PFCTX_SSH_DIR="$S/ssh" PFCTX_CERT_HOLD="$S/run/hold"
     export PFCTX_RUN_LOCK="$S/run/l1" PFCTX_RESIZE_LOCK="$S/run/l2" PFCTX_CONFIG_LOCK="$S/run/cl"
     export PFCTX_ROOT_HOME="$S/root" PFCTX_PKG_BUSY_FILE="$S/run/busy" PFCTX_GI_ALLOW_NONROOT=1
