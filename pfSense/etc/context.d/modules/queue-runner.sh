@@ -264,6 +264,32 @@ _qr_process_devd_reload() {
 _qr_devd_rc=0
 _qr_process_devd_reload || _qr_devd_rc=1
 
+# Fixed per-task run-lock wait (seconds) for the three one-time maintenance tasks: at most 3s each
+# (<= 9s total per cron tick), independent of wall-clock jumps. Pattern matching avoids arithmetic
+# overflow and leading-zero quirks.
+case "${PFCTX_QR_MAINT_LOCK_WAIT:-}" in
+    0|1|2|3) _qr_maint_wait="$PFCTX_QR_MAINT_LOCK_WAIT" ;;
+    *) _qr_maint_wait=3 ;;
+esac
+
+# Acquire $PFCTX_RUN_LOCK for a one-time maintenance task within the fixed per-task wait limit
+# so a concurrent pfctl_off cron tick does not starve it while keeping queue-runner well below one cron minute.
+# Args: $1 - task label for log messages.
+# Returns: 0 on acquired, 2 on busy/timeout (INFO logged), 3 on lock error (ERROR logged).
+_qr_acquire_run_lock() {
+    _qal_label="$1"
+    _qal_rc=0
+    pfctx_flock_acquire "$PFCTX_RUN_LOCK" "$_qr_maint_wait" 9 _qr_rl 0644 || _qal_rc=$?
+    if [ "$_qal_rc" -eq 0 ]; then
+        return 0
+    elif [ "$_qal_rc" -eq 2 ]; then
+        pfctx_log "INFO" "queue-runner.sh" "DEFERRED" 0 "${_qal_label}: run lock $PFCTX_RUN_LOCK busy; will retry on next tick"
+        return 2
+    fi
+    pfctx_log "ERROR" "queue-runner.sh" "ERROR" "$_qal_rc" "${_qal_label}: failed acquiring run lock $PFCTX_RUN_LOCK (rc=${_qal_rc}); will retry on next tick"
+    return 3
+}
+
 # One-time removal of the installer default LAN DHCP and DHCPv6 settings, requested by a fresh package
 # installation. Runs outside the pkg(8) reaper, after boot and under the run lock; the
 # request is kept until pfSense confirms the result. Args: none. Returns: 0, or 1 on failure.
@@ -272,9 +298,16 @@ _qr_dhcp_cleanup() {
     _qdc_done="${PFCTX_DHCP_DONE:-/etc/context.d/dhcp.cleanup.done}"
     [ -f "$_qdc_pending" ] && [ ! -L "$_qdc_pending" ] || return 0
     [ ! -e "${PFCTX_BOOTING_FILE:-/var/run/booting}" ] || return 0
+    ! pfctx_pkg_is_busy "$PFCTX_PKG_BUSY_FILE" || return 0
     _qdc_lrc=0
-    pfctx_flock_acquire "$PFCTX_RUN_LOCK" 0 9 _qr_rl 0644 || _qdc_lrc=$?
-    [ "$_qdc_lrc" -eq 0 ] || return 0
+    _qr_acquire_run_lock "One-time DHCP cleanup" || _qdc_lrc=$?
+    [ "$_qdc_lrc" -eq 0 ] || { [ "$_qdc_lrc" -eq 2 ] && return 0 || return 1; }
+    if [ ! -f "$_qdc_pending" ] || [ -L "$_qdc_pending" ] \
+        || [ -e "${PFCTX_BOOTING_FILE:-/var/run/booting}" ] \
+        || pfctx_pkg_is_busy "$PFCTX_PKG_BUSY_FILE"; then
+        pfctx_flock_release 9 _qr_rl
+        return 0
+    fi
     _qdc_rc=0
     _qdc_out=$(pfSsh.php playback pfctxDhcpCleanup 9>&- 2>&1) || _qdc_rc=$?
     case "$_qdc_out" in
@@ -302,10 +335,18 @@ _qr_gui_cert() {
     [ -f "$_qgc_state" ] && [ ! -L "$_qgc_state" ] || return 0
     [ ! -e "${PFCTX_CERT_HOLD:-/var/run/pfcontext.cert.hold}" ] || return 0
     [ ! -e "${PFCTX_BOOTING_FILE:-/var/run/booting}" ] || return 0
-    _qgc_sum=$(tr -cd '0-9a-f' < "$_qgc_state" 2>/dev/null || echo "")
+    ! pfctx_pkg_is_busy "$PFCTX_PKG_BUSY_FILE" || return 0
     _qgc_lrc=0
-    pfctx_flock_acquire "$PFCTX_RUN_LOCK" 0 9 _qr_rl 0644 || _qgc_lrc=$?
-    [ "$_qgc_lrc" -eq 0 ] || return 0
+    _qr_acquire_run_lock "Web GUI certificate" || _qgc_lrc=$?
+    [ "$_qgc_lrc" -eq 0 ] || { [ "$_qgc_lrc" -eq 2 ] && return 0 || return 1; }
+    if [ ! -f "$_qgc_state" ] || [ -L "$_qgc_state" ] \
+        || [ -e "${PFCTX_CERT_HOLD:-/var/run/pfcontext.cert.hold}" ] \
+        || [ -e "${PFCTX_BOOTING_FILE:-/var/run/booting}" ] \
+        || pfctx_pkg_is_busy "$PFCTX_PKG_BUSY_FILE"; then
+        pfctx_flock_release 9 _qr_rl
+        return 0
+    fi
+    _qgc_sum=$(tr -cd '0-9a-f' < "$_qgc_state" 2>/dev/null || echo "")
     _qgc_rc=0
     _qgc_out=$(PFCTX_CERT_SHA256="$_qgc_sum" pfSsh.php playback pfctxGuiCert 9>&- 2>&1) || _qgc_rc=$?
     _qgc_lvl="INFO"
@@ -351,6 +392,7 @@ _qr_ssh_keys() {
     [ -f "$_qsk_state" ] && [ ! -L "$_qsk_state" ] || return 0
     [ ! -e "${PFCTX_CERT_HOLD:-/var/run/pfcontext.cert.hold}" ] || return 0
     [ ! -e "${PFCTX_BOOTING_FILE:-/var/run/booting}" ] || return 0
+    ! pfctx_pkg_is_busy "$PFCTX_PKG_BUSY_FILE" || return 0
     _qsk_dir="${PFCTX_SSH_DIR:-/etc/ssh}"
     _qsk_boot="${PFCTX_BOOT_EPOCH:-$(sysctl -n kern.boottime 2>/dev/null | sed -n 's/^{ sec = \([0-9][0-9]*\),.*/\1/p')}"
     case "$_qsk_boot" in
@@ -359,8 +401,15 @@ _qr_ssh_keys() {
             return 1 ;;
     esac
     _qsk_lrc=0
-    pfctx_flock_acquire "$PFCTX_RUN_LOCK" 0 9 _qr_rl 0644 || _qsk_lrc=$?
-    [ "$_qsk_lrc" -eq 0 ] || return 0
+    _qr_acquire_run_lock "SSH host keys" || _qsk_lrc=$?
+    [ "$_qsk_lrc" -eq 0 ] || { [ "$_qsk_lrc" -eq 2 ] && return 0 || return 1; }
+    if [ ! -f "$_qsk_state" ] || [ -L "$_qsk_state" ] \
+        || [ -e "${PFCTX_CERT_HOLD:-/var/run/pfcontext.cert.hold}" ] \
+        || [ -e "${PFCTX_BOOTING_FILE:-/var/run/booting}" ] \
+        || pfctx_pkg_is_busy "$PFCTX_PKG_BUSY_FILE"; then
+        pfctx_flock_release 9 _qr_rl
+        return 0
+    fi
     # Leftovers of an interrupted run hold private keys.
     for _qsk_old in "$_qsk_dir"/.pfctx.*; do
         [ -d "$_qsk_old" ] && [ ! -L "$_qsk_old" ] || continue

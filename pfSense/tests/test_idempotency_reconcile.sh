@@ -4218,6 +4218,269 @@ BRIDGE0="ETH1,ETH2"'
 
 run_case 95 "fix082 r3: TYPE участника моста (нового и сохранённого) резервирует optN, не мешая автопереносу wan" t95
 
+# ---------------------------------------------------------------- 96
+# keys082: bounded run-lock wait for _qr_dhcp_cleanup, _qr_gui_cert, _qr_ssh_keys:
+# (a) lock held ~1s then released -> all 3 complete in one run;
+# (b) lock held longer than budget -> state kept, rc=0, INFO logged, total wait bounded, next run completes all 3;
+# (c) no work (or cert.hold/booting) while lock held -> zero wait;
+# (d) lock error (symlink PFCTX_RUN_LOCK, rc=3) -> ERROR logged, state kept, rc!=0.
+t96_setup() {
+    setup_sandbox "$1"
+    pfsense_stubs
+    unset MOCK_PLAYBACK_FAIL MOCK_CERT_FAIL MOCK_CERT_IN_USE MOCK_KEYGEN_FAIL
+    mkdir -p "$d/ssh"
+    cat > "$d/bin/ssh-keygen" <<'EOS'
+#!/bin/sh
+type=""; out=""
+while [ $# -gt 0 ]; do
+    case "$1" in -t) type=$2; shift ;; -f) out=$2; shift ;; esac
+    shift
+done
+printf 'new-priv-%s\n' "$type" > "$out"; printf 'new-pub-%s\n' "$type" > "$out.pub"
+EOS
+    printf '#!/bin/sh\necho "pfSctl $*" >> "%s"\n' "$PHP_CALLS" > "$d/bin/pfSctl"
+    chmod +x "$d/bin/ssh-keygen" "$d/bin/pfSctl"
+    sed -i.bak "s|^PATH=.*|PATH=$d/bin:$MOCK_BIN:$T_SYS_PATH|" "$d/modules/queue-runner.sh" && rm -f "$d/modules/queue-runner.sh".bak
+    t47_boot=$(($(date +%s) - 60))
+}
+t96_seed_all() {
+    t45_xml 192.168.1.100 192.168.1.199
+    rm -f "$d/dhcp.done"
+    : > "$d/dhcp.pending"
+    t46_xml; t46_remember OLDCRT
+    rm -f "$d/sshkeys.installed"
+    t47_key rsa; t47_key ed25519; : > "$d/sshkeys.installed"; t47_rec rsa; t47_rec ed25519
+    rm -f "$d/cert.hold" "$d/booting"
+    : > "$PHP_CALLS"
+}
+t96_run() {
+    PFCTX_DHCP_PENDING="$d/dhcp.pending" PFCTX_DHCP_DONE="$d/dhcp.done" \
+        PFCTX_CERT_STATE="$d/cert.installed" PFCTX_CERT_HOLD="$d/cert.hold" \
+        PFCTX_SSHKEY_STATE="$d/sshkeys.installed" PFCTX_SSH_DIR="$d/ssh" PFCTX_BOOT_EPOCH="$t47_boot" \
+        PFCTX_BOOTING_FILE="$d/booting" PFCTX_DEVD_RELOAD_FILE="$d/devd.reload" \
+        PFCTX_PKG_BUSY_FILE="$d/pkg.busy" \
+        PFCTX_RESIZE_LOCK="$d/resize.lock" PFCTX_QR_MAINT_LOCK_WAIT="${1:-3}" \
+        sh "$d/modules/queue-runner.sh"
+}
+t96() {
+    # (a) Lock held for 1s then released -> DHCP cleanup, GUI cert and SSH keys all complete in one run.
+    t96_setup t96a
+    t96_seed_all
+    t_lock_hold "$PFCTX_RUN_LOCK" sh -c ': > "$1"; sleep 1' _ "$d/lock_ready" &
+    _hpid=$!
+    _w=0; while [ ! -f "$d/lock_ready" ] && [ "$_w" -lt 40 ]; do sleep 0.05; _w=$((_w + 1)); done
+    t96_run 5 || { wait "$_hpid" 2>/dev/null || true; echo "t96a qr failed"; return 1; }
+    wait "$_hpid" 2>/dev/null || true
+    [ ! -e "$d/dhcp.pending" ] && [ -f "$d/dhcp.done" ] \
+        && [ ! -e "$d/cert.installed" ] && [ "$(t46_ref)" = "newref" ] \
+        && [ ! -e "$d/sshkeys.installed" ] && t47_new rsa && t47_new ed25519 \
+        || { echo "t96a not all tasks completed after 1s lock release"; return 1; }
+
+    # (b) Lock held longer than budget (2s budget): state kept, rc=0, INFO logged, total time bounded (2..5s),
+    #     then next run with free lock completes all 3.
+    t96_setup t96b
+    t96_seed_all
+    : > "$LOG"
+    t_lock_hold "$PFCTX_RUN_LOCK" sh -c ': > "$1"; while [ ! -f "$2" ]; do sleep 0.1; done' _ "$d/lock_ready" "$d/lock_stop" &
+    _hpid=$!
+    _w=0; while [ ! -f "$d/lock_ready" ] && [ "$_w" -lt 40 ]; do sleep 0.05; _w=$((_w + 1)); done
+    _t0=$(date +%s)
+    t96_run 1; _rc=$?
+    _t1=$(date +%s)
+    _dt=$((_t1 - _t0))
+    : > "$d/lock_stop"
+    wait "$_hpid" 2>/dev/null || true
+    [ "$_rc" -eq 0 ] \
+        && [ -f "$d/dhcp.pending" ] && [ -f "$d/cert.installed" ] && [ -f "$d/sshkeys.installed" ] \
+        && [ "$_dt" -ge 2 ] && [ "$_dt" -le 12 ] \
+        && grep -q '\[INFO\].*queue-runner\.sh.*run lock.*busy' "$LOG" \
+        || { echo "t96b timeout check failed: rc=$_rc dt=${_dt}s"; return 1; }
+    # Next run without lock contention completes all 3.
+    t96_run 5 || { echo "t96b follow-up failed"; return 1; }
+    [ ! -e "$d/dhcp.pending" ] && [ ! -e "$d/cert.installed" ] && [ ! -e "$d/sshkeys.installed" ] \
+        || { echo "t96b follow-up did not complete all 3"; return 1; }
+
+    # (c) No work pending while lock is held -> no waiting (finishes in <= 1s).
+    t96_setup t96c
+    rm -f "$d/dhcp.pending" "$d/cert.installed" "$d/sshkeys.installed"
+    t_lock_hold "$PFCTX_RUN_LOCK" sh -c ': > "$1"; while [ ! -f "$2" ]; do sleep 0.1; done' _ "$d/lock_ready" "$d/lock_stop" &
+    _hpid=$!
+    _w=0; while [ ! -f "$d/lock_ready" ] && [ "$_w" -lt 40 ]; do sleep 0.05; _w=$((_w + 1)); done
+    _t0=$(date +%s)
+    t96_run 5; _rc=$?
+    _t1=$(date +%s)
+    _dt=$((_t1 - _t0))
+    : > "$d/lock_stop"
+    wait "$_hpid" 2>/dev/null || true
+    [ "$_rc" -eq 0 ] && [ "$_dt" -le 2 ] || { echo "t96c waited with no work: rc=$_rc dt=${_dt}s"; return 1; }
+
+    # (d) Lock error (symlink PFCTX_RUN_LOCK -> rc=3): ERROR logged, state preserved, rc!=0.
+    t96_setup t96d
+    t96_seed_all
+    rm -f "$PFCTX_RUN_LOCK"
+    ln -s "$d/nonexistent_target" "$PFCTX_RUN_LOCK"
+    : > "$LOG"
+    _rc=0
+    t96_run 2 || _rc=$?
+    [ "$_rc" -ne 0 ] \
+        && [ -f "$d/dhcp.pending" ] && [ -f "$d/cert.installed" ] && [ -f "$d/sshkeys.installed" ] \
+        && grep -q '\[ERROR\].*queue-runner\.sh.*run lock' "$LOG" \
+        || { echo "t96d lock error not reported: rc=$_rc"; return 1; }
+    return 0
+}
+
+# ---------------------------------------------------------------- 97
+# keys082: real pfctl_off and queue-runner.sh launched simultaneously, repeated 5 times.
+t97() {
+    t96_setup t97
+    cp "$SRC_DIR/etc/context.d/modules/pfctl_off" "$d/modules/pfctl_off"
+    chmod +x "$d/modules/pfctl_off"
+    sed -i.bak "s|^export PATH=.*|export PATH=$d/bin:$MOCK_BIN:$T_SYS_PATH|" "$d/modules/pfctl_off" && rm -f "$d/modules/pfctl_off".bak
+    # Mock pfctl that takes ~0.2s while pfctl_off holds PFCTX_RUN_LOCK (reproducing real VM race).
+    cat > "$d/bin/pfctl" <<'EOS'
+#!/bin/sh
+sleep 0.2
+echo "Status: Disabled for 0 days 00:01:00"
+exit 0
+EOS
+    chmod +x "$d/bin/pfctl"
+    : > "$d/pfctl.pid"
+    _iter=1
+    while [ "$_iter" -le 5 ]; do
+        t96_seed_all
+        # Start pfctl_off slightly ahead (or simultaneously) to exercise the exact race window.
+        PFCTX_PF_PID_FILE="$d/pfctl.pid" PFCTX_MODULES_DIR="$d/modules" \
+            PFCTX_PKG_BUSY_FILE="$d/pkg.busy" sh "$d/modules/pfctl_off" >/dev/null 2>&1 &
+        _ppid=$!
+        t96_run 5 >/dev/null 2>&1 &
+        _qpid=$!
+        wait "$_ppid"; _prc=$?
+        wait "$_qpid"; _qrc=$?
+        [ "$_prc" -eq 0 ] && [ "$_qrc" -eq 0 ] \
+            && [ ! -e "$d/dhcp.pending" ] && [ ! -e "$d/cert.installed" ] && [ ! -e "$d/sshkeys.installed" ] \
+            && [ "$(t46_ref)" = "newref" ] && t47_new rsa && t47_new ed25519 \
+            || { echo "t97 iter=$_iter failed: prc=$_prc qrc=$_qrc"; return 1; }
+        _iter=$((_iter + 1))
+    done
+    return 0
+}
+
+run_case 96 "keys082: ожидание run lock для DHCP/GUI cert/SSH keys (1s, таймаут, без работы, ошибка rc=3)" t96
+run_case 97 "keys082: одновременный запуск pfctl_off и queue-runner.sh (5 повторов)" t97
+
+# ---------------------------------------------------------------- 98
+# keys082 r2: post-lock re-checks (pkg busy, cert.hold, state file vanished while waiting)
+# and strict 3s cap on PFCTX_QR_MAINT_LOCK_WAIT (60, leading zeros, huge number, garbage).
+t98() {
+    # (a) pkg.busy appears while waiting for run lock -> lock released, no work done, state kept, rc=0.
+    t96_setup t98a
+    t96_seed_all
+    rm -f "$d/pkg.busy"
+    t_lock_hold "$PFCTX_RUN_LOCK" sh -c '
+        : > "$1"
+        sleep 0.6
+        printf "created_at=%s\n" "$(date +%s)" > "$2"
+        sleep 0.2
+    ' _ "$d/lock_ready" "$d/pkg.busy" &
+    _hpid=$!
+    _w=0; while [ ! -f "$d/lock_ready" ] && [ "$_w" -lt 40 ]; do sleep 0.05; _w=$((_w + 1)); done
+    t96_run 3; _rc=$?
+    wait "$_hpid" 2>/dev/null || true
+    [ "$_rc" -eq 0 ] && [ ! -s "$PHP_CALLS" ] \
+        && [ -f "$d/dhcp.pending" ] && [ -f "$d/cert.installed" ] && [ -f "$d/sshkeys.installed" ] \
+        && [ "$(t46_ref)" = "oldref" ] && t47_old rsa && t47_old ed25519 \
+        || { echo "t98a pkg.busy during wait was not re-checked: rc=$_rc"; return 1; }
+
+    # (b) cert.hold appears while waiting for run lock -> cert & ssh skip (state kept), dhcp still runs.
+    t96_setup t98b
+    t96_seed_all
+    t_lock_hold "$PFCTX_RUN_LOCK" sh -c '
+        : > "$1"
+        sleep 0.6
+        : > "$2"
+        sleep 0.2
+    ' _ "$d/lock_ready" "$d/cert.hold" &
+    _hpid=$!
+    _w=0; while [ ! -f "$d/lock_ready" ] && [ "$_w" -lt 40 ]; do sleep 0.05; _w=$((_w + 1)); done
+    t96_run 3; _rc=$?
+    wait "$_hpid" 2>/dev/null || true
+    [ "$_rc" -eq 0 ] \
+        && [ ! -e "$d/dhcp.pending" ] && [ -f "$d/dhcp.done" ] \
+        && [ -f "$d/cert.installed" ] && [ "$(t46_ref)" = "oldref" ] \
+        && [ -f "$d/sshkeys.installed" ] && t47_old rsa && t47_old ed25519 \
+        || { echo "t98b cert.hold during wait was not re-checked: rc=$_rc"; return 1; }
+
+    # (c) State files vanish while waiting for run lock (processed by another run) -> no-op, rc=0, no ERROR.
+    t96_setup t98c
+    t96_seed_all
+    : > "$LOG"
+    t_lock_hold "$PFCTX_RUN_LOCK" sh -c '
+        : > "$1"
+        sleep 0.6
+        rm -f "$2" "$3" "$4"
+        sleep 0.2
+    ' _ "$d/lock_ready" "$d/dhcp.pending" "$d/cert.installed" "$d/sshkeys.installed" &
+    _hpid=$!
+    _w=0; while [ ! -f "$d/lock_ready" ] && [ "$_w" -lt 40 ]; do sleep 0.05; _w=$((_w + 1)); done
+    t96_run 3; _rc=$?
+    wait "$_hpid" 2>/dev/null || true
+    [ "$_rc" -eq 0 ] && [ ! -s "$PHP_CALLS" ] \
+        && [ "$(t46_ref)" = "oldref" ] && t47_old rsa && t47_old ed25519 \
+        && ! grep -q '\[ERROR\]' "$LOG" \
+        || { echo "t98c vanished state file during wait was not re-checked: rc=$_rc"; return 1; }
+
+    # (d) Exact timeout passed to pfctx_flock_acquire: 1 -> 1; 60, 4, 03, huge number, garbage and unset -> 3.
+    t96_setup t98d_exact
+    cat >> "$d/modules/lock.sh" <<'EOS'
+pfctx_flock_acquire() {
+    printf '%s\n' "$2" >> "${PFCTX_ACQUIRE_TO_LOG:-/dev/null}"
+    return 2
+}
+EOS
+    rm -f "$d/cert.installed" "$d/sshkeys.installed" "$d/dhcp.done" "$d/booting" "$d/pkg.busy"
+    : > "$d/dhcp.pending"
+    for _spec in "1:1" "60:3" "4:3" "03:3" "0099999999999999999999999:3" "abc:3" "UNSET:3"; do
+        _val="${_spec%%:*}"
+        _exp="${_spec#*:}"
+        : > "$d/acquire_to.log"
+        if [ "$_val" = "UNSET" ]; then
+            (
+                unset PFCTX_QR_MAINT_LOCK_WAIT
+                PFCTX_ACQUIRE_TO_LOG="$d/acquire_to.log" \
+                    PFCTX_DHCP_PENDING="$d/dhcp.pending" PFCTX_DHCP_DONE="$d/dhcp.done" \
+                    PFCTX_CERT_STATE="$d/no.cert" PFCTX_CERT_HOLD="$d/cert.hold" \
+                    PFCTX_SSHKEY_STATE="$d/no.ssh" PFCTX_SSH_DIR="$d/ssh" PFCTX_BOOT_EPOCH="$t47_boot" \
+                    PFCTX_BOOTING_FILE="$d/booting" PFCTX_DEVD_RELOAD_FILE="$d/devd.reload" \
+                    PFCTX_PKG_BUSY_FILE="$d/pkg.busy" PFCTX_RESIZE_LOCK="$d/resize.lock" \
+                    sh "$d/modules/queue-runner.sh"
+            ); _rc=$?
+        else
+            PFCTX_ACQUIRE_TO_LOG="$d/acquire_to.log" t96_run "$_val"; _rc=$?
+        fi
+        _got=$(tr -d '\n' < "$d/acquire_to.log")
+        [ "$_rc" -eq 0 ] && [ "$_got" = "$_exp" ] \
+            || { echo "t98d val=$_val expected timeout=$_exp got=$_got rc=$_rc"; return 1; }
+    done
+    # Wide hang-protection check with real lock held and PFCTX_QR_MAINT_LOCK_WAIT=60.
+    t96_setup t98d_hang
+    rm -f "$d/cert.installed" "$d/sshkeys.installed" "$d/dhcp.done" "$d/booting" "$d/pkg.busy"
+    : > "$d/dhcp.pending"
+    t_lock_hold "$PFCTX_RUN_LOCK" sh -c ': > "$1"; while [ ! -f "$2" ]; do sleep 0.1; done' _ "$d/lock_ready" "$d/lock_stop" &
+    _hpid=$!
+    _w=0; while [ ! -f "$d/lock_ready" ] && [ "$_w" -lt 40 ]; do sleep 0.05; _w=$((_w + 1)); done
+    _t0=$(date +%s)
+    t96_run 60; _rc=$?
+    _t1=$(date +%s)
+    _dt=$((_t1 - _t0))
+    : > "$d/lock_stop"
+    wait "$_hpid" 2>/dev/null || true
+    [ "$_rc" -eq 0 ] && [ -f "$d/dhcp.pending" ] && [ "$_dt" -le 12 ] \
+        || { echo "t98d hang check failed: rc=$_rc dt=${_dt}s"; return 1; }
+    return 0
+}
+
+run_case 98 "keys082 r2: перепроверка условий после блокировки (pkg.busy, cert.hold, исчез файл) и лимит 3с" t98
+
 run_cases_wait
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]
