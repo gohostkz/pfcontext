@@ -6,7 +6,8 @@ Short history of pfcontext. Versions 0.4.02–0.4.26 were experimental developme
 - A clone with another NIC model no longer stops at the interface prompt for this reason: a physical role of a prepared image whose device is absent moves to the NIC chosen by `WAN_IF`, `LAN_IF` or `ETHx_TYPE` in the early step; without them only before the first context run when one such role and one free context NIC remain, else it stays with a warning. Virtual interfaces never move (issue #4).
 - `lan` is removed with its own aliases when NIC and aliases are gone from VM and context, as `optN` already was; `wan` is never removed (issue #5).
 - `pfcontext-golden-image --all` also deletes rotated `utx.lastlogin`, physical address caches in `/var/db` and `/cf/conf/rules.debug.old` (issue #7).
-- With `PFCTL=NO`, clone SSH host keys and GUI certificate are no longer left as template's: replacement (and DHCP cleanup) waits up to 3 seconds for the run lock held by `pfctl_off`, then rechecks. Documentation corrected against code.
+- With `PFCTL=NO`, clone SSH host keys and GUI certificate are no longer left as template's: replacement (and DHCP cleanup) waits up to 3 seconds for the run lock held by `pfctl_off`, then rechecks.
+- Documentation: `CONTEXT.md` is rewritten as a compact reference with one table of variables; `INSTALL.md`, `ROADMAP.md` and `CHANGELOG.md` are shortened and brought up to date; statements are corrected against the code.
 
 ## [0.8.1] - 2026-12-16
 - 0.8.0 was not published on its own; 0.8.1 includes its changes (see below).
