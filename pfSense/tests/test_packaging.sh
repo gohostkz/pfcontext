@@ -2158,7 +2158,7 @@ t37() {
 # right for any package version; the text explains why newer packages are safe without it.
 t38() {
     # shellcheck disable=SC2016 # the literal ${VERSION} and $OLD_PKG of the document are matched.
-    grep -qF '| Upgrade, reinstall (restores the 24 files) | `env PKG_UPGRADE=true pkg add -f "https://github.com/gohostkz/pfcontext/releases/download/v${VERSION}/pfcontext-${VERSION}-freebsd16.pkg"` |' "$INSTALL_DOC" \
+    grep -qF '| Upgrade, reinstall (restores the package files) | `env PKG_UPGRADE=true pkg add -f "https://github.com/gohostkz/pfcontext/releases/download/v${VERSION}/pfcontext-${VERSION}-freebsd16.pkg"` |' "$INSTALL_DOC" \
         && grep -qF '| Rollback (same ABI) | `env PKG_UPGRADE=true pkg add -f "$OLD_PKG"` |' "$INSTALL_DOC" \
         && ! grep -q 'Rollback (same ABI) to' "$INSTALL_DOC" \
         && grep -q 'newer than 0.5.09' "$INSTALL_DOC" \

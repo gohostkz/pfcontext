@@ -2,11 +2,11 @@
 
 OpenNebula VM contextualization package for **pfSense CE 2.9.x (FreeBSD 16 amd64)**.
 
-`pfcontext` reads `context.sh` from the OpenNebula virtual CD-ROM (`/dev/cd0`, label `CONTEXT`) and safely reconciles network interfaces (MAC-mapped WAN/LAN/OPT), static IPv4/mask/gateway, DNS resolvers, hostname, `admin` password, SSH public keys, `pf(4)` policy, and root ZFS/UFS GPT disk expansion, without modifying `/etc/rc.initial`.
+`pfcontext` reads `context.sh` from the OpenNebula virtual CD-ROM (`/dev/cd0`, label `CONTEXT`) and safely reconciles network interfaces (MAC-mapped WAN/LAN/OPT, bridges, IP aliases), static IPv4/mask/gateway, DNS resolvers, hostname, `admin` password, SSH public keys, `pf(4)` policy, and root ZFS/UFS GPT disk expansion, without modifying `/etc/rc.initial`.
 
 ## Installation
 
-On pfSense CE 2.9.x, as `root`:
+On pfSense CE 2.9.x, as `root` (upgrade, rollback and removal: [pfSense/INSTALL.md](pfSense/INSTALL.md#2-install-upgrade-remove-rollback)):
 
 ```sh
 pkg install -y xmlstarlet
@@ -35,7 +35,7 @@ All variables and their values: [pfSense/CONTEXT.md](pfSense/CONTEXT.md).
 
 | Document | Contents |
 | --- | --- |
-| [pfSense/CONTEXT.md](pfSense/CONTEXT.md) | Context variables: network, system, firewall, behaviour without variables, trust |
+| [pfSense/CONTEXT.md](pfSense/CONTEXT.md) | Context variables, rules, passwords, automatic operations, trust |
 | [pfSense/INSTALL.md](pfSense/INSTALL.md) | Install, upgrade, rollback, golden image (VM template) |
 | [RELEASE_NOTES.md](RELEASE_NOTES.md) | Changes of the current release |
 | [pfSense/CHANGELOG.md](pfSense/CHANGELOG.md) | History of releases |
