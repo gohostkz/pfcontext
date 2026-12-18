@@ -968,11 +968,12 @@ t27() {
     _t27_sleep=$(command -v sleep) && cp "$_t27_sleep" "$S/logs/auth.log" && chmod 0755 "$S/logs/auth.log" || return 1
     "$S/logs/auth.log" 60 &
     _t27_pid=$!
-    # Ready once the running copy refuses a writer (append, so nothing is truncated meanwhile).
-    _t27_w=0
-    while ( : >> "$S/logs/auth.log" ) 2>/dev/null && [ "$_t27_w" -lt 100 ]; do
-        sleep 0.05; _t27_w=$((_t27_w + 1))
-    done
+    # Wait for execve to complete via ps (never open auth.log for writing while
+    # the child is starting, or execve itself fails with ETXTBSY under load).
+    wait_for_process_comm "$_t27_pid" "auth.log" 150 || {
+        kill "$_t27_pid" 2>/dev/null; wait "$_t27_pid" 2>/dev/null
+        echo "(b) auth.log helper did not start"; return 1
+    }
     if ( : >> "$S/logs/auth.log" ) 2>/dev/null; then
         kill "$_t27_pid" 2>/dev/null; wait "$_t27_pid" 2>/dev/null
         if [ "$(id -u)" = "0" ]; then

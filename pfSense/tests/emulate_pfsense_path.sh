@@ -115,12 +115,21 @@ for dir in $PATH; do
     for f in "$dir"/*; do
         [ -f "$f" ] && [ -x "$f" ] || continue
         n=${f##*/}
-        case "$n" in python|python3|python3.*|flock|lockf|fsync|uname) continue ;; esac
+        case "$n" in python|python3|python3.*|flock|lockf|fsync|uname|rm) continue ;; esac
         not_on_pfsense "$n" && continue
         [ -e "$emu/bin/$n" ] || [ -L "$emu/bin/$n" ] || ln -s "$f" "$emu/bin/$n"
     done
 done
 IFS=$_ifs
+# Always bind rm to the system binary (never a PATH wrapper such as rm-guard that
+# delegates to the next rm in PATH and would recurse with a suite's rm mock).
+rm_bin=$(first_executable_strict /usr/bin/rm /bin/rm) || { echo "$0: system rm not found in /usr/bin or /bin" >&2; exit 2; }
+ln -s "$rm_bin" "$emu/bin/rm" || exit 2
+rm_real=$(readlink -f "$emu/bin/rm" 2>/dev/null || printf '%s' "$rm_bin")
+case "$rm_real" in
+    /usr/bin/rm|/bin/rm) ;;
+    *) echo "$0: refused non-system rm target: $emu/bin/rm -> $rm_real" >&2; exit 2 ;;
+esac
 t_lockf_model_install "$php_bin" "$emu/bin" || { echo "$0: cannot install the lockf model" >&2; exit 2; }
 
 # fsync(1) model: fails for a missing file like FreeBSD fsync, else flushes with sync.
@@ -187,6 +196,11 @@ for dir in /usr/bin /bin; do
 done
 ln -s "$emu/bin/lockf" "$emu/sys/lockf" && ln -s "$emu/bin/fsync" "$emu/sys/fsync" \
     && ln -s "$emu/bin/uname" "$emu/sys/uname" || exit 2
+rm_sys_real=$(readlink -f "$emu/sys/rm" 2>/dev/null || true)
+case "$rm_sys_real" in
+    /usr/bin/rm|/bin/rm) ;;
+    *) echo "$0: refused non-system sys rm target: $emu/sys/rm -> $rm_sys_real" >&2; exit 2 ;;
+esac
 
 PATH="$emu/bin"; T_SYS_PATH="$emu/sys"; PFCTX_T_EMULATE_PFSENSE=1
 export PATH T_SYS_PATH PFCTX_T_EMULATE_PFSENSE

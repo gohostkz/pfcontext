@@ -5,6 +5,34 @@ SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 REPO_DIR=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)
 PFCTX_MODULES_DIR="$REPO_DIR/etc/context.d/modules"
 
+# Resolve parallel suite worker count: PFCTX_TEST_JOBS overrides; otherwise half
+# of online CPUs (minimum 1). PFCTX_TEST_NCPU overrides CPU count for tests only.
+pfctx_resolve_test_jobs() {
+    if [ -n "${PFCTX_TEST_JOBS:-}" ]; then
+        _j="$PFCTX_TEST_JOBS"
+    else
+        _ncpu="${PFCTX_TEST_NCPU:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || getconf NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 1)}"
+        case "$_ncpu" in ''|*[!0-9]*) _ncpu=1 ;; *[1-9]*) ;; *) _ncpu=1 ;; esac
+        while [ "${#_ncpu}" -gt 1 ]; do
+            case "$_ncpu" in 0*) _ncpu="${_ncpu#0}" ;; *) break ;; esac
+        done
+        if [ "${#_ncpu}" -gt 4 ]; then _ncpu=1998; fi
+        _j=$(( _ncpu / 2 ))
+        [ "$_j" -ge 1 ] || _j=1
+    fi
+    case "$_j" in ''|*[!0-9]*) _j=1 ;; *[1-9]*) ;; *) _j=1 ;; esac
+    while [ "${#_j}" -gt 1 ]; do
+        case "$_j" in 0*) _j="${_j#0}" ;; *) break ;; esac
+    done
+    if [ "${#_j}" -gt 3 ]; then _j=999; fi
+    printf '%s\n' "$_j"
+}
+
+if [ "${1:-}" = "--print-jobs" ]; then
+    pfctx_resolve_test_jobs
+    exit 0
+fi
+
 # Worker mode (internal): run one suite in its own isolated environment.
 # Usage: run.sh --one <run-root> <suite>; writes <run-root>/<suite>.out and .rc.
 # Tests must never touch a real pfSense /tmp/config.lock, /tmp/config.cache, or
@@ -117,10 +145,8 @@ if [ "$found_suite" -eq 0 ]; then
 fi
 
 # Run the suites in parallel, largest file first so the slow ones start early.
-# PFCTX_TEST_JOBS=1 runs them one after another (the default is one per CPU).
-jobs="${PFCTX_TEST_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || getconf NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 1)}"
-case "$jobs" in ''|*[!0-9]*) jobs=1 ;; *[1-9]*) ;; *) jobs=1 ;; esac
-if [ "${#jobs}" -gt 3 ]; then jobs=999; fi
+# Default is half of online CPUs (minimum 1); PFCTX_TEST_JOBS overrides (1 = sequential).
+jobs=$(pfctx_resolve_test_jobs)
 # Keep paths intact even when they contain newlines or shell metacharacters.
 # shellcheck disable=SC2016 # The worker shell expands its own positional arguments.
 for suite in "$SCRIPT_DIR"/test_*.sh; do

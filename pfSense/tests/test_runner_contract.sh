@@ -201,5 +201,25 @@ if [ "$_ctx_bad_rc" -ne 0 ] && [ "$_ctx_good_rc" -eq 0 ] && [ -z "$_ctx_scan_bad
 else
     report_case 8 "ContextOnly copies/slices: 3 copies with 2 rewrites rejected, 3 with 3 accepted, repo clean" FAIL "bad_rc=$_ctx_bad_rc good_rc=$_ctx_good_rc bad_out=$_ctx_bad_out repo=$_ctx_scan_bad"
 fi
+
+# 9. Default worker count in run.sh is half of online CPUs (minimum 1); PFCTX_TEST_JOBS overrides.
+_jobs_bad=""
+for _spec in "1:1" "2:1" "3:1" "4:2" "8:4" "16:8"; do
+    _nc="${_spec%%:*}"
+    _exp="${_spec#*:}"
+    _got=$( (unset PFCTX_TEST_JOBS; PFCTX_TEST_NCPU="$_nc" sh "$SCRIPT_DIR/run.sh" --print-jobs 2>&1) ) || _got="rc=$?"
+    [ "$_got" = "$_exp" ] || _jobs_bad="${_jobs_bad} ncpu=${_nc}(got=${_got},exp=${_exp})"
+done
+for _spec in "3:3" "0:1" "000:1" "007:7" "0008:8" "0999:999" "1000:999" "00001000:999" "abc:1"; do
+    _ov="${_spec%%:*}"
+    _exp="${_spec#*:}"
+    _got=$(PFCTX_TEST_JOBS="$_ov" PFCTX_TEST_NCPU="8" sh "$SCRIPT_DIR/run.sh" --print-jobs 2>&1) || _got="rc=$?"
+    [ "$_got" = "$_exp" ] || _jobs_bad="${_jobs_bad} jobs=${_ov}(got=${_got},exp=${_exp})"
+done
+if [ -z "$_jobs_bad" ]; then
+    report_case 9 "run.sh default jobs = half of CPUs (min 1) and PFCTX_TEST_JOBS override/clamp" PASS ok
+else
+    report_case 9 "run.sh default jobs = half of CPUs (min 1) and PFCTX_TEST_JOBS override/clamp" FAIL "$_jobs_bad"
+fi
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]
