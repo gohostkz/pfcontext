@@ -19,7 +19,7 @@ pkg add "https://github.com/gohostkz/pfcontext/releases/download/v${VERSION}/pfc
 | Action | Command on pfSense (`root`) |
 | --- | --- |
 | Install | `pkg add` of the release package (above) |
-| Upgrade, reinstall (restores the 24 files) | `env PKG_UPGRADE=true pkg add -f "https://github.com/gohostkz/pfcontext/releases/download/v${VERSION}/pfcontext-${VERSION}-freebsd16.pkg"` |
+| Upgrade, reinstall (restores the package files) | `env PKG_UPGRADE=true pkg add -f "https://github.com/gohostkz/pfcontext/releases/download/v${VERSION}/pfcontext-${VERSION}-freebsd16.pkg"` |
 | Remove | `pkg delete -y pfcontext` |
 | Rollback (same ABI) | `env PKG_UPGRADE=true pkg add -f "$OLD_PKG"` |
 
