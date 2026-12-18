@@ -17,7 +17,9 @@ Statuses: **done** (released), **in progress**, **open** (known, not done), **pl
 
 ## 2. Done
 
-Changes are in [CHANGELOG.md](CHANGELOG.md); what was run and where is in [VERIFICATION.md](VERIFICATION.md). Stages 1–7 are implemented and released; stages 8–10 are in [section 4](#4-planned).
+Changes are in [CHANGELOG.md](CHANGELOG.md); what was run and where is in [VERIFICATION.md](VERIFICATION.md). Stages 1–7 and 10 are implemented and released; stages 8 and 9 are in [section 4](#4-planned).
+
+**Stage 10 (done, 0.8.0–0.8.5, marked done by the owner 2026-12-18):** interface aliases `ETHx_ALIASy_*` as pfSense IP Alias virtual IPs, written to `config.xml` and applied at boot (0.8.0), applied live without a reboot (0.8.3, issue #8), with the log advice and the role lines of issue #6 (0.8.4, 0.8.5). Checked on pfSense CE 2.9.2 ([VERIFICATION.md](VERIFICATION.md)); the cases not checked there (an IPv6 alias from the context, an interrupted run, a dynamic main address) stay in §3.1 as open native checks.
 
 ## 3. Open work, by what blocks it
 
@@ -71,9 +73,8 @@ Stages 1, 2 and 7 are closed; changes are in [CHANGELOG.md](CHANGELOG.md), remai
 | --- | --- | --- |
 | 8 | Integration tests on pfSense and OpenNebula (clean install, DNS change, interruption, hard reset, event bursts, missing ISO; the default gateway during boot) | 1–7 |
 | 9 | Alignment of documentation with the code; check of install, upgrade, rollback and removal | 1–7 (in progress) |
-| 10 | Interface aliases `ETHx_ALIASy_*` as pfSense IP Alias virtual IPs. Step 1, written to `config.xml` and applied at boot: in 0.8.x, checked on pfSense except the cases in §3.1 ([CONTEXT.md](CONTEXT.md)). Step 2, live changes without a reboot (issue #8): in 0.8.3, checked on pfSense except the cases in §3.1. Taken before stages 8 and 9 by owner decision (2026-12-16) | 1–7 |
 
-Stages 3–7 are done (0.5.09–0.7.0).
+Stages 3–7 are done (0.5.09–0.7.0); stage 10 is done (0.8.0–0.8.5, §2).
 
 ## 5. Known limitations
 
