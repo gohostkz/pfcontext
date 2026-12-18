@@ -8,7 +8,7 @@ Statuses: **done** (released), **in progress**, **open** (known, not done), **pl
 
 | Item | State |
 | --- | --- |
-| Version | `builds`: `0.8.5`, pre-release `v0.8.5` (interface aliases and the `PF_CONTEXT` fix since 0.8.0; 0.8.2: issues #4, #5, #7 and key replacement with `PFCTL=0`; 0.8.3: alias changes live without a reboot; 0.8.4: advice in the log of a refused `WAN_IF`/`LAN_IF` and a line for a removed role; 0.8.5: a line for a renamed role); last full release: `v0.7.1` from `main`. Pre-releases are made from `builds`; update this row at every release |
+| Version | `0.8.5`, full release `v0.8.5` from `main` 2026-12-19 (interface aliases and the `PF_CONTEXT` fix since 0.8.0; 0.8.2: issues #4, #5, #7 and key replacement with `PFCTL=0`; 0.8.3: alias changes live without a reboot; 0.8.4: advice in the log of a refused `WAN_IF`/`LAN_IF` and a line for a removed role; 0.8.5: a line for a renamed role); previous full release: `v0.7.1`. Pre-releases are made from `builds`, full releases from `main`; update this row at every release |
 | Automated tests | `builds`: 730 passed, 0 failed, 0 skipped (`FAIL_ON_SKIP=1 REQUIRE_REAL_XMLSTARLET=1 sh tests/run.sh`, Linux mocked FreeBSD tools; the same under `tests/emulate_pfsense_path.sh`); on pfSense CE 2.9.2 with 0.8.1: 699 passed, 0 failed, 1 skipped (no `fakeroot`) |
 | Run on pfSense CE 2.9.2 | by version in [VERIFICATION.md](VERIFICATION.md); the whole test suite runs there (`tests/README.md`) |
 | Issues | #4 (clone with another NIC model) and #5 (`lan` removed with its aliases) fixed and checked on a VM; #7 fixed and checked on a VM; #6 (log advice and removed role) done in 0.8.4; #8 (interface aliases live without a reboot) done in 0.8.3 and checked on a VM |

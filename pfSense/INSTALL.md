@@ -23,7 +23,7 @@ pkg add "https://github.com/gohostkz/pfcontext/releases/download/v${VERSION}/pfc
 | Remove | `pkg delete -y pfcontext` |
 | Rollback (same ABI) | `env PKG_UPGRADE=true pkg add -f "$OLD_PKG"` |
 
-`OLD_PKG` is the path or URL of the older `pfcontext-<version>-freebsd16.pkg`. `VERSION=0.8.5` is the current pre-release; update it with the package links when a full release is published. A rollback keeps files that only the newer package had (for example `/etc/phpshellsessions/pfctxVipApply` after a rollback to 0.7.1); they stay until the package is upgraded again or removed.
+`OLD_PKG` is the path or URL of the older `pfcontext-<version>-freebsd16.pkg`. `VERSION=0.8.5` is the current release; update it with the package links at every release. A rollback keeps files that only the newer package had (for example `/etc/phpshellsessions/pfctxVipApply` after a rollback to 0.7.1); they stay until the package is upgraded again or removed.
 
 Keep `PKG_UPGRADE=true` in the upgrade/reinstall and rollback commands: `pkg add -f` runs the package scripts, while `pkg(8)` sets it only for `pkg upgrade`/`pkg install -f`; the commands work for any version.
 
