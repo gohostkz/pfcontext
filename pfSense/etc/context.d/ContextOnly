@@ -1394,7 +1394,7 @@ if [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ "${CONTEXT_ERROR:-NO}" != "YES" ];
         fi
     done
     if [ "${XML_SYNC_FAILED:-NO}" != "YES" ] && [ -n "$_ctx_wan_if_idx" ] && [ "$_ctx_wan_if_idx" = "$_ctx_lan_if_idx" ]; then
-        _ctx_if_fail "PERMANENT" "duplicate_wan_lan_if" "WAN_IF and LAN_IF both select ETH${_ctx_wan_if_idx}; refusing to modify network assignments"
+        _ctx_if_fail "PERMANENT" "duplicate_wan_lan_if" "WAN_IF and LAN_IF both select ETH${_ctx_wan_if_idx}; refusing to modify network assignments; point WAN_IF and LAN_IF at different ETHx or remove one of them"
     fi
     # shellcheck disable=SC2034 # Read by pfctx_dns_collect() in modules/net-state.sh
     PFCTX_DNS_WAN_IDX="$_ctx_wan_if_idx"
@@ -3128,7 +3128,7 @@ EOF
 $_matched_pairs
 EOF
             if [ "$_civ_found" -eq 0 ]; then
-                _ctx_if_fail "TRANSIENT" "${_civ_role}_if_nic_missing" "$_civ_name=ETH${_civ_idx}: no interface has MAC $_civ_mac; refusing to modify network assignments"
+                _ctx_if_fail "TRANSIENT" "${_civ_role}_if_nic_missing" "$_civ_name=ETH${_civ_idx}: no interface has MAC $_civ_mac; refusing to modify network assignments; remove $_civ_name from the context or point it at an existing NIC (ETHx with ETHx_MAC present on this VM)"
                 continue
             fi
             case " $_unmanaged_roles " in
@@ -3483,7 +3483,7 @@ EOF
             for _ig_role in $_ctx_ignored_roles; do
                 case " $_managed_xml_roles " in *" $_ig_role "*) ;; *) continue ;; esac
                 case " $_plan_roles $_preserve_managed_roles " in *" $_ig_role "*) continue ;; esac
-                _ctx_if_fail "PERMANENT" "ignored_${_ig_role}_if_conflict" "The ${_ig_role} variable is ignored and the ${_ig_role} role would lose its NIC (the valid WAN_IF/LAN_IF took it or it is gone) and be removed from config.xml; refusing to modify network assignments"
+                _ctx_if_fail "PERMANENT" "ignored_${_ig_role}_if_conflict" "The ${_ig_role} variable is ignored and the ${_ig_role} role would lose its NIC (the valid WAN_IF/LAN_IF took it or it is gone) and be removed from config.xml; refusing to modify network assignments; fix or remove WAN_IF/LAN_IF from the context (the ${_ig_role} role stays unchanged)"
                 break
             done
         fi
@@ -3592,11 +3592,61 @@ EOF
                     break
                 fi
                 if [ "$_mr_keep" -eq 0 ]; then
+                    _mr_if="" _mr_ip="" _mr_sub="" _mr_ip6="" _mr_sub6="" _mr_a4="" _mr_a6="" _mr_addr="" _mr_reason="role not in context plan"
+                    case " $_detached_midrun_roles " in
+                        *" $_mr "*) _mr_reason="NIC detached during this run" ;;
+                    esac
+                    if _mr_pack=$(xml sel -t \
+                        -v "//interfaces/${_mr}/if[1]" -o "$PFCTX_FS" \
+                        -v "//interfaces/${_mr}/ipaddr[1]" -o "$PFCTX_FS" \
+                        -v "//interfaces/${_mr}/subnet[1]" -o "$PFCTX_FS" \
+                        -v "//interfaces/${_mr}/ipaddrv6[1]" -o "$PFCTX_FS" \
+                        -v "//interfaces/${_mr}/subnetv6[1]" -o "${PFCTX_FS}END" \
+                        "$backup_xml_file" 2>/dev/null); then
+                        case "$_mr_pack" in
+                            *"$PFCTX_FS"*"$PFCTX_FS"*"$PFCTX_FS"*"$PFCTX_FS"*"$PFCTX_FS"END)
+                                _mr_pack="${_mr_pack%"${PFCTX_FS}END"}"
+                                _mr_if="${_mr_pack%%"$PFCTX_FS"*}"; _mr_pack="${_mr_pack#*"$PFCTX_FS"}"
+                                _mr_ip="${_mr_pack%%"$PFCTX_FS"*}"; _mr_pack="${_mr_pack#*"$PFCTX_FS"}"
+                                _mr_sub="${_mr_pack%%"$PFCTX_FS"*}"; _mr_pack="${_mr_pack#*"$PFCTX_FS"}"
+                                _mr_ip6="${_mr_pack%%"$PFCTX_FS"*}"; _mr_sub6="${_mr_pack#*"$PFCTX_FS"}"
+                                ;;
+                        esac
+                    fi
+                    [ -n "$_mr_if" ] || _mr_if="unknown"
+                    case "$_mr_ip" in
+                        ""|*[!0-9.:a-fA-F]*) ;;
+                        *.*|*:*)
+                            case "$_mr_sub" in
+                                ""|*[!0-9]*) _mr_a4="${_mr_ip}" ;;
+                                *) _mr_a4="${_mr_ip}/${_mr_sub}" ;;
+                            esac
+                            ;;
+                    esac
+                    case "$_mr_ip6" in
+                        ""|*[!0-9.:a-fA-F]*) ;;
+                        *:*)
+                            case "$_mr_sub6" in
+                                ""|*[!0-9]*) _mr_a6="${_mr_ip6}" ;;
+                                *) _mr_a6="${_mr_ip6}/${_mr_sub6}" ;;
+                            esac
+                            ;;
+                    esac
+                    if [ -n "$_mr_a4" ] && [ -n "$_mr_a6" ]; then
+                        _mr_addr="${_mr_a4}, ${_mr_a6}"
+                    elif [ -n "$_mr_a4" ]; then
+                        _mr_addr="${_mr_a4}"
+                    elif [ -n "$_mr_a6" ]; then
+                        _mr_addr="${_mr_a6}"
+                    else
+                        _mr_addr="no address"
+                    fi
                     if ! xml ed -L -d "//interfaces/${_mr}" "$backup_xml_file" >/dev/null 2>&1; then
                         XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
                         pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Failed removing stale managed interface $_mr from $backup_xml_file"
                         break
                     fi
+                    pfctx_log "INFO" "ContextOnly" "CHANGED" 0 "Removed ${_mr_if} → ${_mr} (${_mr_addr}; ${_mr_reason})"
                 fi
             done
         fi

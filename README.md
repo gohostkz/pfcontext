@@ -10,7 +10,7 @@ On pfSense CE 2.9.x, as `root`:
 
 ```sh
 pkg install -y xmlstarlet
-pkg add https://github.com/gohostkz/pfcontext/releases/download/v0.8.3/pfcontext-0.8.3-freebsd16.pkg
+pkg add https://github.com/gohostkz/pfcontext/releases/download/v0.8.4/pfcontext-0.8.4-freebsd16.pkg
 ```
 
 Contextualization runs at the next boot; to run it now: `/etc/context.d/ContextOnly`.
@@ -39,24 +39,7 @@ All variables and their values: [pfSense/CONTEXT.md](pfSense/CONTEXT.md).
 | [pfSense/INSTALL.md](pfSense/INSTALL.md) | Install, upgrade, rollback, golden image (VM template) |
 | [RELEASE_NOTES.md](RELEASE_NOTES.md) | Changes of the current release |
 | [pfSense/CHANGELOG.md](pfSense/CHANGELOG.md) | History of releases |
-| [pfSense/ROADMAP.md](pfSense/ROADMAP.md) | Open tasks, what is verified on pfSense by version, known limitations |
+| [pfSense/ROADMAP.md](pfSense/ROADMAP.md) | Open tasks and known limitations |
+| [pfSense/VERIFICATION.md](pfSense/VERIFICATION.md) | What was checked on pfSense, by version |
 | [pfSense/tests/README.md](pfSense/tests/README.md) | Test suites |
 | [packages/](packages/) · [SHA256SUMS](packages/SHA256SUMS) | Built packages and checksums |
-
-## Status
-
-Current version of this branch: 0.8.3, a pre-release, installed by the command above (the last full release is 0.7.1). What was checked on pfSense CE 2.9.2 by version is in [pfSense/ROADMAP.md](pfSense/ROADMAP.md#5-verification-by-version); the known limitations are in [pfSense/ROADMAP.md](pfSense/ROADMAP.md#6-known-limitations).
-
-## Build and test
-
-Build options: `./pfSense/build-package.sh --help`; tests: [pfSense/tests/README.md](pfSense/tests/README.md).
-
-Build for CE 2.9.x with `--target ce29`. It writes `<out-dir>/pfsense-2.9-freebsd16/pfcontext-<VERSION>.pkg` and `.pkg.sha256` (default `<out-dir>` is `pfSense/dist`). The default `--target all` builds the same target and also writes `<out-dir>/SHA256SUMS`. The prebuilt release asset in [`packages/`](packages/) is named `pfcontext-<VERSION>-freebsd16.pkg`; the build output keeps the name `pfcontext-<VERSION>.pkg`.
-
-```sh
-# Build the package and local repo for CE 2.9.x
-(cd pfSense && ./build-package.sh --target ce29)
-
-# Run the full isolated regression suite
-(cd pfSense && FAIL_ON_SKIP=1 REQUIRE_REAL_XMLSTARLET=1 sh tests/run.sh)
-```

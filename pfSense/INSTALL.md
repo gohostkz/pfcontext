@@ -12,7 +12,7 @@ Ready packages are in [../packages/](../packages/) and GitHub release assets. `x
 
 ```sh
 pkg install -y xmlstarlet
-VERSION=0.8.3   # the version to install
+VERSION=0.8.4   # the version to install
 pkg add "https://github.com/gohostkz/pfcontext/releases/download/v${VERSION}/pfcontext-${VERSION}-freebsd16.pkg"
 ```
 
@@ -23,7 +23,7 @@ pkg add "https://github.com/gohostkz/pfcontext/releases/download/v${VERSION}/pfc
 | Remove | `pkg delete -y pfcontext` |
 | Rollback (same ABI) | `env PKG_UPGRADE=true pkg add -f "$OLD_PKG"` |
 
-`OLD_PKG` is the path or URL of the older `pfcontext-<version>-freebsd16.pkg`. `VERSION=0.8.3` is the current pre-release; update it with the package links when a full release is published.
+`OLD_PKG` is the path or URL of the older `pfcontext-<version>-freebsd16.pkg`. `VERSION=0.8.4` is the current pre-release; update it with the package links when a full release is published.
 
 Keep `PKG_UPGRADE=true` in the upgrade/reinstall and rollback commands: `pkg add -f` runs the package scripts, while `pkg(8)` sets it only for `pkg upgrade`/`pkg install -f`; the commands work for any version.
 
@@ -35,14 +35,14 @@ After install, upgrade or rollback: `pkg info pfcontext && cat /etc/context.d/VE
 
 ## 3. Golden image (VM template)
 
-Two steps on the template as `root`. `--check` is read-only; `--all` is destructive and changes the admin password, `config.xml` and system state. Do **not** reboot the template between them or afterwards: the first boot replaces the GUI certificate and SSH host keys, and all clones would share the new ones. If it was booted, repeat both steps. Start from a freshly installed pfSense without bridges `BRIDGEn` (see [ROADMAP.md](ROADMAP.md#6-known-limitations)).
+Two steps on the template as `root`. `--check` is read-only; `--all` is destructive and changes the admin password, `config.xml` and system state. Do **not** reboot the template between them or afterwards: the first boot replaces the GUI certificate and SSH host keys, and all clones would share the new ones. If it was booted, repeat both steps. Start from a freshly installed pfSense without bridges `BRIDGEn` (see [ROADMAP.md](ROADMAP.md#5-known-limitations)).
 
 **1. Install the package.** Reinstall if the template was rebooted after an earlier installation (an upgrade records neither the certificate nor SSH host keys):
 
 ```sh
 pkg delete -y pfcontext     # skip if not installed
 pkg install -y xmlstarlet
-VERSION=0.8.3   # the version to install
+VERSION=0.8.4   # the version to install
 pkg add "https://github.com/gohostkz/pfcontext/releases/download/v${VERSION}/pfcontext-${VERSION}-freebsd16.pkg"
 ```
 
@@ -86,7 +86,7 @@ Take the image after power-off.
 - Default password replacement means a clone needs `PASSWORD`, `PASSWORD_ROOT` or `SSH_PUBLIC_KEY`; otherwise only console reset remains. Passwords over 72 bytes fail normal boot with `password_too_long`, leave random admin password and cleared SSH keys unchanged, skip `SSH_PUBLIC_KEY`/`SSH_ENABLE`, and only early-step network may be in place; use at most 72 bytes or reset at console. Password is never stored. If a step after replacement fails, repeat with `--keep-admin-password` (and used `--clean-backups`/`--no-poweroff`); an existing manifest keeps `admin_password_reset=yes`, while a repeat after failure before the manifest records `no` although password was replaced.
 - `system/ssh/enable` is unchanged; clone inherits template SSH state. With SSH off, a key alone gives no access; add `SSH_ENABLE="YES"` and a firewall rule. With SSH on, an inherited listener can start before context and stays until `SSH_ENABLE="NO"` runs; `NO` is skipped after earlier error. Turn SSH off on template if needed.
 - Physical WAN/LAN/OPT addresses and own IP Alias VIPs are not kept (VLAN/bridge/LAGG/other virtual addresses stay; check them; `--all` removes own VIPs, foreign VIPs refuse): `ContextOnly --early` writes roles, addresses, WAN gateway, DNS and aliases from context before pfSense configures interfaces. Without readable context CD-ROM, interfaces have no address until context appears.
-- A live WAN subnet change can fail the first run and leave no LAN address/default route for about two minutes; early step avoids this only on cold boot ([ROADMAP.md](ROADMAP.md#6-known-limitations)). Without `wan`, LAN gateway `LANGW` affects LAN default route; LAN subnet change can leave old links on config error or be refused on running VM. Without readable context, or with removed NIC/custom role description/VLAN/QinQ/LAGG/PPP reference, pfSense may stop at console interface assignment prompt; a template role for a missing NIC also remains in `config.xml`.
+- A live WAN subnet change can fail the first run and leave no LAN address/default route for about two minutes; early step avoids this only on cold boot ([ROADMAP.md](ROADMAP.md#5-known-limitations)). Without `wan`, LAN gateway `LANGW` affects LAN default route; LAN subnet change can leave old links on config error or be refused on running VM. Without readable context, or with removed NIC/custom role description/VLAN/QinQ/LAGG/PPP reference, pfSense may stop at console interface assignment prompt; a template role for a missing NIC also remains in `config.xml`.
 
 ### Logs
 
@@ -104,4 +104,4 @@ Take the image after power-off.
 
 On a deployed VM, `pfcontext-golden-image --verify-clone` (read-only) compares config certificate and SSH host key files with manifest (keys missing from manifest/disk skipped) and checks installation records, failed/retry/in-flight queue events, duplicated roles, absence of `/var/run/pfcontext.cert.hold`, presence of `firstboot` (warning if absent). It does not check the running `sshd` key, addresses, routes or clean context application. Compare `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` between clones.
 
-What was checked on pfSense, by version: [ROADMAP.md](ROADMAP.md#5-verification-by-version); known limitations: [ROADMAP.md](ROADMAP.md#6-known-limitations).
+What was checked on pfSense, by version: [VERIFICATION.md](VERIFICATION.md); known limitations: [ROADMAP.md](ROADMAP.md#5-known-limitations).

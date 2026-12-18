@@ -1,6 +1,6 @@
 # pfcontext — context variables
 
-`context.sh` is a shell script; pfcontext reads only the variables listed here. Installation and golden image: [INSTALL.md](INSTALL.md). Example: [README](../README.md#quick-start). Known limitations: [ROADMAP.md §6](ROADMAP.md#6-known-limitations).
+`context.sh` is a shell script; pfcontext reads only the variables listed here. Installation and golden image: [INSTALL.md](INSTALL.md). Example: [README](../README.md#quick-start). Known limitations: [ROADMAP.md §5](ROADMAP.md#5-known-limitations).
 
 ## 1. How the context is read
 
@@ -67,7 +67,7 @@ The normal run sources a verified private copy and rechecks `PF_CONTEXT`; an emp
 
 ### 3.2 Roles (`WAN_IF`, `LAN_IF`) and clones
 
-- An invalid variable is ignored and the other one applies. A `TYPE` that contradicts them is ignored with a warning. If a valid variable takes the other role's last NIC, two roles share a NIC, or both select one NIC, the whole update is **refused** and both roles stay. A role moves only to a NIC with `IP` and `MASK`, or one already bound in `config.xml`.
+- An invalid variable is ignored and the other one applies. A `TYPE` that contradicts them is ignored with a warning. If a valid variable takes the other role's last NIC, two roles share a NIC, or both select one NIC, the whole update is **refused** and both roles stay. A role moves only to a NIC with `IP` and `MASK`, or one already bound in `config.xml`. The log line of each refusal says what to do: remove the variable from the context or point it at an existing NIC. A role removed from `config.xml` (for example with its detached NIC) is logged as `Removed <device> → <role> (<address>; <reason>)`.
 - A physical role from a `--all` clone is orphaned when its NIC is missing and its MAC unrecorded. Move it explicitly with `WAN_IF`, `LAN_IF` or `ETHx_TYPE=<role>` on a NIC with `IP` and `MASK`. Without explicit request it auto-moves only before first apply when `golden-image.manifest` exists and `firstboot` does not, with one unclaimed orphaned role and one free NIC with `IP` and `MASK`. Otherwise it stays on the missing device (other roles move) and logs `WARN Orphaned role ...`; give the clone a matching NIC.
 
 ### 3.3 Matching NICs and `optN`

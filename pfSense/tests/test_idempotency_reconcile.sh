@@ -4481,6 +4481,366 @@ EOS
 
 run_case 98 "keys082 r2: перепроверка условий после блокировки (pkg.busy, cert.hold, исчез файл) и лимит 3с" t98
 
+# ---------------------------------------------------------------- 99-100
+# Issue #6: action hints on WAN_IF/LAN_IF refusals and INFO CHANGED log line on role removal.
+t99() {
+    # (a) wan_if_nic_missing: TRANSIENT, reason=wan_if_nic_missing, non-zero rc, action hint present.
+    setup_sandbox t99a; t4x_nics
+    t4x_ctx 'WAN_IF="ETH4"
+ETH4_MAC="02:00:00:00:00:99"'
+    t4x_rejected "WAN_IF=ETH4: no interface has MAC 02:00:00:00:00:99; refusing to modify network assignments; remove WAN_IF from the context or point it at an existing NIC" \
+        && grep -rq 'error_class=TRANSIENT' "$PFCTX_EVENT_DIR" \
+        && grep -rq 'reason=wan_if_nic_missing' "$PFCTX_EVENT_DIR" \
+        || { echo "t99a wan_if_nic_missing failed"; return 1; }
+
+    # (b) lan_if_nic_missing: TRANSIENT, reason=lan_if_nic_missing, non-zero rc, action hint present.
+    setup_sandbox t99b; t4x_nics
+    t4x_ctx 'LAN_IF="ETH4"
+ETH4_MAC="02:00:00:00:00:99"'
+    t4x_rejected "LAN_IF=ETH4: no interface has MAC 02:00:00:00:00:99; refusing to modify network assignments; remove LAN_IF from the context or point it at an existing NIC" \
+        && grep -rq 'error_class=TRANSIENT' "$PFCTX_EVENT_DIR" \
+        && grep -rq 'reason=lan_if_nic_missing' "$PFCTX_EVENT_DIR" \
+        || { echo "t99b lan_if_nic_missing failed"; return 1; }
+
+    # (c) duplicate_wan_lan_if: PERMANENT, reason=duplicate_wan_lan_if, non-zero rc, action hint present.
+    setup_sandbox t99c; t4x_nics
+    t4x_ctx 'WAN_IF="ETH1"
+LAN_IF="ETH1"'
+    t4x_rejected "WAN_IF and LAN_IF both select ETH1; refusing to modify network assignments; point WAN_IF and LAN_IF at different ETHx or remove one of them" \
+        && grep -rq 'error_class=PERMANENT' "$PFCTX_EVENT_DIR" \
+        && grep -rq 'reason=duplicate_wan_lan_if' "$PFCTX_EVENT_DIR" \
+        || { echo "t99c duplicate_wan_lan_if failed"; return 1; }
+
+    # (d) ignored_lan_if_conflict and ignored_wan_if_conflict: PERMANENT, unchanged reason/rc, action hint present.
+    t74_setup t99d_lan 'WAN_IF="ETH1"
+LAN_IF="eth0"'
+    t4x_rejected "refusing to modify network assignments; fix or remove WAN_IF/LAN_IF from the context (the lan role stays unchanged)" \
+        && grep -rq 'error_class=PERMANENT' "$PFCTX_EVENT_DIR" \
+        && grep -rq 'reason=ignored_lan_if_conflict' "$PFCTX_EVENT_DIR" \
+        || { echo "t99d ignored_lan_if_conflict failed"; return 1; }
+
+    t74_setup t99d_wan 'WAN_IF="eth1"
+LAN_IF="ETH0"'
+    t4x_rejected "refusing to modify network assignments; fix or remove WAN_IF/LAN_IF from the context (the wan role stays unchanged)" \
+        && grep -rq 'error_class=PERMANENT' "$PFCTX_EVENT_DIR" \
+        && grep -rq 'reason=ignored_wan_if_conflict' "$PFCTX_EVENT_DIR" \
+        || { echo "t99d ignored_wan_if_conflict failed"; return 1; }
+    return 0
+}
+
+t100() {
+    # (a) Removing lan and opt1 with static addresses logs one INFO CHANGED line each (role, device, addr/mask, reason);
+    #     kept role (wan) is not logged; idle rerun logs no Removed line.
+    setup_sandbox t100a; t4x_nics
+    t4x_ctx 'WAN_IF="ETH0"
+LAN_IF="ETH1"'
+    run_sandbox || { echo "t100a seed failed"; return 1; }
+    [ "$(xcount '//interfaces/wan' "$xml_file")" -eq 1 ] \
+        && [ "$(xcount '//interfaces/lan' "$xml_file")" -eq 1 ] \
+        && [ "$(xcount '//interfaces/opt1' "$xml_file")" -eq 1 ] \
+        || { echo "t100a seed xml missing roles"; return 1; }
+
+    # Detach vtnet1 and vtnet2 and remove them from context (keep only wan).
+    remove_iface vtnet1
+    remove_iface vtnet2
+    cat > "$d/mnt/context.sh" <<'EOF'
+WAN_IF="ETH0"
+ETH0_MAC="02:00:00:00:00:11"
+ETH0_IP="10.1.0.1"
+ETH0_MASK="255.255.255.0"
+EOF
+    : > "$LOG"
+    run_sandbox || { echo "t100a removal run failed"; return 1; }
+    [ "$(xcount '//interfaces/wan' "$xml_file")" -eq 1 ] \
+        && [ "$(xcount '//interfaces/lan' "$xml_file")" -eq 0 ] \
+        && [ "$(xcount '//interfaces/opt1' "$xml_file")" -eq 0 ] \
+        || { echo "t100a roles not removed"; return 1; }
+    [ "$(grep -c '\[INFO\].*CHANGED.*Removed vtnet1 → lan (10\.1\.1\.1/24; role not in context plan)' "$LOG")" -eq 1 ] \
+        && [ "$(grep -c '\[INFO\].*CHANGED.*Removed vtnet2 → opt1 (198\.51\.100\.5/24; role not in context plan)' "$LOG")" -eq 1 ] \
+        && ! grep -q 'Removed .* → wan' "$LOG" \
+        || { echo "t100a missing or wrong Removed log lines: $(grep 'Removed ' "$LOG")"; return 1; }
+
+    # Idle rerun: roles are already gone -> no Removed line logged.
+    : > "$LOG"
+    run_sandbox || { echo "t100a idle rerun failed"; return 1; }
+    ! grep -q 'Removed ' "$LOG" \
+        || { echo "t100a idle rerun unexpectedly logged Removed"; return 1; }
+
+    # (b) Removing lan (dhcp) and opt1 (empty ipaddr) logs "no address".
+    setup_sandbox t100b
+    add_iface vtnet0 "02:00:00:00:00:11" UP "" "" ""
+    xml ed -L \
+        -s "//interfaces" -t elem -n wan -v "" \
+        -s "//interfaces/wan" -t elem -n if -v vtnet0 -s "//interfaces/wan" -t elem -n descr -v WAN \
+        -s "//interfaces/wan" -t elem -n enable -v "" -s "//interfaces/wan" -t elem -n spoofmac -v "02:00:00:00:00:11" \
+        -s "//interfaces/wan" -t elem -n ipaddr -v 10.1.0.1 -s "//interfaces/wan" -t elem -n subnet -v 24 \
+        -s "//interfaces" -t elem -n lan -v "" \
+        -s "//interfaces/lan" -t elem -n if -v vtnet1 -s "//interfaces/lan" -t elem -n descr -v LAN \
+        -s "//interfaces/lan" -t elem -n enable -v "" -s "//interfaces/lan" -t elem -n spoofmac -v "02:00:00:00:00:22" \
+        -s "//interfaces/lan" -t elem -n ipaddr -v dhcp \
+        -s "//interfaces" -t elem -n opt1 -v "" \
+        -s "//interfaces/opt1" -t elem -n if -v vtnet2 -s "//interfaces/opt1" -t elem -n descr -v OPT1 \
+        -s "//interfaces/opt1" -t elem -n enable -v "" -s "//interfaces/opt1" -t elem -n spoofmac -v "02:00:00:00:00:33" \
+        "$xml_file"
+    cat > "$d/mnt/context.sh" <<'EOF'
+WAN_IF="ETH0"
+ETH0_MAC="02:00:00:00:00:11"
+ETH0_IP="10.1.0.1"
+ETH0_MASK="255.255.255.0"
+EOF
+    : > "$LOG"
+    run_sandbox || { echo "t100b no-address removal failed"; return 1; }
+    [ "$(xcount '//interfaces/wan' "$xml_file")" -eq 1 ] \
+        && [ "$(xcount '//interfaces/lan' "$xml_file")" -eq 0 ] \
+        && [ "$(xcount '//interfaces/opt1' "$xml_file")" -eq 0 ] \
+        && [ "$(grep -c '\[INFO\].*CHANGED.*Removed vtnet1 → lan (no address; role not in context plan)' "$LOG")" -eq 1 ] \
+        && [ "$(grep -c '\[INFO\].*CHANGED.*Removed vtnet2 → opt1 (no address; role not in context plan)' "$LOG")" -eq 1 ] \
+        && ! grep -q 'Removed .* → wan' "$LOG" \
+        || { echo "t100b bad no-address Removed log lines: $(grep 'Removed ' "$LOG")"; return 1; }
+
+    # (c) Mid-run NIC detach logs reason "NIC detached during this run".
+    setup_sandbox t100c; t4x_nics
+    t4x_ctx 'WAN_IF="ETH0"
+LAN_IF="ETH1"'
+    run_sandbox || { echo "t100c seed failed"; return 1; }
+    # Change ETH0_IP so live-apply runs ifconfig on vtnet0, then simulate vtnet2 detaching mid-run.
+    sed -i.bak 's/^ETH0_IP=.*/ETH0_IP="10.1.0.2"/' "$d/mnt/context.sh"
+    mkdir -p "$d/fail_bin"
+    sed "s|^PATH=|PATH=$d/fail_bin:|" "$d/ContextOnly" > "$d/ContextOnly.fail"
+    chmod +x "$d/ContextOnly.fail"
+    cat > "$d/fail_bin/ifconfig" <<EOF
+#!/bin/sh
+case " \$* " in
+    *" vtnet0 "*" 10.1.0.2 "*) : > "$d/detach_vtnet2" ;;
+esac
+if [ -f "$d/detach_vtnet2" ]; then
+    if [ "\${1:-}" = "-l" ]; then
+        "$MOCK_BIN/ifconfig" -l | tr ' ' '\n' | grep -vx 'vtnet2' | tr '\n' ' '
+        printf '\n'
+        exit 0
+    fi
+    if [ "\${1:-}" = "vtnet2" ]; then
+        echo "ifconfig: interface vtnet2 does not exist" >&2
+        exit 1
+    fi
+fi
+exec "$MOCK_BIN/ifconfig" "\$@"
+EOF
+    chmod +x "$d/fail_bin/ifconfig"
+    : > "$LOG"
+    sh "$d/ContextOnly.fail" >/dev/null 2>&1 || { echo "t100c mid-run detach run failed: $(cat "$LOG")"; return 1; }
+    [ "$(xcount '//interfaces/opt1' "$xml_file")" -eq 0 ] \
+        && [ "$(grep -c '\[INFO\].*CHANGED.*Removed vtnet2 → opt1 (198\.51\.100\.5/24; NIC detached during this run)' "$LOG")" -eq 1 ] \
+        && ! grep -Eq 'Removed .* → (wan|lan)' "$LOG" \
+        || { echo "t100c mid-run detach Removed log failed: $(grep 'Removed ' "$LOG")"; return 1; }
+    return 0
+}
+
+run_case 99 "issue6: action hints on wan/lan_if_nic_missing, duplicate_wan_lan_if, ignored_*_if_conflict" t99
+run_case 100 "issue6: INFO CHANGED log on role removal (lan/optN with & without addr, idle rerun, mid-run detach)" t100
+
+t101() {
+    # (a) IPv6 in ipaddrv6/subnetv6, dual-stack IPv4+IPv6, track6/dhcp6 -> no address,
+    #     colon IPv6 in ipaddr, and non-numeric subnetv6 -> no /mask.
+    setup_sandbox t101a
+    add_iface vtnet0 "02:00:00:00:00:11" UP "" "" ""
+    xml ed -L \
+        -s "//interfaces" -t elem -n wan -v "" \
+        -s "//interfaces/wan" -t elem -n if -v vtnet0 -s "//interfaces/wan" -t elem -n descr -v WAN \
+        -s "//interfaces/wan" -t elem -n enable -v "" -s "//interfaces/wan" -t elem -n spoofmac -v "02:00:00:00:00:11" \
+        -s "//interfaces/wan" -t elem -n ipaddr -v 10.1.0.1 -s "//interfaces/wan" -t elem -n subnet -v 24 \
+        -s "//interfaces" -t elem -n lan -v "" \
+        -s "//interfaces/lan" -t elem -n if -v vtnet1 -s "//interfaces/lan" -t elem -n descr -v LAN \
+        -s "//interfaces/lan" -t elem -n enable -v "" -s "//interfaces/lan" -t elem -n spoofmac -v "02:00:00:00:00:22" \
+        -s "//interfaces/lan" -t elem -n ipaddrv6 -v "2001:db8::1" -s "//interfaces/lan" -t elem -n subnetv6 -v 64 \
+        -s "//interfaces" -t elem -n opt1 -v "" \
+        -s "//interfaces/opt1" -t elem -n if -v vtnet2 -s "//interfaces/opt1" -t elem -n descr -v OPT1 \
+        -s "//interfaces/opt1" -t elem -n enable -v "" -s "//interfaces/opt1" -t elem -n spoofmac -v "02:00:00:00:00:33" \
+        -s "//interfaces/opt1" -t elem -n ipaddr -v 10.1.2.1 -s "//interfaces/opt1" -t elem -n subnet -v 24 \
+        -s "//interfaces/opt1" -t elem -n ipaddrv6 -v "2001:db8::2" -s "//interfaces/opt1" -t elem -n subnetv6 -v 64 \
+        -s "//interfaces" -t elem -n opt2 -v "" \
+        -s "//interfaces/opt2" -t elem -n if -v vtnet3 -s "//interfaces/opt2" -t elem -n descr -v OPT2 \
+        -s "//interfaces/opt2" -t elem -n enable -v "" -s "//interfaces/opt2" -t elem -n spoofmac -v "02:00:00:00:00:44" \
+        -s "//interfaces/opt2" -t elem -n ipaddrv6 -v track6 \
+        -s "//interfaces" -t elem -n opt3 -v "" \
+        -s "//interfaces/opt3" -t elem -n if -v vtnet4 -s "//interfaces/opt3" -t elem -n descr -v OPT3 \
+        -s "//interfaces/opt3" -t elem -n enable -v "" -s "//interfaces/opt3" -t elem -n spoofmac -v "02:00:00:00:00:55" \
+        -s "//interfaces/opt3" -t elem -n ipaddr -v dhcp -s "//interfaces/opt3" -t elem -n ipaddrv6 -v dhcp6 \
+        -s "//interfaces" -t elem -n opt4 -v "" \
+        -s "//interfaces/opt4" -t elem -n if -v vtnet5 -s "//interfaces/opt4" -t elem -n descr -v OPT4 \
+        -s "//interfaces/opt4" -t elem -n enable -v "" -s "//interfaces/opt4" -t elem -n spoofmac -v "02:00:00:00:00:66" \
+        -s "//interfaces/opt4" -t elem -n ipaddr -v "2001:db8::5" -s "//interfaces/opt4" -t elem -n subnet -v 64 \
+        -s "//interfaces" -t elem -n opt5 -v "" \
+        -s "//interfaces/opt5" -t elem -n if -v vtnet6 -s "//interfaces/opt5" -t elem -n descr -v OPT5 \
+        -s "//interfaces/opt5" -t elem -n enable -v "" -s "//interfaces/opt5" -t elem -n spoofmac -v "02:00:00:00:00:77" \
+        -s "//interfaces/opt5" -t elem -n ipaddrv6 -v "2001:db8::6" -s "//interfaces/opt5" -t elem -n subnetv6 -v bad \
+        "$xml_file"
+    cat > "$d/mnt/context.sh" <<'EOF'
+WAN_IF="ETH0"
+ETH0_MAC="02:00:00:00:00:11"
+ETH0_IP="10.1.0.1"
+ETH0_MASK="255.255.255.0"
+EOF
+    : > "$LOG"
+    run_sandbox || { echo "t101a ipv6 run failed"; return 1; }
+    [ "$(xcount '//interfaces/lan' "$xml_file")" -eq 0 ] \
+        && [ "$(xcount '//interfaces/opt1' "$xml_file")" -eq 0 ] \
+        && [ "$(xcount '//interfaces/opt2' "$xml_file")" -eq 0 ] \
+        && [ "$(xcount '//interfaces/opt3' "$xml_file")" -eq 0 ] \
+        && [ "$(xcount '//interfaces/opt4' "$xml_file")" -eq 0 ] \
+        && [ "$(xcount '//interfaces/opt5' "$xml_file")" -eq 0 ] \
+        && [ "$(grep -c '\[INFO\].*CHANGED.*Removed vtnet1 → lan (2001:db8::1/64; role not in context plan)' "$LOG")" -eq 1 ] \
+        && [ "$(grep -c '\[INFO\].*CHANGED.*Removed vtnet2 → opt1 (10\.1\.2\.1/24, 2001:db8::2/64; role not in context plan)' "$LOG")" -eq 1 ] \
+        && [ "$(grep -c '\[INFO\].*CHANGED.*Removed vtnet3 → opt2 (no address; role not in context plan)' "$LOG")" -eq 1 ] \
+        && [ "$(grep -c '\[INFO\].*CHANGED.*Removed vtnet4 → opt3 (no address; role not in context plan)' "$LOG")" -eq 1 ] \
+        && [ "$(grep -c '\[INFO\].*CHANGED.*Removed vtnet5 → opt4 (2001:db8::5/64; role not in context plan)' "$LOG")" -eq 1 ] \
+        && [ "$(grep -c '\[INFO\].*CHANGED.*Removed vtnet6 → opt5 (2001:db8::6; role not in context plan)' "$LOG")" -eq 1 ] \
+        || { echo "t101a bad ipv6 Removed lines: $(grep 'Removed ' "$LOG")"; return 1; }
+
+    # (b) Empty subnet and non-numeric subnet (abc, 24x) -> address without /mask, no run error.
+    setup_sandbox t101b
+    add_iface vtnet0 "02:00:00:00:00:11" UP "" "" ""
+    xml ed -L \
+        -s "//interfaces" -t elem -n wan -v "" \
+        -s "//interfaces/wan" -t elem -n if -v vtnet0 -s "//interfaces/wan" -t elem -n descr -v WAN \
+        -s "//interfaces/wan" -t elem -n enable -v "" -s "//interfaces/wan" -t elem -n spoofmac -v "02:00:00:00:00:11" \
+        -s "//interfaces/wan" -t elem -n ipaddr -v 10.1.0.1 -s "//interfaces/wan" -t elem -n subnet -v 24 \
+        -s "//interfaces" -t elem -n lan -v "" \
+        -s "//interfaces/lan" -t elem -n if -v vtnet1 -s "//interfaces/lan" -t elem -n descr -v LAN \
+        -s "//interfaces/lan" -t elem -n enable -v "" -s "//interfaces/lan" -t elem -n spoofmac -v "02:00:00:00:00:22" \
+        -s "//interfaces/lan" -t elem -n ipaddr -v 10.1.1.1 \
+        -s "//interfaces" -t elem -n opt1 -v "" \
+        -s "//interfaces/opt1" -t elem -n if -v vtnet2 -s "//interfaces/opt1" -t elem -n descr -v OPT1 \
+        -s "//interfaces/opt1" -t elem -n enable -v "" -s "//interfaces/opt1" -t elem -n spoofmac -v "02:00:00:00:00:33" \
+        -s "//interfaces/opt1" -t elem -n ipaddr -v 10.1.2.1 -s "//interfaces/opt1" -t elem -n subnet -v abc \
+        -s "//interfaces" -t elem -n opt2 -v "" \
+        -s "//interfaces/opt2" -t elem -n if -v vtnet3 -s "//interfaces/opt2" -t elem -n descr -v OPT2 \
+        -s "//interfaces/opt2" -t elem -n enable -v "" -s "//interfaces/opt2" -t elem -n spoofmac -v "02:00:00:00:00:44" \
+        -s "//interfaces/opt2" -t elem -n ipaddr -v 10.1.3.1 -s "//interfaces/opt2" -t elem -n subnet -v 24x \
+        "$xml_file"
+    cat > "$d/mnt/context.sh" <<'EOF'
+WAN_IF="ETH0"
+ETH0_MAC="02:00:00:00:00:11"
+ETH0_IP="10.1.0.1"
+ETH0_MASK="255.255.255.0"
+EOF
+    : > "$LOG"
+    run_sandbox || { echo "t101b subnet edge run failed"; return 1; }
+    [ "$(grep -c '\[INFO\].*CHANGED.*Removed vtnet1 → lan (10\.1\.1\.1; role not in context plan)' "$LOG")" -eq 1 ] \
+        && [ "$(grep -c '\[INFO\].*CHANGED.*Removed vtnet2 → opt1 (10\.1\.2\.1; role not in context plan)' "$LOG")" -eq 1 ] \
+        && [ "$(grep -c '\[INFO\].*CHANGED.*Removed vtnet3 → opt2 (10\.1\.3\.1; role not in context plan)' "$LOG")" -eq 1 ] \
+        || { echo "t101b bad subnet edge Removed lines: $(grep 'Removed ' "$LOG")"; return 1; }
+
+    # (c) Hex-only tokens without dot/colon (dead, face) plus dhcp and none -> "no address".
+    setup_sandbox t101c
+    add_iface vtnet0 "02:00:00:00:00:11" UP "" "" ""
+    xml ed -L \
+        -s "//interfaces" -t elem -n wan -v "" \
+        -s "//interfaces/wan" -t elem -n if -v vtnet0 -s "//interfaces/wan" -t elem -n descr -v WAN \
+        -s "//interfaces/wan" -t elem -n enable -v "" -s "//interfaces/wan" -t elem -n spoofmac -v "02:00:00:00:00:11" \
+        -s "//interfaces/wan" -t elem -n ipaddr -v 10.1.0.1 -s "//interfaces/wan" -t elem -n subnet -v 24 \
+        -s "//interfaces" -t elem -n lan -v "" \
+        -s "//interfaces/lan" -t elem -n if -v vtnet1 -s "//interfaces/lan" -t elem -n descr -v LAN \
+        -s "//interfaces/lan" -t elem -n enable -v "" -s "//interfaces/lan" -t elem -n spoofmac -v "02:00:00:00:00:22" \
+        -s "//interfaces/lan" -t elem -n ipaddr -v dead -s "//interfaces/lan" -t elem -n subnet -v 24 \
+        -s "//interfaces" -t elem -n opt1 -v "" \
+        -s "//interfaces/opt1" -t elem -n if -v vtnet2 -s "//interfaces/opt1" -t elem -n descr -v OPT1 \
+        -s "//interfaces/opt1" -t elem -n enable -v "" -s "//interfaces/opt1" -t elem -n spoofmac -v "02:00:00:00:00:33" \
+        -s "//interfaces/opt1" -t elem -n ipaddr -v face -s "//interfaces/opt1" -t elem -n subnet -v 24 \
+        -s "//interfaces" -t elem -n opt2 -v "" \
+        -s "//interfaces/opt2" -t elem -n if -v vtnet3 -s "//interfaces/opt2" -t elem -n descr -v OPT2 \
+        -s "//interfaces/opt2" -t elem -n enable -v "" -s "//interfaces/opt2" -t elem -n spoofmac -v "02:00:00:00:00:44" \
+        -s "//interfaces/opt2" -t elem -n ipaddr -v dhcp -s "//interfaces/opt2" -t elem -n subnet -v 24 \
+        -s "//interfaces" -t elem -n opt3 -v "" \
+        -s "//interfaces/opt3" -t elem -n if -v vtnet4 -s "//interfaces/opt3" -t elem -n descr -v OPT3 \
+        -s "//interfaces/opt3" -t elem -n enable -v "" -s "//interfaces/opt3" -t elem -n spoofmac -v "02:00:00:00:00:55" \
+        -s "//interfaces/opt3" -t elem -n ipaddr -v none -s "//interfaces/opt3" -t elem -n subnet -v 24 \
+        "$xml_file"
+    cat > "$d/mnt/context.sh" <<'EOF'
+WAN_IF="ETH0"
+ETH0_MAC="02:00:00:00:00:11"
+ETH0_IP="10.1.0.1"
+ETH0_MASK="255.255.255.0"
+EOF
+    : > "$LOG"
+    run_sandbox || { echo "t101c non-ip tokens run failed"; return 1; }
+    [ "$(grep -c '\[INFO\].*CHANGED.*Removed vtnet1 → lan (no address; role not in context plan)' "$LOG")" -eq 1 ] \
+        && [ "$(grep -c '\[INFO\].*CHANGED.*Removed vtnet2 → opt1 (no address; role not in context plan)' "$LOG")" -eq 1 ] \
+        && [ "$(grep -c '\[INFO\].*CHANGED.*Removed vtnet3 → opt2 (no address; role not in context plan)' "$LOG")" -eq 1 ] \
+        && [ "$(grep -c '\[INFO\].*CHANGED.*Removed vtnet4 → opt3 (no address; role not in context plan)' "$LOG")" -eq 1 ] \
+        || { echo "t101c bad non-ip Removed lines: $(grep 'Removed ' "$LOG")"; return 1; }
+
+    # (d) xml ed -d failure -> no Removed line, ERROR logged, run fails.
+    setup_sandbox t101d
+    add_iface vtnet0 "02:00:00:00:00:11" UP "" "" ""
+    xml ed -L \
+        -s "//interfaces" -t elem -n wan -v "" \
+        -s "//interfaces/wan" -t elem -n if -v vtnet0 -s "//interfaces/wan" -t elem -n descr -v WAN \
+        -s "//interfaces/wan" -t elem -n enable -v "" -s "//interfaces/wan" -t elem -n spoofmac -v "02:00:00:00:00:11" \
+        -s "//interfaces/wan" -t elem -n ipaddr -v 10.1.0.1 -s "//interfaces/wan" -t elem -n subnet -v 24 \
+        -s "//interfaces" -t elem -n lan -v "" \
+        -s "//interfaces/lan" -t elem -n if -v vtnet1 -s "//interfaces/lan" -t elem -n descr -v LAN \
+        -s "//interfaces/lan" -t elem -n enable -v "" -s "//interfaces/lan" -t elem -n spoofmac -v "02:00:00:00:00:22" \
+        -s "//interfaces/lan" -t elem -n ipaddr -v 10.1.1.1 -s "//interfaces/lan" -t elem -n subnet -v 24 \
+        "$xml_file"
+    cat > "$d/mnt/context.sh" <<'EOF'
+WAN_IF="ETH0"
+ETH0_MAC="02:00:00:00:00:11"
+ETH0_IP="10.1.0.1"
+ETH0_MASK="255.255.255.0"
+EOF
+    mkdir -p "$d/fail_bin"
+    sed "s|^PATH=|PATH=$d/fail_bin:|" "$d/ContextOnly" > "$d/ContextOnly.fail"
+    chmod +x "$d/ContextOnly.fail"
+    cat > "$d/fail_bin/xml" <<EOF
+#!/bin/sh
+case " \$* " in
+    *" ed -L -d //interfaces/lan "*) exit 1 ;;
+esac
+exec "$MOCK_BIN/xml" "\$@"
+EOF
+    chmod +x "$d/fail_bin/xml"
+    : > "$LOG"
+    if sh "$d/ContextOnly.fail" >/dev/null 2>&1; then
+        echo "t101d expected failure on xml ed -d error"; return 1
+    fi
+    grep -q '\[ERROR\].*Failed removing stale managed interface lan' "$LOG" \
+        && ! grep -q 'Removed ' "$LOG" \
+        && [ "$(xcount '//interfaces/lan' "$xml_file")" -eq 1 ] \
+        || { echo "t101d bad xml ed failure handling"; return 1; }
+
+    # (e) Early mode: role is not removed, no Removed line, WARN logged as before.
+    setup_sandbox t101e
+    add_iface vtnet0 "02:00:00:00:00:11" UP "" "" ""
+    xml ed -L \
+        -s "//interfaces" -t elem -n wan -v "" \
+        -s "//interfaces/wan" -t elem -n if -v vtnet0 -s "//interfaces/wan" -t elem -n descr -v WAN \
+        -s "//interfaces/wan" -t elem -n enable -v "" -s "//interfaces/wan" -t elem -n spoofmac -v "02:00:00:00:00:11" \
+        -s "//interfaces/wan" -t elem -n ipaddr -v 10.1.0.1 -s "//interfaces/wan" -t elem -n subnet -v 24 \
+        -s "//interfaces" -t elem -n lan -v "" \
+        -s "//interfaces/lan" -t elem -n if -v vtnet1 -s "//interfaces/lan" -t elem -n descr -v LAN \
+        -s "//interfaces/lan" -t elem -n enable -v "" -s "//interfaces/lan" -t elem -n spoofmac -v "02:00:00:00:00:22" \
+        -s "//interfaces/lan" -t elem -n ipaddr -v 10.1.1.1 -s "//interfaces/lan" -t elem -n subnet -v 24 \
+        "$xml_file"
+    cat > "$d/mnt/context.sh" <<'EOF'
+WAN_IF="ETH0"
+ETH0_MAC="02:00:00:00:00:11"
+ETH0_IP="10.1.0.1"
+ETH0_MASK="255.255.255.0"
+EOF
+    : > "$LOG"
+    if run_early >/dev/null 2>&1; then
+        echo "t101e expected failure in --early mode"; return 1
+    fi
+    grep -q '\[WARN\].*Early context refuses to remove role lan; nothing is written' "$LOG" \
+        && ! grep -q 'Removed ' "$LOG" \
+        && [ "$(xcount '//interfaces/lan' "$xml_file")" -eq 1 ] \
+        || { echo "t101e bad early-mode handling"; return 1; }
+    return 0
+}
+
+run_case 101 "issue6 r2: role removal edge cases (IPv6, empty/non-numeric subnet, dead/face/dhcp/none, xml ed fail, --early)" t101
+
 run_cases_wait
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]

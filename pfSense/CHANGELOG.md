@@ -2,6 +2,10 @@
 
 Short history of pfcontext. Versions 0.4.02–0.4.26 were experimental development builds without customer installations; upgrade compatibility is guaranteed only starting from the first published stable release.
 
+## [0.8.4] - 2026-12-18
+- The log of a refused network update now says what to do: for a `WAN_IF`/`LAN_IF` that selects a missing NIC, one NIC for both roles, or a role that would lose its NIC, it tells to remove the variable from the context or point it at an existing NIC (issue #6).
+- The removal of a role (`lan` or `optN`) from `config.xml` is logged with the device, the address and the reason: `Removed vtnet1 → lan (10.1.1.1/24; role not in context plan)`. A role without a static address is logged as `no address`.
+
 ## [0.8.3] - 2026-12-18
 - A change of `ETHx_ALIASy_*` on a running VM is applied to the interface at once, without a reboot: added addresses are configured, removed or changed ones are taken down. Only aliases of pfcontext are touched; the main address, other virtual IPs and the default route stay (issue #8).
 - After such a change the packet filter is reloaded only while pf is enabled. With pf disabled it is not touched, and the reload is made once pf is enabled.
