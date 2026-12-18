@@ -3593,9 +3593,6 @@ EOF
                 fi
                 if [ "$_mr_keep" -eq 0 ]; then
                     _mr_if="" _mr_ip="" _mr_sub="" _mr_ip6="" _mr_sub6="" _mr_a4="" _mr_a6="" _mr_addr="" _mr_reason="role not in context plan"
-                    case " $_detached_midrun_roles " in
-                        *" $_mr "*) _mr_reason="NIC detached during this run" ;;
-                    esac
                     if _mr_pack=$(xml sel -t \
                         -v "//interfaces/${_mr}/if[1]" -o "$PFCTX_FS" \
                         -v "//interfaces/${_mr}/ipaddr[1]" -o "$PFCTX_FS" \
@@ -3641,12 +3638,41 @@ EOF
                     else
                         _mr_addr="no address"
                     fi
+                    _mr_new_role=""
+                    _mr_plan_matched=0
+                    if [ "$_mr_if" != "unknown" ] && [ -f "$_plan_file" ]; then
+                        while IFS='|' read -r _mp_net _mp_if _mp_rest; do
+                            [ -n "${_mp_net:-}" ] || continue
+                            if [ "${_mp_if:-}" = "$_mr_if" ] && [ "$_mp_net" != "$_mr" ]; then
+                                _mr_plan_matched=1
+                                case " $_detached_midrun_roles " in
+                                    *" $_mp_net "*)
+                                        _mr_reason="NIC detached during this run"
+                                        _mr_new_role=""
+                                        ;;
+                                    *)
+                                        _mr_new_role="$_mp_net"
+                                        ;;
+                                esac
+                                break
+                            fi
+                        done < "$_plan_file"
+                    fi
+                    if [ "$_mr_plan_matched" -eq 0 ]; then
+                        case " $_detached_midrun_roles " in
+                            *" $_mr "*) _mr_reason="NIC detached during this run" ;;
+                        esac
+                    fi
                     if ! xml ed -L -d "//interfaces/${_mr}" "$backup_xml_file" >/dev/null 2>&1; then
                         XML_SYNC_FAILED="YES"; CONTEXT_ERROR="YES"; export XML_SYNC_FAILED CONTEXT_ERROR
                         pfctx_log "ERROR" "ContextOnly" "ERROR" 1 "Failed removing stale managed interface $_mr from $backup_xml_file"
                         break
                     fi
-                    pfctx_log "INFO" "ContextOnly" "CHANGED" 0 "Removed ${_mr_if} → ${_mr} (${_mr_addr}; ${_mr_reason})"
+                    if [ -n "$_mr_new_role" ]; then
+                        pfctx_log "INFO" "ContextOnly" "CHANGED" 0 "Renamed ${_mr_if}: ${_mr} → ${_mr_new_role} (${_mr_addr})"
+                    else
+                        pfctx_log "INFO" "ContextOnly" "CHANGED" 0 "Removed ${_mr_if} → ${_mr} (${_mr_addr}; ${_mr_reason})"
+                    fi
                 fi
             done
         fi

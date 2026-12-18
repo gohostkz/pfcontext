@@ -10,7 +10,7 @@ On pfSense CE 2.9.x, as `root`:
 
 ```sh
 pkg install -y xmlstarlet
-pkg add https://github.com/gohostkz/pfcontext/releases/download/v0.8.4/pfcontext-0.8.4-freebsd16.pkg
+pkg add https://github.com/gohostkz/pfcontext/releases/download/v0.8.5/pfcontext-0.8.5-freebsd16.pkg
 ```
 
 Contextualization runs at the next boot; to run it now: `/etc/context.d/ContextOnly`.

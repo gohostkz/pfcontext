@@ -4841,6 +4841,185 @@ EOF
 
 run_case 101 "issue6 r2: role removal edge cases (IPv6, empty/non-numeric subnet, dead/face/dhcp/none, xml ed fail, --early)" t101
 
+t102() {
+    # (a) Renaming opt1 -> opt6 on the same NIC (vtnet2) logs one INFO CHANGED Renamed line and no Removed line.
+    setup_sandbox t102a; t4x_nics
+    t4x_ctx 'WAN_IF="ETH0"
+LAN_IF="ETH1"'
+    run_sandbox || { echo "t102a seed failed"; return 1; }
+    [ "$(xsel '//interfaces/opt1/if' "$xml_file")" = "vtnet2" ] \
+        || { echo "t102a seed missing opt1 on vtnet2"; return 1; }
+
+    t4x_ctx 'WAN_IF="ETH0"
+LAN_IF="ETH1"
+ETH2_TYPE="opt6"'
+    : > "$LOG"
+    run_sandbox || { echo "t102a rename run failed"; return 1; }
+    [ "$(xcount '//interfaces/opt1' "$xml_file")" -eq 0 ] \
+        && [ "$(xsel '//interfaces/opt6/if' "$xml_file")" = "vtnet2" ] \
+        && [ "$(grep -c '\[INFO\].*CHANGED.*Renamed vtnet2: opt1 → opt6 (198\.51\.100\.5/24)' "$LOG")" -eq 1 ] \
+        && ! grep -q 'Removed ' "$LOG" \
+        || { echo "t102a bad rename log: $(grep -E 'Renamed|Removed' "$LOG")"; return 1; }
+
+    # (b) Idle rerun after rename logs neither Renamed nor Removed.
+    : > "$LOG"
+    run_sandbox || { echo "t102b idle rerun failed"; return 1; }
+    ! grep -Eq 'Renamed |Removed ' "$LOG" \
+        || { echo "t102b idle rerun unexpectedly logged rename/remove"; return 1; }
+
+    # (c) Swapping roles of two NICs (wan <-> lan) removes no role and logs neither Renamed nor Removed.
+    t4x_ctx 'WAN_IF="ETH1"
+LAN_IF="ETH0"
+ETH2_TYPE="opt6"'
+    : > "$LOG"
+    run_sandbox || { echo "t102c role swap failed"; return 1; }
+    [ "$(xsel '//interfaces/wan/if' "$xml_file")" = "vtnet1" ] \
+        && [ "$(xsel '//interfaces/lan/if' "$xml_file")" = "vtnet0" ] \
+        && ! grep -Eq 'Renamed |Removed ' "$LOG" \
+        || { echo "t102c swap unexpectedly logged rename/remove: $(grep -E 'Renamed|Removed' "$LOG")"; return 1; }
+
+    # (d) Rename planned (opt6 -> opt8 on vtnet2) when vtnet2 detaches mid-run -> Removed, NOT Renamed.
+    t4x_ctx 'WAN_IF="ETH1"
+LAN_IF="ETH0"
+ETH2_TYPE="opt8"'
+    sed -i.bak 's/^ETH1_IP=.*/ETH1_IP="10.1.1.2"/' "$d/mnt/context.sh"
+    mkdir -p "$d/fail_bin"
+    sed "s|^PATH=|PATH=$d/fail_bin:|" "$d/ContextOnly" > "$d/ContextOnly.fail"
+    chmod +x "$d/ContextOnly.fail"
+    cat > "$d/fail_bin/ifconfig" <<EOF
+#!/bin/sh
+case " \$* " in
+    *" vtnet1 "*" 10.1.1.2 "*) : > "$d/detach_vtnet2" ;;
+esac
+if [ -f "$d/detach_vtnet2" ]; then
+    if [ "\${1:-}" = "-l" ]; then
+        "$MOCK_BIN/ifconfig" -l | tr ' ' '\n' | grep -vx 'vtnet2' | tr '\n' ' '
+        printf '\n'
+        exit 0
+    fi
+    if [ "\${1:-}" = "vtnet2" ]; then
+        echo "ifconfig: interface vtnet2 does not exist" >&2
+        exit 1
+    fi
+fi
+exec "$MOCK_BIN/ifconfig" "\$@"
+EOF
+    chmod +x "$d/fail_bin/ifconfig"
+    : > "$LOG"
+    sh "$d/ContextOnly.fail" >/dev/null 2>&1 || { echo "t102d mid-run detach rename failed"; return 1; }
+    [ "$(xcount '//interfaces/opt6' "$xml_file")" -eq 0 ] \
+        && [ "$(xcount '//interfaces/opt8' "$xml_file")" -eq 0 ] \
+        && [ "$(grep -c '\[INFO\].*CHANGED.*Removed vtnet2 → opt6 (198\.51\.100\.5/24; NIC detached during this run)' "$LOG")" -eq 1 ] \
+        && ! grep -q 'Renamed ' "$LOG" \
+        || { echo "t102d bad detached-rename log: $(grep -E 'Renamed|Removed' "$LOG")"; return 1; }
+
+    # (e) Chain shift of two NICs (opt1 -> opt2 on vtnet2, opt2 -> opt3 on vtnet3):
+    #     Intentional limitation: Renamed is logged once per removed XML role node. Here opt1 leaves
+    #     config.xml -> 1 Renamed line (vtnet2: opt1 -> opt2); opt2 stays in config.xml (reassigned
+    #     in place) -> no Renamed line for vtnet3 (vtnet3 is still logged by description/interface
+    #     update); 0 Removed lines.
+    setup_sandbox t102e; t4x_nics
+    add_iface vtnet3 "02:00:00:00:00:44" UP "" "" ""
+    cat > "$d/mnt/context.sh" <<'EOF'
+WAN_IF="ETH0"
+LAN_IF="ETH1"
+ETH0_MAC="02:00:00:00:00:11"
+ETH0_IP="10.1.0.1"
+ETH0_MASK="255.255.255.0"
+ETH1_MAC="02:00:00:00:00:22"
+ETH1_IP="10.1.1.1"
+ETH1_MASK="255.255.255.0"
+ETH2_MAC="02:00:00:00:00:33"
+ETH2_IP="198.51.100.5"
+ETH2_MASK="255.255.255.0"
+ETH2_TYPE="opt1"
+ETH3_MAC="02:00:00:00:00:44"
+ETH3_IP="198.51.100.6"
+ETH3_MASK="255.255.255.0"
+ETH3_TYPE="opt2"
+EOF
+    run_sandbox || { echo "t102e seed failed"; return 1; }
+    [ "$(xsel '//interfaces/opt1/if' "$xml_file")" = "vtnet2" ] \
+        && [ "$(xsel '//interfaces/opt2/if' "$xml_file")" = "vtnet3" ] \
+        || { echo "t102e seed missing opt1/opt2"; return 1; }
+
+    sed -i.bak 's/^ETH2_TYPE="opt1"/ETH2_TYPE="opt2"/; s/^ETH3_TYPE="opt2"/ETH3_TYPE="opt3"/' "$d/mnt/context.sh"
+    : > "$LOG"
+    run_sandbox || { echo "t102e chain shift failed"; return 1; }
+    [ "$(xcount '//interfaces/opt1' "$xml_file")" -eq 0 ] \
+        && [ "$(xsel '//interfaces/opt2/if' "$xml_file")" = "vtnet2" ] \
+        && [ "$(xsel '//interfaces/opt3/if' "$xml_file")" = "vtnet3" ] \
+        && [ "$(grep -c '\[INFO\].*CHANGED.*Renamed vtnet2: opt1 → opt2 (198\.51\.100\.5/24)' "$LOG")" -eq 1 ] \
+        && [ "$(grep -c 'Renamed ' "$LOG")" -eq 1 ] \
+        && ! grep -q 'Removed ' "$LOG" \
+        || { echo "t102e bad chain-shift log: $(grep -E 'Renamed|Removed' "$LOG")"; return 1; }
+
+    # (f) NIC A (vtnet2: opt6 -> opt8) stays while NIC B (vtnet3: planned opt6) detaches mid-run:
+    #     _detached_midrun_roles holds opt6 (for vtnet3), but vtnet2 stays under opt8 ->
+    #     must log "Renamed vtnet2: opt6 → opt8" (NOT "Removed vtnet2 → opt6"), and
+    #     "Removed vtnet3 → opt7 (...; NIC detached during this run)".
+    setup_sandbox t102f; t4x_nics
+    add_iface vtnet3 "02:00:00:00:00:44" UP "" "" ""
+    cat > "$d/mnt/context.sh" <<'EOF'
+WAN_IF="ETH0"
+LAN_IF="ETH1"
+ETH0_MAC="02:00:00:00:00:11"
+ETH0_IP="10.1.0.1"
+ETH0_MASK="255.255.255.0"
+ETH1_MAC="02:00:00:00:00:22"
+ETH1_IP="10.1.1.1"
+ETH1_MASK="255.255.255.0"
+ETH2_MAC="02:00:00:00:00:33"
+ETH2_IP="198.51.100.5"
+ETH2_MASK="255.255.255.0"
+ETH2_TYPE="opt6"
+ETH3_MAC="02:00:00:00:00:44"
+ETH3_IP="198.51.100.6"
+ETH3_MASK="255.255.255.0"
+ETH3_TYPE="opt7"
+EOF
+    run_sandbox || { echo "t102f seed failed"; return 1; }
+    [ "$(xsel '//interfaces/opt6/if' "$xml_file")" = "vtnet2" ] \
+        && [ "$(xsel '//interfaces/opt7/if' "$xml_file")" = "vtnet3" ] \
+        || { echo "t102f seed missing opt6/opt7"; return 1; }
+
+    sed -i.bak 's/^ETH0_IP="10.1.0.1"/ETH0_IP="10.1.0.2"/; s/^ETH2_TYPE="opt6"/ETH2_TYPE="opt8"/; s/^ETH3_TYPE="opt7"/ETH3_TYPE="opt6"/' "$d/mnt/context.sh"
+    mkdir -p "$d/fail_bin"
+    sed "s|^PATH=|PATH=$d/fail_bin:|" "$d/ContextOnly" > "$d/ContextOnly.fail"
+    chmod +x "$d/ContextOnly.fail"
+    cat > "$d/fail_bin/ifconfig" <<EOF
+#!/bin/sh
+case " \$* " in
+    *" vtnet0 "*" 10.1.0.2 "*) : > "$d/detach_vtnet3" ;;
+esac
+if [ -f "$d/detach_vtnet3" ]; then
+    if [ "\${1:-}" = "-l" ]; then
+        "$MOCK_BIN/ifconfig" -l | tr ' ' '\n' | grep -vx 'vtnet3' | tr '\n' ' '
+        printf '\n'
+        exit 0
+    fi
+    if [ "\${1:-}" = "vtnet3" ]; then
+        echo "ifconfig: interface vtnet3 does not exist" >&2
+        exit 1
+    fi
+fi
+exec "$MOCK_BIN/ifconfig" "\$@"
+EOF
+    chmod +x "$d/fail_bin/ifconfig"
+    : > "$LOG"
+    sh "$d/ContextOnly.fail" >/dev/null 2>&1 || { echo "t102f cross-detach rename failed"; return 1; }
+    [ "$(xcount '//interfaces/opt6' "$xml_file")" -eq 0 ] \
+        && [ "$(xcount '//interfaces/opt7' "$xml_file")" -eq 0 ] \
+        && [ "$(xsel '//interfaces/opt8/if' "$xml_file")" = "vtnet2" ] \
+        && [ "$(grep -c '\[INFO\].*CHANGED.*Renamed vtnet2: opt6 → opt8 (198\.51\.100\.5/24)' "$LOG")" -eq 1 ] \
+        && ! grep -q 'Removed vtnet2 → opt6' "$LOG" \
+        && [ "$(grep -c '\[INFO\].*CHANGED.*Removed vtnet3 → opt7 (198\.51\.100\.6/24; NIC detached during this run)' "$LOG")" -eq 1 ] \
+        || { echo "t102f bad cross-detach log: $(grep -E 'Renamed|Removed' "$LOG")"; return 1; }
+    return 0
+}
+
+run_case 102 "rename 085: INFO CHANGED Renamed on optN role change, idle rerun, role swap, detached rename, chain shift" t102
+
 run_cases_wait
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]

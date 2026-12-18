@@ -1,3 +1,2 @@
-- The log of a refused network update now says what to do: for a `WAN_IF`/`LAN_IF` that selects a missing NIC, one NIC for both roles, or a role that would lose its NIC, it tells to remove the variable from the context or point it at an existing NIC (issue #6).
-- The removal of a role (`lan` or `optN`) from `config.xml` is logged with the device, the address and the reason: `Removed vtnet1 → lan (10.1.1.1/24; role not in context plan)`. A role without a static address is logged as `no address`.
-
+- A change of the role number of a NIC by `ETHx_TYPE` is logged as `Renamed re0: opt6 → opt8 (192.168.201.15/24)`. Before, the log showed `Removed re0 → opt6 (…; role not in context plan)`, which read as a removal of the NIC. A role removed with its NIC is still logged as `Removed`.
+- Documentation: with `PFCTL=YES` and a second interface, SSH and the WebGUI on WAN close at the next filter reload (pfSense adds its anti-lockout rule to WAN only with one interface); the verification history is in `VERIFICATION.md`.

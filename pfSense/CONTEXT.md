@@ -59,7 +59,7 @@ The normal run sources a verified private copy and rechecks `PF_CONTEXT`; an emp
 | `SSH_PUBLIC_KEY` | one OpenSSH key per line | unset | Keys are only **added** to `admin` and `/root/.ssh/authorized_keys`; a WebGUI-deleted key returns. An invalid or conflicting line **refuses** the update and skips `SSH_ENABLE`; a key does not enable SSH. |
 | `SSH_ENABLE` | `YES`/`1`, `NO`/`0` (ci) | unset (SSH untouched) | Enables or disables SSH; port 22 on WAN is not opened (§5). |
 | **Firewall** | | | |
-| `PFCTL` | `YES`/`1`, `NO`/`0` (ci; whitespace/quotes kept) | unset (`pf` untouched) | `NO` **disables `pf`**, `YES` enables it (§5). |
+| `PFCTL` | `YES`/`1`, `NO`/`0` (ci; whitespace/quotes kept) | unset (`pf` untouched) | `NO` **disables `pf`**, `YES` enables it (§5). With `pf` on and no allow rule on WAN, a second interface in `config.xml` (without `lan`) leaves WAN without the pfSense anti-lockout rule, so SSH and the WebGUI on WAN close at the next filter reload ([ROADMAP.md](ROADMAP.md#5-known-limitations)). |
 | `BLOCK_PRIVATE_NETWORKS` / `BLOCK_BOGON_NETWORKS` | `YES`, `NO` (upper case only) | `YES` (empty = `YES`) | `YES` blocks private or bogon networks on WAN; other values are **refused**. |
 | **Service Management** | | | |
 | `RC_RELOAD_IFACE` | `YES`, `NO` | `NO` | Only exact `YES` forces `restartallwan`; other values are `NO` without warning. `NO` does not stop automatic restart when interfaces change. |
@@ -67,7 +67,7 @@ The normal run sources a verified private copy and rechecks `PF_CONTEXT`; an emp
 
 ### 3.2 Roles (`WAN_IF`, `LAN_IF`) and clones
 
-- An invalid variable is ignored and the other one applies. A `TYPE` that contradicts them is ignored with a warning. If a valid variable takes the other role's last NIC, two roles share a NIC, or both select one NIC, the whole update is **refused** and both roles stay. A role moves only to a NIC with `IP` and `MASK`, or one already bound in `config.xml`. The log line of each refusal says what to do: remove the variable from the context or point it at an existing NIC. A role removed from `config.xml` (for example with its detached NIC) is logged as `Removed <device> → <role> (<address>; <reason>)`.
+- An invalid variable is ignored and the other one applies. A `TYPE` that contradicts them is ignored with a warning. If a valid variable takes the other role's last NIC, two roles share a NIC, or both select one NIC, the whole update is **refused** and both roles stay. A role moves only to a NIC with `IP` and `MASK`, or one already bound in `config.xml`. The log line of each refusal says what to do: remove the variable from the context or point it at an existing NIC. A role removed from `config.xml` (for example with its detached NIC) is logged as `Removed <device> → <role> (<address>; <reason>)`, and a role that only changes its number on the same NIC (`ETHx_TYPE`) as `Renamed <device>: <old> → <new> (<address>)`.
 - A physical role from a `--all` clone is orphaned when its NIC is missing and its MAC unrecorded. Move it explicitly with `WAN_IF`, `LAN_IF` or `ETHx_TYPE=<role>` on a NIC with `IP` and `MASK`. Without explicit request it auto-moves only before first apply when `golden-image.manifest` exists and `firstboot` does not, with one unclaimed orphaned role and one free NIC with `IP` and `MASK`. Otherwise it stays on the missing device (other roles move) and logs `WARN Orphaned role ...`; give the clone a matching NIC.
 
 ### 3.3 Matching NICs and `optN`
