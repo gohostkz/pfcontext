@@ -17,7 +17,9 @@ Statuses: **done** (released), **in progress**, **open** (known, not done), **pl
 
 ## 2. Done
 
-Changes are in [CHANGELOG.md](CHANGELOG.md); what was run and where is in [VERIFICATION.md](VERIFICATION.md). Stages 1–7 and 10 are implemented and released; stages 8 and 9 are in [section 4](#4-planned).
+Changes are in [CHANGELOG.md](CHANGELOG.md); what was run and where is in [VERIFICATION.md](VERIFICATION.md). Stages 1–8 and 10 are implemented and released or closed; stage 9 is in [section 4](#4-planned).
+
+**Stage 8 (closed by the owner 2026-12-18):** integration checks on pfSense CE 2.9.2 with OpenNebula, run on one test VM with 0.8.5 ([VERIFICATION.md](VERIFICATION.md)): the package cycle (install, reinstall, rollback, removal), a burst of context updates, a reboot with the default route checked at every step, resets of the VM during a loop of runs and at different stages of the boot, an empty CD-ROM drive on a running VM. Not done: a change of DNS (DNS is fixed in the OpenNebula templates, so the context never changes it); a boot with an empty drive (not reproducible in OpenNebula: the context disc cannot be detached and a reboot puts an ejected disc back); a clean installation on a new VM (not made; the installation of a package over a configured VM and the new installation after `pkg delete` were checked).
 
 **Stage 10 (done, 0.8.0–0.8.5, marked done by the owner 2026-12-18):** interface aliases `ETHx_ALIASy_*` as pfSense IP Alias virtual IPs, written to `config.xml` and applied at boot (0.8.0), applied live without a reboot (0.8.3, issue #8), with the log advice and the role lines of issue #6 (0.8.4, 0.8.5). Checked on pfSense CE 2.9.2 ([VERIFICATION.md](VERIFICATION.md)); the cases not checked there (an IPv6 alias from the context, an interrupted run, a dynamic main address) stay in §3.1 as open native checks.
 
@@ -41,7 +43,7 @@ A native check is a run on pfSense of code implemented and covered by automated 
 ### 3.2 Needs an action of the owner on the context disc or on a VM
 
 - [ ] **Early script after a pfSense upgrade (since 0.4.35):** whether `/etc/rc.custom_boot_early` lines survive an upgrade is untested; if lost, the console prompt returns.
-- [ ] **`PF_CONTEXT` (0.5.09):** checked on 0.7.1. Open: switching `NO` back to `YES`, `NO` on first boot of a clone, boot with an empty drive; the `CONTEXT` label remained after eject, so the `absent` path was not tested. Disk growth under `NO` needs no separate check (`ResizeZfs` does not read `PF_CONTEXT`).
+- [ ] **`PF_CONTEXT` (0.5.09):** checked on 0.7.1. Open: switching `NO` back to `YES`, `NO` on first boot of a clone, boot with an empty drive (not reproducible in OpenNebula); the `CONTEXT` label remained after eject, so the `absent` path was not tested. Disk growth under `NO` needs no separate check (`ResizeZfs` does not read `PF_CONTEXT`).
 - [ ] **`ResizeZfs` (0.4.42–0.4.44):** an almost full pool, a gap above the threshold (error and retry), `RECOVERED`, and the UFS hypothesis remain unchecked. Hypothesis: a partition grown by at least 1 MiB but less than `growfs` needs may end the first run with transient `growfs_failed`; kept until reproduced on a UFS VM.
 - [ ] **`restartallwan` for an XML-only interface change (`AGENTS.md` §17.3):** `pfctl.sh` requests it whenever the interfaces section differs. Only a description-only change could skip it; other changes (address, mask, gateway, MAC, role, enable, new interface) need it. Not implemented on purpose because it changes network behavior; do it after a native check and with a test first.
 
@@ -71,10 +73,9 @@ Stages 1, 2 and 7 are closed; changes are in [CHANGELOG.md](CHANGELOG.md), remai
 
 | # | Stage | Depends on |
 | --- | --- | --- |
-| 8 | Integration tests on pfSense and OpenNebula (clean install, interruption, hard reset, event bursts, missing ISO; the default gateway during boot). A change of DNS on a configured VM is skipped by the owner (2026-12-18): DNS is fixed in the OpenNebula templates, so the context never changes it. Run on a VM with 0.8.5 ([VERIFICATION.md](VERIFICATION.md)): the package cycle (install, reinstall, rollback, removal), a burst of context updates, a reboot with the default gateway checked at every step, resets during a loop of runs and at different stages of the boot. Open in this stage: the boot with an empty CD-ROM drive, a clean installation on a new VM | 1–7 |
 | 9 | Alignment of documentation with the code; check of install, upgrade, rollback and removal | 1–7 (in progress) |
 
-Stages 3–7 are done (0.5.09–0.7.0); stage 10 is done (0.8.0–0.8.5, §2).
+Stages 3–7 are done (0.5.09–0.7.0); stages 8 and 10 are closed (§2).
 
 ## 5. Known limitations
 
