@@ -17,9 +17,11 @@ Statuses: **done** (released), **in progress**, **open** (known, not done), **pl
 
 ## 2. Done
 
-Changes are in [CHANGELOG.md](CHANGELOG.md); what was run and where is in [VERIFICATION.md](VERIFICATION.md). Stages 1–8 and 10 are implemented and released or closed; stage 9 is in [section 4](#4-planned).
+Changes are in [CHANGELOG.md](CHANGELOG.md); what was run and where is in [VERIFICATION.md](VERIFICATION.md). Stages 1–10 are implemented and released or closed.
 
 **Stage 8 (closed by the owner 2026-12-18):** integration checks on pfSense CE 2.9.2 with OpenNebula, run on one test VM with 0.8.5 ([VERIFICATION.md](VERIFICATION.md)): the package cycle (install, reinstall, rollback, removal), a burst of context updates, a reboot with the default route checked at every step, resets of the VM during a loop of runs and at different stages of the boot, an empty CD-ROM drive on a running VM. Not done: a change of DNS (DNS is fixed in the OpenNebula templates, so the context never changes it); a boot with an empty drive (not reproducible in OpenNebula: the context disc cannot be detached and a reboot puts an ejected disc back); a clean installation on a new VM (not made; the installation of a package over a configured VM and the new installation after `pkg delete` were checked).
+
+**Stage 9 (closed 2026-12-18):** `README.md`, `INSTALL.md` and `CONTEXT.md` were read against the code of 0.8.5 (variables, defaults, paths, commands, log texts, exit codes, links) and against each other; the install, upgrade, rollback and removal steps were run on a VM in stage 8. Wrong statements were corrected (DNS refusals, `ResizeZfs`, hints in the log, rollback leftovers); the description of the install command lives in `INSTALL.md`, `README.md` keeps the short form.
 
 **Stage 10 (done, 0.8.0–0.8.5, marked done by the owner 2026-12-18):** interface aliases `ETHx_ALIASy_*` as pfSense IP Alias virtual IPs, written to `config.xml` and applied at boot (0.8.0), applied live without a reboot (0.8.3, issue #8), with the log advice and the role lines of issue #6 (0.8.4, 0.8.5). Checked on pfSense CE 2.9.2 ([VERIFICATION.md](VERIFICATION.md)); the cases not checked there (an IPv6 alias from the context, an interrupted run, a dynamic main address) stay in §3.1 as open native checks.
 
@@ -71,11 +73,7 @@ Stages 1, 2 and 7 are closed; changes are in [CHANGELOG.md](CHANGELOG.md), remai
 
 ## 4. Planned
 
-| # | Stage | Depends on |
-| --- | --- | --- |
-| 9 | Alignment of documentation with the code; check of install, upgrade, rollback and removal | 1–7 (in progress) |
-
-Stages 3–7 are done (0.5.09–0.7.0); stages 8 and 10 are closed (§2).
+No stage is planned. A full release from `main` is a separate decision of the owner.
 
 ## 5. Known limitations
 
