@@ -192,7 +192,7 @@ _ctx_bad_out=$(contextonly_copy_check "$_ctx_bad_sample") || _ctx_bad_rc=$?
 _ctx_good_rc=0
 _ctx_good_out=$(contextonly_copy_check "$_ctx_good_sample") || _ctx_good_rc=$?
 _ctx_scan_bad=""
-for _f in "$SCRIPT_DIR"/test_*.sh "$SCRIPT_DIR/measure_baseline.sh" "$SCRIPT_DIR/lib_netmock.sh"; do
+for _f in "$SCRIPT_DIR"/test_*.sh "$SCRIPT_DIR/lib_netmock.sh"; do
     [ -f "$_f" ] || continue
     _f_out=$(contextonly_copy_check "$_f") || _ctx_scan_bad="${_ctx_scan_bad}${_f_out}\n"
 done

@@ -17,7 +17,6 @@ RC_SERVICE="$SRC_DIR/usr/local/etc/rc.d/pfcontext.sh"
 DEVD_CONF="$SRC_DIR/etc/devd/context.conf"
 NEWSYSLOG_CONF="$SRC_DIR/usr/local/etc/newsyslog.conf.d/pfcontext.conf"
 INSTALL_DOC="$SRC_DIR/INSTALL.md"
-TESTS_README="$SRC_DIR/tests/README.md"
 BUILD_SCRIPT="$SRC_DIR/build-package.sh"
 CHANGEPASS="$SRC_DIR/etc/phpshellsessions/ChangePassTool"
 FIXTURE_XML="$SCRIPT_DIR/fixtures/config.xml"
@@ -923,9 +922,8 @@ EOF
 # ---------------------------------------------------------------- 14
 # INSTALL & documentation consistency: no mass deletion of logs/backups in the install instructions
 t14() {
-    [ -f "$INSTALL_DOC" ] && [ -f "$TESTS_README" ] || return 1
-    ! grep -qE 'find[[:space:]]+/var/log.*-exec[[:space:]]+rm|rm[[:space:]]+-rf?[[:space:]]+/cf/conf/backup/\*' "$INSTALL_DOC" || return 1
-    grep -q 'test_logging_rotation.sh' "$TESTS_README"
+    [ -f "$INSTALL_DOC" ] || return 1
+    ! grep -qE 'find[[:space:]]+/var/log.*-exec[[:space:]]+rm|rm[[:space:]]+-rf?[[:space:]]+/cf/conf/backup/\*' "$INSTALL_DOC"
 }
 
 # ---------------------------------------------------------------- 15

@@ -422,16 +422,7 @@ t_lock_fd() {
     "$T_LOCK_BIN" $T_LOCK_FDX "$1"
 }
 
-# Print "<dev>:<inode>" of the file open on descriptor $2 of the calling process, through php://fd
-# (FreeBSD has /dev/fd/N for N > 2 only with fdescfs, Linux /proc is absent on FreeBSD).
-# Args: $1 - php binary, $2 - fd number. Output: dev:inode. Returns: 0 on success.
-t_fd_devino() {
-    # shellcheck disable=SC2016 # PHP expands its own variables.
-    "$1" -r '$f = @fopen("php://fd/" . $argv[1], "r"); if ($f === false) { exit(1); }
-        $s = fstat($f); if ($s === false) { exit(1); } echo $s["dev"], ":", $s["ino"], "\n";' "$2"
-}
-
-# Print "<dev>:<inode>" of path $2 (the same numbers t_fd_devino prints for an open descriptor).
+# Print "<dev>:<inode>" of path $2 via PHP stat() (portable across Linux and FreeBSD).
 # Args: $1 - php binary, $2 - path. Output: dev:inode. Returns: 0 on success.
 t_path_devino() {
     # shellcheck disable=SC2016 # PHP expands its own variables.

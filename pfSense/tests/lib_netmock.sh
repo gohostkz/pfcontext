@@ -3,8 +3,7 @@
 # Module: tests/lib_netmock.sh
 # Purpose: One copy of the stateful OS mocks (mount, umount, uname, hostname,
 #   ifconfig, netstat, route, pfctl), of the config.xml fixture builder and of
-#   the sandbox source patching. Used by test_idempotency_reconcile.sh and
-#   measure_baseline.sh. Not a test suite: run.sh only picks up test_*.sh.
+#   the sandbox source patching. Not a test suite: run.sh only picks up test_*.sh.
 # Inputs (arguments of the functions, no globals are required to source it):
 #   netmock_install <bin_dir>
 #   netmock_add_iface <net_dir> <if> <mac> <UP|DOWN> <descr> [ip mask [alias_ip alias_mask]]
@@ -13,8 +12,7 @@
 # Environment read by the installed mocks (all optional except the first two):
 #   MOCK_NET_DIR, MOCK_ROUTES_FILE, MOCK_HOSTNAME_FILE, MOCK_PFCTL_STATE_FILE,
 #   MOCK_MOUNTED_LINE, MOCK_MOUNT_FAIL, MOCK_HOSTNAME_HOOK, HOSTNAME_LOG,
-#   IFACE_LOG, ROUTE_LOG, PFCTL_LOG, FORBIDDEN_OPS_LOG (all default to /dev/null),
-#   TRACE_PROC_LOG (one line per mock call, used by measure_baseline.sh).
+#   IFACE_LOG, ROUTE_LOG, PFCTL_LOG, FORBIDDEN_OPS_LOG (all default to /dev/null).
 # Outputs: executable mock scripts in <bin_dir>; return 0 on success.
 # Modified files: only the paths given as arguments.
 # Side effects: none. The mocks reset PATH to /usr/bin:/bin after logging so
@@ -27,7 +25,6 @@ netmock_install() {
     _nm_bin="$1"
     cat > "$_nm_bin/mount" <<'EOF'
 #!/bin/sh
-[ -n "${TRACE_PROC_LOG:-}" ] && printf '%s\n' "mount" >> "$TRACE_PROC_LOG"
 if [ "$#" -eq 0 ]; then
     [ -z "${MOCK_MOUNTED_LINE:-}" ] || echo "$MOCK_MOUNTED_LINE"
     exit 0
@@ -37,12 +34,10 @@ exit 0
 EOF
     cat > "$_nm_bin/umount" <<'EOF'
 #!/bin/sh
-[ -n "${TRACE_PROC_LOG:-}" ] && printf '%s\n' "umount" >> "$TRACE_PROC_LOG"
 exit 0
 EOF
     cat > "$_nm_bin/uname" <<'EOF'
 #!/bin/sh
-[ -n "${TRACE_PROC_LOG:-}" ] && printf '%s\n' "uname" >> "$TRACE_PROC_LOG"
 PATH="${T_SYS_PATH:-/usr/bin:/bin}"
 if [ "${1:-}" = "-n" ] && [ -n "${MOCK_HOSTNAME_FILE:-}" ] && [ -f "$MOCK_HOSTNAME_FILE" ]; then
     cat "$MOCK_HOSTNAME_FILE"
@@ -52,7 +47,6 @@ exec uname "$@"
 EOF
     cat > "$_nm_bin/hostname" <<'EOF'
 #!/bin/sh
-[ -n "${TRACE_PROC_LOG:-}" ] && printf '%s\n' "hostname" >> "$TRACE_PROC_LOG"
 _hn_path="$PATH"
 PATH="${T_SYS_PATH:-/usr/bin:/bin}"
 if [ "$#" -eq 0 ]; then
@@ -68,7 +62,6 @@ exit 0
 EOF
     cat > "$_nm_bin/ifconfig" <<'EOF'
 #!/bin/sh
-[ -n "${TRACE_PROC_LOG:-}" ] && printf '%s\n' "ifconfig" >> "$TRACE_PROC_LOG"
 PATH="${T_SYS_PATH:-/usr/bin:/bin}"
 _if_dir="${MOCK_NET_DIR:?}/ifaces"
 _if_ord="${MOCK_NET_DIR}/if_order"
@@ -195,7 +188,6 @@ exit 0
 EOF
     cat > "$_nm_bin/netstat" <<'EOF'
 #!/bin/sh
-[ -n "${TRACE_PROC_LOG:-}" ] && printf '%s\n' "netstat" >> "$TRACE_PROC_LOG"
 PATH="${T_SYS_PATH:-/usr/bin:/bin}"
 echo "Routing tables"
 echo "Internet:"
@@ -207,7 +199,6 @@ exit 0
 EOF
     cat > "$_nm_bin/route" <<'EOF'
 #!/bin/sh
-[ -n "${TRACE_PROC_LOG:-}" ] && printf '%s\n' "route" >> "$TRACE_PROC_LOG"
 PATH="${T_SYS_PATH:-/usr/bin:/bin}"
 _rf="${MOCK_ROUTES_FILE:?}"
 if [ "${1:-}" = "flush" ]; then
@@ -235,7 +226,6 @@ exit 0
 EOF
     cat > "$_nm_bin/pfctl" <<'EOF'
 #!/bin/sh
-[ -n "${TRACE_PROC_LOG:-}" ] && printf '%s\n' "pfctl" >> "$TRACE_PROC_LOG"
 PATH="${T_SYS_PATH:-/usr/bin:/bin}"
 echo "pfctl $*" >> "${PFCTL_LOG:-/dev/null}"
 _pfs="${MOCK_PFCTL_STATE_FILE:-}"

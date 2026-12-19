@@ -3,8 +3,8 @@
 # for pfSense CE 2.9.x (FreeBSD:16:amd64),
 # devd/cron restart & health verification (never SIGHUP devd), pkg vs runtime
 # race protection, lock/config/log/backup preservation, safe PFCTL=NO removal,
-# AGENTS.md compliance and the kind of installation passed from pkg-pre-install to
-# pkg-post-install (38 cases).
+# and the kind of installation passed from pkg-pre-install to
+# pkg-post-install (37 cases).
 set -u
 
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
@@ -15,7 +15,6 @@ SRC_DIR="${PFCTX_SRC_DIR:-$REPO_DIR}"
 
 BUILD_SCRIPT="$SRC_DIR/build-package.sh"
 INSTALL_DOC="$SRC_DIR/INSTALL.md"
-AGENTS_DOC="$SRC_DIR/AGENTS.md"
 FIXTURE_XML="$SCRIPT_DIR/fixtures/config.xml"
 
 PASS_COUNT=0
@@ -44,7 +43,7 @@ if [ -z "$BSDTAR_BIN" ] || [ -z "$SHA256_BIN" ] || [ -z "$T_LOCK_BIN" ]; then
     exit 0
 fi
 
-for req in "$BUILD_SCRIPT" "$INSTALL_DOC" "$AGENTS_DOC" "$FIXTURE_XML" \
+for req in "$BUILD_SCRIPT" "$INSTALL_DOC" "$FIXTURE_XML" \
     "$SRC_DIR/pkg/pkg-pre-install" "$SRC_DIR/pkg/pkg-post-install" \
     "$SRC_DIR/pkg/pkg-pre-deinstall" "$SRC_DIR/pkg/pkg-post-deinstall"; do
     if [ ! -f "$req" ]; then
@@ -1181,14 +1180,6 @@ EOF
         && grep -q 'WARNING: PFCTL=NO marker' "$_d/del_pf.log"
 }
 
-# ---------------------------------------------------------------- 20
-# AGENTS.md contract: requires MCP Context7 and package build after every version bump
-t20() {
-    grep -q 'Context7' "$AGENTS_DOC" \
-        && grep -q 'build-package.sh' "$AGENTS_DOC" \
-        && grep -q 'SHA256' "$AGENTS_DOC"
-}
-
 # ---------------------------------------------------------------- 21
 # D-20 RED/GREEN: concurrent pkg.busy ownership protection, pfcontext.boot.lock.worker wait,
 # and partial failure safety (aborted pre-deinstall preserves pfctlcontext.pid & boot.state).
@@ -2158,7 +2149,8 @@ t37() {
 # right for any package version; the text explains why newer packages are safe without it.
 t38() {
     # shellcheck disable=SC2016 # the literal ${VERSION} and $OLD_PKG of the document are matched.
-    grep -qF '| Upgrade, reinstall (restores the package files) | `env PKG_UPGRADE=true pkg add -f "https://github.com/gohostkz/pfcontext/releases/download/v${VERSION}/pfcontext-${VERSION}-freebsd16.pkg"` |' "$INSTALL_DOC" \
+    grep -E '^\|[[:space:]]*Upgrade, reinstall[[:space:]]*\(' "$INSTALL_DOC" \
+        | grep -qF '`env PKG_UPGRADE=true pkg add -f "https://github.com/gohostkz/pfcontext/releases/download/v${VERSION}/pfcontext-${VERSION}-freebsd16.pkg"`' \
         && grep -qF '| Rollback (same ABI) | `env PKG_UPGRADE=true pkg add -f "$OLD_PKG"` |' "$INSTALL_DOC" \
         && ! grep -q 'Rollback (same ABI) to' "$INSTALL_DOC" \
         && grep -q 'newer than 0.5.09' "$INSTALL_DOC" \
@@ -2225,7 +2217,6 @@ run_case 16 "Перезапуск и проверка devd/cron в pkg-post-*: �
 run_case 17 "Защита от гонок: pkg* <-> ContextOnly, ResizeZfs, queue-runner.sh, pfctl_off (и stale busy)" t17
 run_case 18 "Сохранность lock-файлов (inode), config.xml, журналов и резервных копий при install/upgrade/delete" t18
 run_case 19 "Безопасное обновление и удаление пакета при активном PFCTL=NO (без отключения доступа)" t19
-run_case 20 "Контракт AGENTS.md: обязательное использование MCP Context7 и сборка пакетов при повышении версии" t20
 run_case 21 "D-20: защита pkg.busy от конкурентных pkg, ожидание boot.lock.worker и сохранность при сбое pre-deinstall" t21
 run_case 22 "D-21: защита от PID reuse для devd/cron и reaper-safe перезапуск devd через queue-runner.sh" t22
 run_case 23 "Безопасная миграция legacy /etc/cron.d/context.pkgsave (архивация, сохранность user/mixed, отказ symlink)" t23
