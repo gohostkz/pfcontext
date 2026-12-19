@@ -1857,7 +1857,7 @@ t29() {
     state_set POOL_pfSense_EXPAND 0
     printf 'state=RETRY_PENDING\ntype=devd_geom\nattempts=1\nnext_retry_at=0\n' > "$PFCTX_EVENT_DIR/resize.retry.1"
     printf 'state=RETRY_PENDING\ntype=devd_geom\nattempts=3\nnext_retry_at=0\n' > "$PFCTX_EVENT_DIR/resize.retry.2"
-    real_rm=$(command -v rm)
+    real_rm=$(resolve_system_rm)
     cat > "$BIN/rm" <<EOF
 #!/bin/sh
 "$real_rm" "\$@" || exit \$?
@@ -1983,7 +1983,7 @@ t35() {
 t36() {
     setup_sandbox t36
     init_zfs_single vtbd0 pfSense 4 20971520 0 20000000000 30000000000
-    real_rm=$(command -v rm)
+    real_rm=$(resolve_system_rm)
     cat > "$BIN/rm" <<EOF
 #!/bin/sh
 case "\$*" in *resize.inflight.*) exit 1 ;; esac

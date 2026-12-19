@@ -281,6 +281,13 @@ resolve_php_binary_from() {
     first_executable "$@"
 }
 
+# Resolve the real system rm(1) without searching PATH (a PATH wrapper such as rm-guard
+# that delegates to the next rm in PATH would recurse with a suite's mock bin/rm).
+# Output: /usr/bin/rm or /bin/rm on stdout. Returns: 0 if found, 1 otherwise.
+resolve_system_rm() {
+    first_executable_strict /usr/bin/rm /bin/rm
+}
+
 # ---- Advisory lock tool of the host: lockf(1) (FreeBSD, pfSense) or flock(1) (util-linux) ----
 # Resolved once when this file is sourced, in the order lock.sh uses (lockf first), so a later PATH
 # change (a case that puts the lockf model first) does not change the probes. Both take flock(2)-style

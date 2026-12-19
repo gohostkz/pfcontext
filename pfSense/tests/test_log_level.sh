@@ -142,7 +142,7 @@ printf '%s\n' "$*" >> "${ENV_LOG:-/dev/null}"
 exec /usr/bin/env "$@"
 EOF
 REAL_MV=$(first_executable mv)
-REAL_RM=$(first_executable rm)
+REAL_RM=$(resolve_system_rm)
 cat > "$MOCK_BIN/mv" <<EOF
 #!/bin/sh
 if [ "\${MOCK_FAIL_MV_LOGLEVEL:-0}" = "1" ]; then

@@ -59,7 +59,7 @@ INC_DIR="$TMPDIR_ROOT/inc"
 mkdir -p "$MOCK_BIN" "$INC_DIR"
 
 REAL_MV=$(command -v mv)
-REAL_RM=$(command -v rm)
+REAL_RM=$(resolve_system_rm)
 REAL_MKTEMP=$(command -v mktemp)
 REAL_SED=$(command -v sed)
 REAL_UNAME=$(command -v uname)

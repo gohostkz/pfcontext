@@ -221,5 +221,38 @@ if [ -z "$_jobs_bad" ]; then
 else
     report_case 9 "run.sh default jobs = half of CPUs (min 1) and PFCTX_TEST_JOBS override/clamp" FAIL "$_jobs_bad"
 fi
+
+# 10. Static guard: no test script may resolve rm via PATH (a PATH wrapper such as rm-guard
+#     would recurse with a suite's mock bin/rm). Must use resolve_system_rm or absolute paths.
+rm_path_lookup_check() {
+    awk '
+        {
+            line = $0
+            sub(/^[[:space:]]*#.*/, "", line)
+            sub(/[[:space:]]+#.*/, "", line)
+            if (line ~ /(command[[:space:]]+-v|which|type|first_executable(_strict)?)[[:space:]]+([^[:space:]);|&"]+[[:space:]]+)*rm([[:space:])";|&]|$)/) {
+                printf "%s:%d:%s\n", FILENAME, NR, $0
+                bad = 1
+            }
+        }
+        END { exit bad ? 1 : 0 }
+    ' "$1"
+}
+_rm_bad_sample="$T/rm_bad.sh"
+_rm_good_sample="$T/rm_good.sh"
+printf 'REAL_RM=$(%s -v %s)\nREAL_RM2=$(%s %s)\n' "command" "rm" "first_executable" "rm" > "$_rm_bad_sample"
+printf 'REAL_RM=$(resolve_system_rm)\nrm_bin=$(first_executable_strict /usr/bin/rm /bin/rm)\n' > "$_rm_good_sample"
+_rm_bad_rc=0; _rm_bad_out=$(rm_path_lookup_check "$_rm_bad_sample") || _rm_bad_rc=$?
+_rm_good_rc=0; _rm_good_out=$(rm_path_lookup_check "$_rm_good_sample") || _rm_good_rc=$?
+_rm_scan_bad=""
+for _f in "$SCRIPT_DIR"/*.sh; do
+    [ -f "$_f" ] || continue
+    _f_out=$(rm_path_lookup_check "$_f") || _rm_scan_bad="${_rm_scan_bad}${_f_out}; "
+done
+if [ "$_rm_bad_rc" -ne 0 ] && [ "$_rm_good_rc" -eq 0 ] && [ -z "$_rm_scan_bad" ]; then
+    report_case 10 "Static guard: no PATH-based rm lookup in tests/*.sh (bad rejected, good accepted, repo clean)" PASS ok
+else
+    report_case 10 "Static guard: no PATH-based rm lookup in tests/*.sh (bad rejected, good accepted, repo clean)" FAIL "bad_rc=$_rm_bad_rc good_rc=$_rm_good_rc bad_out=$_rm_bad_out good_out=$_rm_good_out repo=$_rm_scan_bad"
+fi
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]
