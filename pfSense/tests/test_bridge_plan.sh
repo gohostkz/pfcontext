@@ -1410,6 +1410,10 @@ t16() {
         || ! grep -q '\[INFO\].*UNCHANGED.*Bridge filtering on the bridge interface already' "$LOG"; then
         echo "t16d both own present"; return 1
     fi
+}
+
+t19() {
+    _other="net.inet.ip.forwarding|1|admin forwarding"
     # Case 5: only own pfil_member present -> pfil_bridge added after the existing items.
     sandbox t16e "" "$(brf_section "$_other" "net.link.bridge.pfil_member|0|$BRF_D")" || return 1
     write_ctx "$BRF_CTX"
@@ -1584,6 +1588,9 @@ $RM_CTX" ;;
             echo "t17e_$_k removed"; return 1
         fi
     done
+}
+
+t20() {
     # References to opt3/bridge0 elsewhere: refused, one WARN with the path, byte for byte.
     for _k in 'filter|<filter><rule><interface>opt3</interface></rule></filter>|filter/rule/interface' \
         'nat|<nat><outbound><rule><interface>opt3</interface></rule></outbound></nat>|nat/outbound/rule/interface' \
@@ -1624,6 +1631,9 @@ $RM_CTX" ;;
     run_ctx || return 1
     rm_untouched t17i "$_x" "$_r" || return 1
     brf_once_per_pass '\[WARN\].*BRIDGE0.*bridge0.*address' "$LOG" || { echo "t17i WARN"; return 1; }
+}
+
+t21() {
     # --early: XML only, the record becomes removing; the next normal run drops it (no live bridge).
     rm_sandbox t17j || return 1
     write_ctx "$RM_CTX"
@@ -1768,7 +1778,9 @@ transit|0|$_id|bridge0|$SW_OLD" ] \
             echo "t18c_$_kk"; cat "$BRIDGES_FILE"; return 1
         fi
     done
+}
 
+t22() {
     # Reconciliation: the commit was not done (old bridge in config.xml) -> intent and transit dropped.
     sw_sandbox t18d || return 1
     printf '%s\nintent|0|0badc0de|bridge0|%s\ntransit|0|0badc0de|bridge0|%s\n' "$RM_REC" "$SW_NEW" "$SW_OLD" > "$BRIDGES_FILE"
@@ -1834,10 +1846,14 @@ run_case 11 "Очистка BRIDGE* и NETWORK в _ctx_exec_rerun перед п�
 run_case 12 "Защита PFCTX_BRIDGES_FILE в _pfctx_ctl_vars и отказ при симлинке без порчи цели" t12
 run_case 13 "Блокер 1: выбор роли участника (ручной VLAN, противоречие if/spoofmac, роль без spoofmac -> отказ без правки)" t13
 run_case 14 "Блокер 2: неуникальный bridgeif и дубль записи владения -> отказ, чужой bridged не трогается" t14
-run_case 16 "Фильтрация на интерфейсе моста в config.xml: чужой мост/tunable админа - WARN, свои есть/одного нет, --early, PF_CONTEXT=NO, NETWORK, обновление без reload, повтор" t16
-run_case 17 "Удаление своего моста без BRIDGEn: bridged+optM+запись+свои tunables, роли остаются; BRIDGE0='', NETWORK, PF_CONTEXT, нечитаемый контекст; чужой/метка/intent; ссылки, поля optM, пара MAC, адрес; early, NOT_SAVED, два моста, сверка removing, повтор" t17
+run_case 16 "Фильтрация на интерфейсе моста в config.xml (часть 1): без своего моста, чужой мост, tunable админа - WARN, обе свои уже есть" t16
+run_case 17 "Удаление своего моста без BRIDGEn (часть 1): bridged+optM+запись+свои tunables, повтор; BRIDGE0='', NETWORK, PF_CONTEXT, нечитаемый контекст; чужой/метка/intent" t17
 run_case 15 "Блокер 3: ошибка чтения //bridges/bridged -> fail-closed (rc!=0, WARN, opt1 не получает IP)" t15
-run_case 18 "Замена одной карты своего моста: transit вместе с intent до записи config.xml, SAVED/NOT_SAVED, сверка transit при старте, замена обеих карт и RSTP без transit, перенос transit на новый id; список stp допускает роль старой карты" t18
+run_case 18 "Замена одной карты своего моста (часть 1): transit+intent до записи config.xml, SAVED/NOT_SAVED, замена обеих карт и RSTP без transit" t18
+run_case 19 "Фильтрация на интерфейсе моста в config.xml (часть 2): одна своя запись, --early, PF_CONTEXT=NO, NETWORK, обновление без reload, повтор" t19
+run_case 20 "Удаление своего моста без BRIDGEn (часть 2): ссылки на opt3/bridge0, поля optM, другая пара MAC, адрес на живом bridge0" t20
+run_case 21 "Удаление своего моста без BRIDGEn (часть 3): --early, NOT_SAVED, два своих моста, сверка removing при старте" t21
+run_case 22 "Замена одной карты своего моста (часть 2): сверка transit при старте, перенос transit на новый id при RSTP, повторная смена пары, список edge" t22
 run_cases_wait
 
 host_guard_fp "$TMPDIR_ROOT/host.guard.start" > "$TMPDIR_ROOT/host.guard.after"

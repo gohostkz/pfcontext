@@ -995,6 +995,9 @@ t11() {
         || [ -f "$d/sysctl/pfil_member" ] || ! brf_once_per_pass '\[WARN\].*failed setting net.link.bridge.pfil_member=0 live' "$LOG"; then
         echo "t11d member failure"; return 1
     fi
+}
+
+t17() {
     # --early: XML only; the following normal run (UNCHANGED) sets live.
     sandbox t11e || return 1
     write_ctx "$BRF_CTX"
@@ -1130,6 +1133,9 @@ t12() {
             echo "t12b_$_k after reboot"; return 1
         fi
     done
+}
+
+t18() {
     # Destroy fails (session error, or ok with the device left): WARN + TRANSIENT (rc 1), config.xml
     # not rolled back, removing kept; the next run destroys and drops the line.
     for _k in fail keep; do
@@ -1188,6 +1194,9 @@ t12() {
         || ! grep -q '\[WARN\].*config.xml generation changed right before removing live bridge BRIDGE0 (bridge0)' "$LOG"; then
         echo "t12n generation before destroy"; grep WARN "$LOG"; return 1
     fi
+}
+
+t19() {
     # An admin item for pfil_bridge blocks the live revert (own items removed, admin item kept).
     rm_live_sandbox t12g "" "" "$RM_BR
 $(brf_section "net.link.bridge.pfil_bridge|1|admin")" || return 1
@@ -1420,7 +1429,7 @@ ch_repeat() {
 # one run (the swap order first, then stp/-stp), the old card stays up, the transit record is
 # dropped once the target is reached, a repeat run runs no ifconfig; both cards swapped: config.xml
 # only, the old WARN "after reboot", no transit.
-t14() {
+t14_run_rows() {
     _sw_yes='ifconfig bridge0 addm vtnet3
 ifconfig bridge0 stp vtnet3
 ifconfig vtnet3 up
@@ -1469,14 +1478,27 @@ vtnet3|$_fl" ;; esac
             ch_live; cat "$BRIDGES_FILE"; grep -E 'WARN|Updated' "$LOG"; return 1
         fi
         ch_repeat || { echo "t14_$_k repeat"; cat "$CALL_ORDER_LOG"; return 1; }
-    done <<EOF_T14
+    done
+}
+
+t14() {
+    t14_run_rows <<EOF_T14A
 swap_yes|YES|ETH1,ETH3||SW_YES|3 2 
 swap_no|NO|ETH1,ETH3|NO|SW_NO|1 2 
 rstp_off|YES|ETH1,ETH2|NO|UNSTP|
 rstp_on|NO|ETH1,ETH2||STP|
+EOF_T14A
+}
+
+t20() {
+    _sw_yes='ifconfig bridge0 addm vtnet3
+ifconfig bridge0 stp vtnet3
+ifconfig vtnet3 up
+ifconfig bridge0 deletem vtnet2'
+    t14_run_rows <<EOF_T14B
 swap_rstp_off|YES|ETH1,ETH3|NO|SW_NO_UNSTP|1 2 
 swap_rstp_on|NO|ETH1,ETH3||SW_YES_STP|3 2 
-EOF_T14
+EOF_T14B
     # The new card is UP before the swap: it is admitted DOWN (down, addm, stp, up), then deletem old.
     ch_sandbox t14_upnew YES || return 1
     sed 's/^FLAGS=.*/FLAGS=UP/' "$d/net/ifaces/vtnet3" > "$d/net/ifaces/vtnet3.t" && mv "$d/net/ifaces/vtnet3.t" "$d/net/ifaces/vtnet3"
@@ -1551,6 +1573,10 @@ t15() {
             echo "t15_$_k"; cat "$CALL_ORDER_LOG" "$BRIDGES_FILE" 2>/dev/null; grep WARN "$LOG"; return 1
         fi
     done
+}
+
+t21() {
+    _ok='02:00:00:00:00:22|02:00:00:00:00:44'
     # config.xml generation changes right after a command: the next command does not run, WARN,
     # transit kept; the next run goes on from the state left (an interruption after that step).
     # case|live RSTP|BRIDGE0|RSTP|verb|commands of the first run
@@ -1583,6 +1609,9 @@ deletem|NO|ETH1,ETH3|NO|deletem|ifconfig bridge0 deletem vtnet2;
 noup|NO|ETH1,ETH3|NO|up|ifconfig bridge0 deletem vtnet2;ifconfig vtnet3 up;
 proto|NO|ETH1,ETH2||proto|ifconfig bridge0 proto rstp;
 EOF_T15
+}
+
+t22() {
     # Generation changed before the first command: nothing live.
     ch_sandbox t15_gen_first YES || return 1
     printf '1\n' > "$d/hook.trig"
@@ -1626,7 +1655,7 @@ EOF_T15
 # right after the commit (--early: config.xml and the records, nothing live) and between the commit and
 # the records update (old confirmed + intent + transit) is finished by the next run; after a reboot
 # (pfSense built the new pair) the transit record is dropped without any command.
-t16() {
+t16_fail_rows() {
     _ok='02:00:00:00:00:22|02:00:00:00:00:44'
     # case|live RSTP|BRIDGE0|RSTP|failing verb
     while IFS='|' read -r _k _lr _b _r _fv; do
@@ -1654,7 +1683,11 @@ t16() {
             || [ "$(sort -u "$MEMBER_COUNT_LOG" | tail -n 1)" -gt "$([ "$_r" = "NO" ] && echo 2 || echo 3)" ]; then
             echo "t16_$_k retry"; cat "$CALL_ORDER_LOG" "$BRIDGES_FILE"; return 1
         fi
-    done <<EOF_T16
+    done
+}
+
+t16() {
+    t16_fail_rows <<EOF_T16A
 up|YES|ETH1,ETH3||up
 addm|YES|ETH1,ETH3||addm
 stp|YES|ETH1,ETH3||stp
@@ -1663,6 +1696,11 @@ no_deletem|NO|ETH1,ETH3|NO|deletem
 no_addm|NO|ETH1,ETH3|NO|addm
 unstp|YES|ETH1,ETH2|NO|-stp
 proto|NO|ETH1,ETH2||proto
+EOF_T16A
+}
+
+t23() {
+    t16_fail_rows <<EOF_T16B
 upnew_down|YES|ETH1,ETH3||down
 upnew_addm|YES|ETH1,ETH3||addm
 upnew_stp|YES|ETH1,ETH3||stp
@@ -1670,7 +1708,11 @@ upnew_up|YES|ETH1,ETH3||up
 on_stp|NO|ETH1,ETH3||stp
 on_addm|NO|ETH1,ETH3||addm
 off_addm|YES|ETH1,ETH3|NO|addm
-EOF_T16
+EOF_T16B
+}
+
+t24() {
+    _ok='02:00:00:00:00:22|02:00:00:00:00:44'
     # Interrupted right after the commit: --early wrote config.xml and the records (confirmed + transit).
     for _r in YES NO; do
         ch_sandbox "t16_early_$_r" "$_r" || return 1
@@ -1732,12 +1774,20 @@ run_case 7  "Сбой создания: TRANSIENT/ERROR без отката XML;
 run_case 8  "Прямой тест PHP-фрагмента pfctxBridgeCreate: порядок вызовов, already_exists, not_found, bad_request" t08
 run_case 9  "LAN, живые маршруты и restartallwan/rc.reload_all не затрагиваются; sysctl только pfil_bridge/pfil_member" t09
 run_case 10 "Контракт упаковки: pfctxBridgeCreate и pfctxBridgeDestroy проходят php -l и включены в build-package.sh и test_packaging.sh" t10
-run_case 11 "Фильтрация на интерфейсе моста вживую: только отличающиеся значения, pfil_bridge раньше pfil_member, сбой sysctl - WARN и повтор, --early/чужой мост/tunable админа/NETWORK!=YES не трогают" t11
-run_case 12 "Живое удаление своего моста: pfctxBridgeDestroy только для точно своего (пара, описание, без адреса), иначе WARN до перезагрузки; сбой - WARN+TRANSIENT и повтор; обрыв после SAVED; early; поколение; возврат фильтрации member=1 затем bridge=0, запись админа блокирует, чужой мост нет, сбой - повтор" t12
+run_case 11 "Фильтрация на интерфейсе моста вживую (часть 1): только отличающиеся значения, pfil_bridge раньше pfil_member, сбой sysctl - WARN и повтор" t11
+run_case 12 "Живое удаление своего моста (часть 1): pfctxBridgeDestroy для точно своего (пара, описание, без адреса), иначе WARN до перезагрузки" t12
 run_case 13 "Прямой тест PHP-фрагмента pfctxBridgeDestroy: порядок вызовов, bad_request, missing_api, still_configured, not_found, members_mismatch, destroy_failed" t13
-run_case 14 "Изменение своего работающего моста на месте: RSTP в обе стороны, замена одной карты (RSTP=YES: addm до deletem, RSTP=NO: deletem до addm, не больше двух), RSTP и замена в одном прогоне, повтор без ifconfig; замена обеих карт - только WARN, без transit" t14
-run_case 15 "Изменение на месте: лишняя карта/нет общей/описание/адрес/новая карта в чужом мосту - WARN; поколение config.xml и MAC карт перед каждой командой; проверка топологии после - WARN+TRANSIENT" t15
-run_case 16 "Изменение на месте: сбой каждой команды - WARN+TRANSIENT и доводка следующим прогоном; обрыв после commit и между commit и записью; перезагрузка с transit" t16
+run_case 14 "Изменение своего работающего моста на месте (часть 1): RSTP в обе стороны и замена одной карты (RSTP=YES/NO), повтор без ifconfig" t14
+run_case 15 "Изменение на месте (часть 1): лишняя карта/нет общей/описание/адрес/новая карта в чужом мосту - WARN" t15
+run_case 16 "Изменение на месте (часть 1): сбой команд up/addm/stp/deletem/-stp/proto - WARN+TRANSIENT и доводка" t16
+run_case 17 "Фильтрация на интерфейсе моста вживую (часть 2): --early, чужой мост, tunable админа и NETWORK!=YES не трогают" t17
+run_case 18 "Живое удаление своего моста (часть 2): сбой destroy - WARN+TRANSIENT и повтор; обрыв после SAVED; --early; смена поколения" t18
+run_case 19 "Живое удаление своего моста (часть 3): возврат фильтрации member=1 затем bridge=0, запись админа блокирует, чужой мост нет, сбой - повтор" t19
+run_case 20 "Изменение своего работающего моста на месте (часть 2): RSTP+замена в одном прогоне, новая карта UP, замена обеих карт - WARN без transit" t20
+run_case 21 "Изменение на месте (часть 2): смена поколения config.xml после каждой команды - WARN и доводка следующим прогоном" t21
+run_case 22 "Изменение на месте (часть 3): смена поколения до первой команды, подмена MAC перед командой, сбой проверки топологии - WARN+TRANSIENT" t22
+run_case 23 "Изменение на месте (часть 2): сбой команд для новой карты UP и совмещённого RSTP+замена - WARN+TRANSIENT и доводка" t23
+run_case 24 "Изменение на месте (часть 3): обрыв после commit (--early) и между commit и записью, доводка состояний, перезагрузка с transit" t24
 run_cases_wait
 
 host_guard_fp "$TMPDIR_ROOT/host.guard.start" > "$TMPDIR_ROOT/host.guard.after"

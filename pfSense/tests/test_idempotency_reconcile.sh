@@ -2,7 +2,7 @@
 # Stage 5.3 (0.4.12): ContextOnly idempotency, zero redundant rebuilds/restarts/writes,
 # ETHx/ETHERNETx deduplication, MAC-based multi-driver matching, runtime<->XML drift
 # detection without net.pid, SIGKILL recovery without net.pid, and third-party/DHCP/VIP
-# preservation (81 cases).
+# preservation (104 cases).
 set -u
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -2332,16 +2332,30 @@ t4x_ignored() {
     grep -q "$1" "$LOG"
 }
 
-t51() {
-    # Strict format: no lower case, blanks, signs, leading zeros or trailing text.
-    for _t51_v in '' eth1 ETH-1 ETH01 ETH051 ETH1.5 'ETH1;x' 'x$(id)' ETH ETH100 'ETH1 ' ' ETH1' 'E T H1' '"ETH1"' "$(printf 'ETH1\r')" "$(printf 'ETH1\t')" 'ETH１' ETH00 'ETH+1' "$(printf 'ETH1\nx')"; do
-        setup_sandbox t51
+t51_check_vals() {
+    _t51_sb="$1"; shift
+    for _t51_v in "$@"; do
+        setup_sandbox "$_t51_sb"
         t4x_nics
         t4x_ctx "LAN_IF='$_t51_v'"
         t4x_ignored "Invalid LAN_IF.*ignored (invalid_lan_if)" || return 1
         [ "$(count_lines "$FORBIDDEN_OPS_LOG")" -eq 0 ] || return 1
     done
-    # A wrong LAN_IF does not stop a correct WAN_IF.
+}
+
+t51() {
+    # Strict format (part 1/3): empty, lower case, sign, leading zeros, decimal, metacharacter.
+    t51_check_vals t51 '' eth1 ETH-1 ETH01 ETH051 ETH1.5 'ETH1;x'
+}
+
+t103() {
+    # Strict format (part 2/3): command sub, bare ETH, out-of-range, spaces, quotes.
+    t51_check_vals t103 'x$(id)' ETH ETH100 'ETH1 ' ' ETH1' 'E T H1' '"ETH1"'
+}
+
+t104() {
+    # Strict format (part 3/3): control/unicode/zero/plus chars; wrong LAN_IF keeps valid WAN_IF.
+    t51_check_vals t104 "$(printf 'ETH1\r')" "$(printf 'ETH1\t')" 'ETH１' ETH00 'ETH+1' "$(printf 'ETH1\nx')" || return 1
     setup_sandbox t51b
     t4x_nics
     t4x_ctx 'WAN_IF="ETH2"
@@ -3615,7 +3629,9 @@ run_case 47 "SSH-ключи хоста, имевшиеся при установ
 run_case 48 "WAN_IF=ETH0 и LAN_IF=ETH1: роли по ETHx_MAC и идемпотентный повтор" t48
 run_case 49 "Произвольные WAN_IF/LAN_IF и обмен ролей без потери и дублей" t49
 run_case 50 "Границы WAN_IF: ETH50 принят, ETH51 игнорируется, верный LAN_IF применяется" t50
-run_case 51 "Некорректные значения WAN_IF/LAN_IF строго отклоняются как переменная, верная пара применяется" t51
+run_case 51 "Некорректные значения WAN_IF/LAN_IF (часть 1/3) строго отклоняются как переменная" t51
+run_case 103 "Некорректные значения WAN_IF/LAN_IF (часть 2/3) строго отклоняются как переменная" t103
+run_case 104 "Некорректные значения WAN_IF/LAN_IF (часть 3/3) строго отклоняются, верная пара применяется" t104
 run_case 52 "WAN_IF/LAN_IF: нет MAC и дубль MAC игнорируются, одна карта на две роли и нет карты останавливают запуск" t52
 run_case 53 "TYPE, противоречащий WAN_IF, игнорируется; без WAN_IF/LAN_IF TYPE работает как раньше" t53
 run_case 54 "Смена Realtek<->VirtIO и порядка карт сохраняет роли по MAC" t54
